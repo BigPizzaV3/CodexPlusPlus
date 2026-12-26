@@ -7771,6 +7771,78 @@ fn codex_non_ascii_aliases_emit_header_safe_transport_slugs_and_route_back() {
     assert!(closed_err.to_string().contains("已关闭"), "{closed_err:#}");
 }
 
+/// #3976：供应商前缀和中文供应商的传输别名只改变路由，身份提示词跟随真实上游。
+#[test]
+fn gateway_catalog_uses_upstream_instructions_for_prefixed_api_models() {
+    use codex_plus_core::gateway::route::{codex_transport_model, resolve_plan};
+
+    let _state = crate::common::IsolatedTestState::new();
+    let fixture = fixture(57450);
+    let ctx = &fixture.ctx;
+    ctx.settings
+        .save(&BackendSettings {
+            relay_profiles_enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+    // gpt-6-astra 有完整官方模板，能检查不会把其 code_mode_only 一起带给第三方。
+    let models = ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-astra"];
+    let mut providers = Vec::new();
+    for (name, protocol) in [
+        ("provider-a", RelayProtocol::Responses),
+        ("本地中转", RelayProtocol::ChatCompletions),
+        ("openai", RelayProtocol::Responses),
+    ] {
+        let (_, id) = create_provider(
+            &ctx.gateway,
+            &ProviderInput {
+                name: name.into(),
+                base_url: "https://relay.test/v1".into(),
+                protocol,
+                model: models[0].into(),
+                model_list: models.join("\n"),
+                multi_agent: Some("v1".into()),
+                ..deepseek_input()
+            },
+            "custom",
+            None,
+        )
+        .unwrap();
+        providers.push((id, protocol));
+    }
+    enable_binding(ctx, &ToolId::Codex, binding()).unwrap();
+    let gateway = ctx.gateway.load().unwrap();
+    let catalog = codex_catalog(ctx);
+    let find = |slug: &str| {
+        catalog["models"].as_array().unwrap().iter()
+            .find(|entry| entry["slug"] == slug)
+            .unwrap_or_else(|| panic!("目录缺少 {slug}"))
+    };
+    for model in models {
+        let bare = find(model);
+        for (id, protocol) in &providers {
+            let slug = codex_transport_model(&format!("{id}/{model}"));
+            assert_eq!(slug.starts_with("cpx-route-"), !id.is_ascii());
+            let entry = find(&slug);
+            for pointer in ["/base_instructions", "/model_messages/instructions_template"] {
+                let expected = bare.pointer(pointer).and_then(Value::as_str).unwrap();
+                assert!(expected.contains("based on GPT-6"), "{model} {pointer}");
+                assert!(entry.pointer(pointer) == bare.pointer(pointer), "{slug} {pointer}");
+            }
+            assert_eq!(entry["codex_plus_group_id"], *id);
+            assert_eq!(entry["multi_agent_version"], "v1");
+            assert!(entry["tool_mode"].is_null());
+            assert_eq!(entry["use_responses_lite"], false);
+            assert!(entry.get("codex_plus_instructions_slug").is_none());
+            let plan = resolve_plan(&gateway, &ToolId::Codex, &slug, None).unwrap();
+            assert_eq!(plan.candidates.len(), 1);
+            assert_eq!(plan.candidates[0].relay.id, *id);
+            assert_eq!(plan.candidates[0].relay.protocol, *protocol);
+            assert_eq!(plan.candidates[0].upstream_model, model);
+        }
+    }
+}
+
 /// #3878：网关目录对未命中内置元数据的第三方模型（如 Opengateway 的
 /// `deepseek/deepseek-v4.1-flash-eco`）不应从通用模板借来 `supports_image_detail_original: true`；
 /// 同时，网关供应商开启「移除 Responses 图片 detail 字段」后，其单供应商条目、共享裸名及模型组

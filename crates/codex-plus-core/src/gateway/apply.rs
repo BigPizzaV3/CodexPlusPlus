@@ -1149,9 +1149,14 @@ fn codex_model_metadata(
         fields.insert("description".into(), json!(format!("{upstream} · {group}")));
         fields.insert("codex_plus_group".into(), json!(group));
         fields.insert("codex_plus_group_id".into(), json!(relay.id));
-        // 路由前缀只用于选供应商。传递真实模型名，避免在每份网关配置中复制整段提示词。
-        if model != upstream && crate::official_login::member_uses_official_login_transport(relay) {
-            fields.insert("codex_plus_template_slug".into(), json!(upstream));
+        // 路由前缀只用于选供应商。官方线路用完整模板，第三方 GPT 只借上游的身份提示词，
+        // 避免把官方的 code_mode_only 等能力带过去，也不用在配置里复制整段提示词（#3976）。
+        if model != upstream {
+            if crate::official_login::member_uses_official_login_transport(relay) {
+                fields.insert("codex_plus_template_slug".into(), json!(upstream));
+            } else if upstream.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("gpt-")) {
+                fields.insert("codex_plus_instructions_slug".into(), json!(upstream));
+            }
         }
         if codex_favorite(gateway, &relays, &model) {
             fields.insert("codex_plus_favorite".into(), json!(true));

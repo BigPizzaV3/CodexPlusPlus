@@ -1189,16 +1189,16 @@ pub(crate) fn build_member_catalog(profile: &RelayProfile) -> anyhow::Result<Val
         "v1" | "v2" => Some(profile.multi_agent.trim()),
         _ => None,
     };
+    let mut metadata = crate::relay_config::parse_model_metadata_map(&profile.model_metadata)?;
     let catalog_json = build_model_catalog_json_with_capabilities(
         &entries,
         fallback,
-        |_| None,
+        |slug| crate::relay_config::model_metadata_template(&metadata, slug),
         Some(false),
         false,
         provider_multi_agent,
         profile.protocol == crate::settings::RelayProtocol::ChatCompletions,
     );
-    let mut metadata = crate::relay_config::parse_model_metadata_map(&profile.model_metadata)?;
     // 官方池成员同步的是模型 ID，不一定有同版本的本机目录。只补已知型号的
     // 官方 Fast 档位，不把同家族旧模板的能力移给未知型号或第三方供应商。
     if crate::official_login::member_uses_official_login_transport(profile) {

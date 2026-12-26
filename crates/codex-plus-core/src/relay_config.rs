@@ -6138,12 +6138,7 @@ fn apply_model_catalog_to_config_with_live_policy_and_settings(
     let catalog_json = crate::model_suffix::build_model_catalog_json_with_capabilities(
         &entries,
         fallback.or(top_level.fallback_window()),
-        |slug| {
-            model_metadata_override_for_slug(&model_metadata, slug)?
-                .get("codex_plus_template_slug")?
-                .as_str()
-                .map(crate::model_suffix::model_template_entry)
-        },
+        |slug| model_metadata_template(&model_metadata, slug),
         (!lite_supported).then_some(false),
         official_deepseek_responses,
         provider_multi_agent,
@@ -6346,6 +6341,19 @@ fn model_metadata_has_entries(
         })
         .collect::<HashSet<_>>();
     metadata.keys().any(|slug| normalized_entry_slugs.contains(slug))
+}
+
+/// 网关逻辑名和传输别名都由元数据指定上游，不能把含斜杠的原生模型名当作路由拆分。
+pub(crate) fn model_metadata_template(
+    metadata: &serde_json::Map<String, Value>,
+    slug: &str,
+) -> Option<(Value, bool)> {
+    let fields = model_metadata_override_for_slug(metadata, slug)?;
+    if let Some(upstream) = fields.get("codex_plus_template_slug").and_then(Value::as_str) {
+        return Some(crate::model_suffix::model_template_entry(upstream));
+    }
+    let upstream = fields.get("codex_plus_instructions_slug")?.as_str()?;
+    Some(crate::model_suffix::routed_instructions_template(slug, upstream))
 }
 
 fn model_metadata_override_for_slug<'a>(
@@ -6670,7 +6678,7 @@ pub(crate) fn apply_model_metadata_overrides(
             if matches!(
                 key.as_str(),
                 "slug" | "context_window" | "max_context_window" | "auto_compact_token_limit"
-                | "codex_plus_fast_support" | "codex_plus_template_slug"
+                | "codex_plus_fast_support" | "codex_plus_template_slug" | "codex_plus_instructions_slug"
             ) {
                 continue;
             }

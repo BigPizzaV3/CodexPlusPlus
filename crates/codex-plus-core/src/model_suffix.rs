@@ -903,6 +903,18 @@ pub(crate) fn model_template_entry(slug: &str) -> (Value, bool) {
     (fallback_template_entry(slug), false)
 }
 
+/// 第三方 GPT 路由只复用上游提示词。供应商 id 即使碰巧是 openai，也不能按原生
+/// vendor 前缀命中整份官方模板。其余能力仍由路由自己的元数据覆盖（#3976）。
+pub(crate) fn routed_instructions_template(slug: &str, upstream: &str) -> (Value, bool) {
+    let mut model = fallback_template_entry(slug);
+    let (mut source, _) = model_template_entry(upstream);
+    // 旧模板缺少 base_instructions 时一并置空，目录生成器会从新的 instructions_template 补齐。
+    for field in ["base_instructions", "model_messages"] {
+        model[field] = source[field].take();
+    }
+    (model, false)
+}
+
 /// 本机官方缓存（`models_cache.json`）给这个模型的上下文窗口，即登录账号实际拿到的窗口。
 /// 不经过兼容层：兼容层的窗口是给第三方中转的，官方账号以原生资料为准（#3161）。
 ///
