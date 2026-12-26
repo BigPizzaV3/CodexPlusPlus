@@ -24,6 +24,7 @@ export function UpdateDialog({ update, progress, downloaded = false, onClose, on
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const installable = hasUpdateAsset(update);
+  const portableUrl = update.portableReleaseUrl;
   useEffect(() => {
     const dialog = dialogRef.current;
     if (dialog && !dialog.open) dialog.showModal();
@@ -42,13 +43,17 @@ export function UpdateDialog({ update, progress, downloaded = false, onClose, on
       <div className="update-dialog-body">
         <ReleaseNotes markdown={update.releaseSummary || t("发现可用更新。")} onOpenUrl={onOpenUrl} />
       </div>
-      <TaskProgressBox completedTitle={t("上次更新结果")} progress={progress} title={t("安装包更新进度")} />
-      <p className="update-dialog-hint">{t("也可随时在「设置 → 版本与更新」里检查和安装。")}</p>
-      {!installable ? <p className="update-dialog-hint">{t("此版本暂未提供适用于当前系统的安装包。")}</p> : null}
+      {portableUrl ? (
+        <p className="update-dialog-hint">{t("当前为 Windows 便携版。请下载对应架构的 ZIP，退出 Codex++ 后解压覆盖当前目录。")}</p>
+      ) : <>
+        <TaskProgressBox completedTitle={t("上次更新结果")} progress={progress} title={t("安装包更新进度")} />
+        <p className="update-dialog-hint">{t("也可随时在「设置 → 版本与更新」里检查和安装。")}</p>
+        {!installable ? <p className="update-dialog-hint">{t("此版本暂未提供适用于当前系统的安装包。")}</p> : null}
+      </>}
       <Toolbar className="update-dialog-actions">
-        <Button autoFocus disabled={progress.active || !installable} onClick={onUpdate}>
+        <Button autoFocus disabled={progress.active || (!portableUrl && !installable)} onClick={portableUrl ? () => onOpenUrl(portableUrl) : onUpdate}>
           <Download className="h-4 w-4" />
-          {progress.active ? t("正在安装…") : downloaded ? t("立即安装") : t("立即更新")}
+          {portableUrl ? t("前往发布页") : progress.active ? t("正在安装…") : downloaded ? t("立即安装") : t("立即更新")}
         </Button>
         <Button variant="secondary" onClick={onClose}>{t("关闭提示")}</Button>
         <Button variant="ghost" onClick={onMuteToday}>{t("今日不再提示")}</Button>

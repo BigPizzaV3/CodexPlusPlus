@@ -8,6 +8,7 @@ type UpdateCandidate = {
 };
 
 type UpdateAsset = {
+  portableReleaseUrl?: string | null;
   latestVersion?: string | null;
   assetName?: string | null;
   assetUrl?: string | null;
@@ -19,7 +20,7 @@ export function hasUpdateAsset(update?: UpdateAsset | null): update is UpdateAss
   assetName: string;
   assetUrl: string;
 } {
-  return Boolean(update?.latestVersion?.trim() && update.assetName?.trim() && update.assetUrl?.trim());
+  return Boolean(!update?.portableReleaseUrl && update?.latestVersion?.trim() && update.assetName?.trim() && update.assetUrl?.trim());
 }
 
 export function updateAssetKey(update?: UpdateAsset | null) {

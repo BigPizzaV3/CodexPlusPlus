@@ -946,6 +946,8 @@ export type UpdateResult = CommandResult<{
   assetUrl?: string | null;
   assetSha256?: string | null;
   checksumsUrl?: string | null;
+  /** Windows 便携版由用户从对应发布页下载 ZIP 覆盖。 */
+  portableReleaseUrl?: string | null;
   prerelease?: boolean;
   channel?: string;
   updateAvailable?: boolean;

@@ -250,9 +250,11 @@ Availability, speed improvements, and pricing depend on the provider. Enabling t
 
 ## Updates and Packages
 
-Codex++ publishes installers through GitHub Releases. Windows builds an NSIS installer, while macOS builds one universal DMG for Intel and Apple Silicon Macs. Each package contains one application executable.
+Codex++ publishes Windows installers and portable ZIP archives through GitHub Releases. The macOS universal DMG supports Intel and Apple Silicon Macs.
 
-When a new version is found, Codex++ downloads the installer in the background and shows its progress in a card at the bottom of the sidebar; nothing is installed until you click **Install**. You can also check for updates under **Settings → Version & updates**. Older macOS two-app versions require the manual migration described above.
+Installed copies can download updates in the background. The sidebar shows progress. Click **Install** to apply the update or check for updates under **Settings → Version & updates**. Older macOS two-app versions require the manual migration described above.
+
+For portable Windows copies, click **Open release page** and download the ZIP ending in `windows-x64.zip` or `windows-arm64.zip` for your device. Quit Codex++ from the system tray and extract the archive over the current folder.
 
 ## Data Locations
 

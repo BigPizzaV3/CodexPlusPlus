@@ -902,15 +902,22 @@ test("设置里重开引导重置进度，回到主导航后再导览；向导�
 });
 
 test("更新弹窗和设置均要求完整的本机安装包信息", () => {
+  const opened: string[] = [];
   const dialog = evaluate(functionSource("UpdateDialog").replace(/^export /, ""), {
     Button: "button", Toolbar: "toolbar", Download: "download", ReleaseNotes: "notes", TaskProgressBox: "progress",
     hasUpdateAsset,
   });
   const show = (overrides: Props) => dialog({
     update: { currentVersion: "1", latestVersion: "2", assetName: "app.rpm", assetUrl: "https://example.test/app.rpm", ...overrides },
-    progress: { active: false }, onUpdate: noop,
+    progress: { active: false }, onUpdate: noop, onOpenUrl: (url: string) => opened.push(url),
   });
   assert.equal(action(show({}), "立即更新").disabled, false);
+  const portableReleaseUrl = "https://github.com/BigPizzaV3/CodexPlusPlus/releases/tag/v2.9.20";
+  const portable = show({ portableReleaseUrl });
+  assert.match(words(portable), /ZIP.*解压覆盖/);
+  assert.doesNotMatch(words(portable), /立即更新|暂未提供/);
+  action(portable, "前往发布页").onClick();
+  assert.deepEqual(opened, [portableReleaseUrl]);
   for (const fields of [{ assetName: null }, { assetUrl: null }, { assetName: " " }, { assetUrl: " " }]) {
     const missing = show(fields);
     assert.match(words(missing), /暂未提供适用于当前系统的安装包/);
@@ -919,12 +926,14 @@ test("更新弹窗和设置均要求完整的本机安装包信息", () => {
 });
 
 test("只有新版本显示安装包和可展开说明，已下载的更新可直接安装", () => {
+  const opened: string[] = [];
   const about = evaluate(functionSource("AboutScreen").replace(/^export /, ""), {
     CxSection: "section", CxCard: "article", CxRow: "row", CxBadge: "badge", Switch: "switch", TaskProgressBox: "progress",
     AppSelect: "select", Input: "input", APP_LOGO_URL: "test", RefreshCw: "refresh", Download: "download", ReleaseNotes: "notes",
     hasUpdateAsset,
   });
   const render = (updateAvailable: boolean, downloaded = false, overrides: Props = {}) => about({
+    actions: { openExternalUrl: (url: string) => opened.push(url) },
     sections: ["app-settings-update"], form: {}, updateInstallProgress: { active: false }, updateSettingsPending: false,
     update: { updateAvailable, downloaded, latestVersion: "2", assetName: "app.zip", assetUrl: "https://example.test/app.zip", releaseSummary: "changes", ...overrides },
   });
@@ -948,6 +957,13 @@ test("只有新版本显示安装包和可展开说明，已下载的更新可�
   assert.match(detail(render(true, true, { autoRestart: true })), /自动重启/);
   assert.match(detail(render(true, true, { autoRestart: false })), /重新打开 Codex\+\+/);
   assert.doesNotMatch(detail(render(true, true)), /自动重启/);
+  const portableReleaseUrl = "https://github.com/BigPizzaV3/CodexPlusPlus/releases/tag/v2.9.20";
+  const portable = render(true, true, { portableReleaseUrl });
+  assert.match(detail(portable), /ZIP.*解压覆盖/);
+  assert.doesNotMatch(words(portable), /下载并安装|已下载/);
+  assert.ok(!views(portable).some(({ props }) => props.label === "有可用更新时自动下载"));
+  action(portable, "前往发布页").onClick();
+  assert.deepEqual(opened, [portableReleaseUrl]);
 });
 
 test("Computer Use 接入分组：没有已接入项时自动展开；接入与移除只操作选中的客户端", () => {

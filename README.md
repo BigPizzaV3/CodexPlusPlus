@@ -206,7 +206,7 @@ Codex++ 是 AI 编程 Agent 的统一管理应用，构建于万物皆拓展的�
   </tr>
   <tr>
     <td valign="top"><strong>🪪 Codex 登录身份 · 新</strong><br>ChatGPT 账号或纯 API；纯 API 下打开「解锁更多入口」，用 API Key 也能进 ChatGPT 专属入口。</td>
-    <td valign="top"><strong>⬇️ 后台更新</strong><br>发现新版本先在后台下好安装包，侧栏提示，点「安装」才安装。</td>
+    <td valign="top"><strong>⬇️ 后台更新</strong><br>安装版可在后台下载更新，点「安装」后生效。Windows 便携版会提示前往发布页下载 ZIP。</td>
   </tr>
 </table>
 
@@ -389,6 +389,8 @@ Codex++ 自带的 Codex 增强（插件市场解锁、模型白名单、原生 F
 | Windows · x64 | `CodexPlusPlus-*-windows-x64-setup.exe` |
 | Windows · ARM64（2.9.1 起） | `CodexPlusPlus-*-windows-arm64-setup.exe` |
 | macOS · Apple Silicon / Intel | `CodexPlusPlus-*-macos-universal.dmg` |
+
+Windows 便携版请按设备架构选择 `windows-x64.zip` 或 `windows-arm64.zip` 结尾的压缩包。更新时点「前往发布页」下载新版 ZIP，从托盘退出 Codex++，再解压覆盖原目录。
 
 首次打开会有两步的启动引导：连接模型、启动 Codex。也可以跳过，按下面自己来。
 

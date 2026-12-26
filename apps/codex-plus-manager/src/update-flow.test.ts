@@ -249,6 +249,13 @@ test("有可用更新时自动下载：只下载不安装，下好后标记已�
   await download({ ...release, downloaded: true });
   assert.equal(calls.length, 0);
 
+  // 便携版即使收到旧窗口的安装包信息，也必须清掉下载状态且不调用安装器下载命令。
+  const portable = { ...release, portableReleaseUrl: "https://github.com/BigPizzaV3/CodexPlusPlus/releases/tag/v1.11.0" };
+  await download(portable);
+  await download({ ...portable, downloaded: true });
+  assert.equal(calls.length, 0);
+  assert.equal(states.at(-1), null);
+
   // 关掉「有可用更新时自动下载」：不下载。
   const offNotifications = new UpdateNotifications(() => ({ getItem: () => null, setItem: () => {} }));
   offNotifications.setPreferences({ autoCheck: true, skippedVersion: "", autoDownload: false });

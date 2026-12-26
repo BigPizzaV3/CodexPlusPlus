@@ -745,6 +745,7 @@ export function AboutScreen({
   actions: Actions;
 }) {
   const version = overview?.current_version ?? update?.currentVersion ?? "-";
+  const portableUrl = update?.portableReleaseUrl;
   const openUrl = (url: string) => void actions.openExternalUrl(url);
   const shown = (id: string) => sections.includes(id);
   return (
@@ -761,6 +762,7 @@ export function AboutScreen({
               const downloading = !ready && download?.state === "downloading";
               const detail = () => {
                 if (!latest) return update?.latestVersion ? t("已是最新版本") : t("尚未检查更新");
+                if (portableUrl) return t("当前为 Windows 便携版。请下载对应架构的 ZIP，退出 Codex++ 后解压覆盖当前目录。");
                 if (!installable) return t("此版本暂未提供适用于当前系统的安装包。");
                 if (ready) return update?.autoRestart
                   ? t("新版本已下载，点「安装」更新；安装时 Codex++ 会关闭并自动重启")
@@ -781,7 +783,11 @@ export function AboutScreen({
                   tooltip={download?.state === "failed" ? download.message : undefined}
                 >
                   <button className="cx-secondary" disabled={updateSettingsPending || updateInstallProgress.active} onClick={() => void actions.checkUpdate()} type="button"><RefreshCw />{t("检查更新")}</button>
-                  {latest ? (
+                  {latest && portableUrl ? (
+                    <button className="cx-primary" disabled={updateSettingsPending} onClick={() => openUrl(portableUrl)} type="button">
+                      <Download />{t("前往发布页")}
+                    </button>
+                  ) : latest ? (
                     <button className="cx-primary" disabled={!installable || updateSettingsPending || updateInstallProgress.active} onClick={() => void actions.performUpdate()} type="button">
                       <Download />
                       {updateInstallProgress.active ? t("正在安装…") : ready ? t("安装") : t("下载并安装")}
@@ -798,13 +804,13 @@ export function AboutScreen({
             >
               <Switch label={t("启动时自动检查更新")} on={form.updateAutoCheck !== false} onToggle={() => onFormChange({ ...form, updateAutoCheck: form.updateAutoCheck === false })} />
             </CxRow>
-            <CxRow
+            {!portableUrl ? <CxRow
               detail={t("在后台把安装包下好，但不安装；点「安装」才更新")}
               title={t("有可用更新时自动下载")}
               tooltip={t("检查到新版本后，在后台下载安装包并校验，下好后这里和侧栏会提示「安装」。不会自动安装，也不会重启 Codex++。")}
             >
               <Switch label={t("有可用更新时自动下载")} on={form.updateAutoDownload !== false} onToggle={() => onFormChange({ ...form, updateAutoDownload: form.updateAutoDownload === false })} />
-            </CxRow>
+            </CxRow> : null}
             <CxRow
               detail={t("稳定通道仅推送正式版本；预发布通道可提前体验 Beta / RC 测试版")}
               title={t("更新通道")}
@@ -821,7 +827,7 @@ export function AboutScreen({
                 value={form.updateChannel === "beta" ? "beta" : "stable"}
               />
             </CxRow>
-            <CxRow
+            {!portableUrl ? <CxRow
               detail={t("留空使用 GitHub 官方直连；填 https:// 镜像前缀或含 {url} 模板可加速下载。安装包始终对照官方 SHA256SUMS.txt 校验，不通过将拒绝安装")}
               title={t("安装包下载源（可选）")}
             >
@@ -834,7 +840,7 @@ export function AboutScreen({
                 spellCheck={false}
                 value={form.updateDownloadMirror ?? ""}
               />
-            </CxRow>
+            </CxRow> : null}
             {update?.updateAvailable && update.releaseSummary ? (
               <details className="app-update-notes cx-set-disclosure">
                 <summary>{tf("{0} 更新说明", [update.latestVersion ?? ""])}</summary>
@@ -842,7 +848,7 @@ export function AboutScreen({
               </details>
             ) : null}
           </CxCard>
-          <TaskProgressBox completedTitle={t("上次更新结果")} progress={updateInstallProgress} title={t("安装包更新进度")} />
+          {!portableUrl ? <TaskProgressBox completedTitle={t("上次更新结果")} progress={updateInstallProgress} title={t("安装包更新进度")} /> : null}
         </CxSection>
       </div> : null}
       {shown("app-settings-about") ? <div className="cx-set-group" id="app-settings-about">

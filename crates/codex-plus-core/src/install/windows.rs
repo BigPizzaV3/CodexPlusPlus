@@ -138,6 +138,26 @@ fn owns_uninstaller(plan: &WindowsEntrypointPlan, installed: Option<&Path>) -> b
         && std::fs::symlink_metadata(&plan.uninstaller_path).is_ok_and(|meta| meta.is_file())
 }
 
+/// 只给本次运行的、确属 NSIS 管理的副本传安装目录。便携版可以和安装版共存。
+#[cfg(any(windows, test))]
+fn update_installation_dir(exe: &Path, registered: Option<&Path>) -> Option<PathBuf> {
+    let dir = exe.parent().filter(|dir| dir.is_absolute())?;
+    let plan = build_windows_entrypoint_plan(&InstallOptions {
+        launcher_path: Some(exe.to_owned()),
+        install_root: Some(dir.to_owned()),
+        ..InstallOptions::default()
+    });
+    owns_uninstaller(&plan, registered).then(|| crate::paths::strip_verbatim_prefix(dir))
+}
+
+#[cfg(windows)]
+pub(crate) fn current_installation_dir() -> Option<PathBuf> {
+    let registered =
+        registered_installation(crate::windows_integration::read_current_user_string_values)
+            .ok()?;
+    update_installation_dir(&std::env::current_exe().ok()?, registered.as_deref())
+}
+
 /// 仅首次安装补建；后续缺失说明用户选择了无桌面图标，不能用缺失判定首次安装。
 #[cfg(any(windows, test))]
 fn create_desktop_shortcut_on_first_install(
@@ -322,6 +342,28 @@ mod tests {
         assert!(!owns_uninstaller(&plan(&portable), None));
         assert!(!owns_uninstaller(&plan(&portable), registration.as_deref()));
         assert!(owns_uninstaller(&plan(&installed), registration.as_deref()));
+    }
+
+    #[test]
+    fn update_only_targets_the_running_registered_copy_with_an_uninstaller() {
+        let root = tempfile::tempdir().unwrap();
+        let installed = root.path().join("应用程序 1").join("Codex++");
+        let portable = root.path().join("ZIP");
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::create_dir(&portable).unwrap();
+        let exe = installed.join("codex-plus-plus.exe");
+        assert_eq!(update_installation_dir(&exe, Some(&installed)), None);
+        std::fs::write(installed.join("uninstall.exe"), b"NSIS").unwrap();
+        std::fs::write(portable.join("uninstall.exe"), b"other product").unwrap();
+        assert_eq!(update_installation_dir(&exe, None), None);
+        assert_eq!(
+            update_installation_dir(&portable.join("codex-plus-plus.exe"), Some(&installed)),
+            None
+        );
+        assert_eq!(
+            update_installation_dir(&exe, Some(&installed)),
+            Some(crate::paths::strip_verbatim_prefix(&installed))
+        );
     }
 
     #[test]

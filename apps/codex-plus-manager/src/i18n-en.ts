@@ -2184,6 +2184,8 @@ export const EN_PLAIN: Record<string, string> = {
   "关闭更新提示": "Close update notification",
   "也可随时在「设置 → 版本与更新」里检查和安装。": "You can also check for and install updates in Settings → Version & updates at any time.",
   "此版本暂未提供适用于当前系统的安装包。": "An installer for your system is not available for this version yet.",
+  "当前为 Windows 便携版。请下载对应架构的 ZIP，退出 Codex++ 后解压覆盖当前目录。": "You're using the portable Windows version. Download the ZIP for your architecture, quit Codex++, then extract it over the current folder.",
+  "前往发布页": "Open release page",
   "立即更新": "Update now",
   "关闭提示": "Close",
   "今日不再提示": "Don't remind me today",

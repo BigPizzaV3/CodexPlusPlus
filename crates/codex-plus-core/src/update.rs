@@ -88,6 +88,7 @@ pub struct UpdateCheck {
     pub prerelease: bool,
     pub channel: String,
     pub update_available: bool,
+    pub portable_release_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -543,7 +544,39 @@ pub async fn check_for_update_with_channel(
     channel: UpdateChannel,
 ) -> anyhow::Result<UpdateCheck> {
     let release = fetch_latest_release_for_channel(channel).await?;
+    update_check(current_version, channel, release, is_windows_portable())
+}
+
+pub fn is_windows_portable() -> bool {
+    #[cfg(windows)]
+    {
+        crate::install::windows::current_installation_dir().is_none()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn update_check(
+    current_version: &str,
+    channel: UpdateChannel,
+    mut release: Release,
+    portable: bool,
+) -> anyhow::Result<UpdateCheck> {
     let update_available = is_newer_version(&release.version, current_version)?;
+    // Windows ZIP 与安装版可共用状态目录。便携版只展示对应发布页，不能复用缓存的安装器。
+    let portable_release_url = portable.then(|| {
+        release.asset_name = None;
+        release.asset_url = None;
+        release.asset_sha256 = None;
+        release.checksums_url = None;
+        let releases = format!("https://github.com/{DEFAULT_REPOSITORY}/releases");
+        match installer_version(&release.version) {
+            Some(version) => format!("{releases}/tag/v{version}"),
+            None => releases,
+        }
+    });
     Ok(UpdateCheck {
         current_version: current_version.to_string(),
         latest_version: Some(release.version),
@@ -555,6 +588,7 @@ pub async fn check_for_update_with_channel(
         prerelease: release.prerelease,
         channel: channel.as_str().to_string(),
         update_available,
+        portable_release_url,
     })
 }
 
@@ -1178,19 +1212,19 @@ pub fn download_asset_to(
         "arch": std::env::consts::ARCH,
     }))?;
     crate::settings::atomic_write(&marker, &completed)?;
-    // 历史安装包会一直留在 updates/ 里占磁盘（#2544）：每次下载成功后只保留
-    // 最近 `UPDATE_KEEP_INSTALLERS` 个安装包（含本次），其余删除。清理失败
-    // 不影响本次更新。
-    prune_old_installers(download_dir, &path);
+    // 下载成功后清理被跳过的旧版本。其他通道或并发任务已下载的更新版本仍可使用。
+    if let Some(version) = installer_asset_stem(&path).and_then(installer_file_version) {
+        prune_installers(download_dir, version, Ordering::is_lt);
+    }
     Ok(path)
 }
-
-const UPDATE_KEEP_INSTALLERS: usize = 2;
 
 fn remove_inactive_installer(path: &Path) -> bool {
     // 与 acquire 共用锁，确保检查后、删除前没有新的安装任务开始复用这个文件。
     let downloads = DOWNLOADS.lock().unwrap_or_else(|err| err.into_inner());
-    if downloads.get(path).and_then(Weak::upgrade).is_some() || std::fs::remove_file(path).is_err()
+    if downloads.get(path).and_then(Weak::upgrade).is_some()
+        || !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+        || std::fs::remove_file(path).is_err()
     {
         return false;
     }
@@ -1198,35 +1232,18 @@ fn remove_inactive_installer(path: &Path) -> bool {
     true
 }
 
-fn prune_old_installers(download_dir: &Path, current: &Path) {
-    let Ok(entries) = std::fs::read_dir(download_dir) else {
-        return;
-    };
-    let mut installers: Vec<(std::time::SystemTime, PathBuf)> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path != current && installer_asset_stem(path).is_some())
-        .filter_map(|path| {
-            let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
-            Some((modified, path))
-        })
-        .collect();
-    if installers.is_empty() {
-        return;
-    }
-    installers.sort_by(|left, right| right.0.cmp(&left.0));
-    for (_, stale) in installers
-        .into_iter()
-        .skip(UPDATE_KEEP_INSTALLERS.saturating_sub(1))
-    {
-        remove_inactive_installer(&stale);
-    }
-}
-
 /// 已经装上的版本不再需要安装包（#3094）：启动时删掉 `updates/` 里版本号不高于当前运行版本的
 /// 安装包及其完成标记，比当前新的（后台已下好、还没装）保留。文件名里认不出版本号的不动。
 /// 安装器可能还在收尾、文件被占用时删不掉，留到下次启动再删。返回删掉的安装包。
 pub fn prune_installed_installers(download_dir: &Path, current_version: &str) -> Vec<PathBuf> {
+    prune_installers(download_dir, current_version, Ordering::is_le)
+}
+
+fn prune_installers(
+    download_dir: &Path,
+    current_version: &str,
+    expired: impl Fn(Ordering) -> bool,
+) -> Vec<PathBuf> {
     let Some(current) = installer_version(current_version) else {
         return Vec::new();
     };
@@ -1238,7 +1255,7 @@ pub fn prune_installed_installers(download_dir: &Path, current_version: &str) ->
         let Some(version) = installer_asset_stem(&path).and_then(installer_file_version) else {
             continue;
         };
-        if !compare_version_tags(version, current).is_ok_and(Ordering::is_le) {
+        if !compare_version_tags(version, current).is_ok_and(&expired) {
             continue;
         }
         if remove_inactive_installer(&path) {
@@ -1300,6 +1317,9 @@ fn installer_file_version(stem: &str) -> Option<&str> {
 fn installer_asset_stem(path: &Path) -> Option<&str> {
     let name = path.file_name()?.to_str()?;
     let lower = name.to_ascii_lowercase();
+    if lower.ends_with("-windows-x64.zip") || lower.ends_with("-windows-arm64.zip") {
+        return name.get(..name.len() - 4);
+    }
     let suffix = [
         ".pkg.tar.zst",
         ".pkg.tar.xz",
@@ -1527,11 +1547,29 @@ fn check_linux_installer_status(
     Ok(())
 }
 
+#[cfg(any(windows, test))]
+fn nsis_directory_arg(path: &Path, install_dir: &Path) -> Option<std::ffi::OsString> {
+    let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+    if !name.ends_with("setup.exe") {
+        return None;
+    }
+    let mut arg = std::ffi::OsString::from("/D=");
+    arg.push(install_dir);
+    Some(arg)
+}
+
 pub fn launch_installer(path: &Path) -> anyhow::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        std::process::Command::new(path)
+        let dir = crate::install::windows::current_installation_dir()
+            .ok_or_else(|| anyhow::anyhow!("Windows 便携版请从发布页下载 ZIP 并手动覆盖。"))?;
+        let mut command = std::process::Command::new(path);
+        if let Some(arg) = nsis_directory_arg(path, &dir) {
+            // NSIS 要求 /D= 放在最后，含空格也不能加引号。
+            command.raw_arg(arg);
+        }
+        command
             .creation_flags(crate::windows_integration::CREATE_NO_WINDOW)
             .spawn()
             .map(|_| ())
@@ -1566,47 +1604,92 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
-    #[test]
-    fn prune_old_installers_keeps_only_recent_installers() {
-        let directory = tempfile::tempdir().unwrap();
-        let current = directory.path().join("CodexPlusPlus-9.9.9.exe");
-        std::fs::write(&current, b"current").unwrap();
-        for (index, name) in [
-            "old-1.exe",
-            "old-2.dmg",
-            "old-3.exe",
-            "notes.txt",
-        ]
-        .iter()
-        .enumerate()
-        {
-            let path = directory.path().join(name);
-            std::fs::write(&path, b"x").unwrap();
-            let stamp = std::time::SystemTime::now()
-                - std::time::Duration::from_secs(100 - index as u64);
-            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-            file.set_modified(stamp).unwrap();
+    fn windows_release(version: &str) -> Release {
+        Release {
+            version: format!("v{version}"),
+            url: "https://example.test/ignored".into(),
+            body: "release notes".into(),
+            asset_name: Some(format!("CodexPlusPlus-{version}-windows-x64-setup.exe")),
+            asset_url: Some("https://example.test/setup.exe".into()),
+            asset_sha256: Some(sha256_hex(b"setup")),
+            checksums_url: Some("https://example.test/SHA256SUMS.txt".into()),
+            prerelease: version.contains('-'),
         }
-        prune_old_installers(directory.path(), &current);
-        assert!(current.exists(), "本次下载的安装包必须保留");
-        let remaining: Vec<String> = std::fs::read_dir(directory.path())
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|entry| entry.file_name().to_string_lossy().to_string())
-            .collect();
-        // 时间戳：old-3 最新，old-2 次之，old-1 最旧。只保留当前 + 最新的 1 个。
-        assert!(
-            remaining.iter().any(|name| name == "old-3.exe"),
-            "最新的历史安装包应保留：{remaining:?}"
+    }
+
+    #[test]
+    fn portable_check_keeps_release_notes_and_official_tag_but_no_installer() {
+        let release = windows_release("2.9.20-beta.1");
+        let portable = update_check("2.9.12", UpdateChannel::Beta, release.clone(), true).unwrap();
+        assert!(portable.update_available && portable.prerelease);
+        assert_eq!(portable.release_summary, "release notes");
+        assert_eq!(portable.latest_version.as_deref(), Some("v2.9.20-beta.1"));
+        assert_eq!(
+            portable.portable_release_url.as_deref(),
+            Some("https://github.com/BigPizzaV3/CodexPlusPlus/releases/tag/v2.9.20-beta.1")
         );
-        assert!(
-            !remaining.iter().any(|name| name == "old-1.exe" || name == "old-2.dmg"),
-            "更旧的安装包应被清理：{remaining:?}"
+        assert_eq!(portable.asset_name, None);
+        assert_eq!(portable.asset_url, None);
+        assert_eq!(portable.asset_sha256, None);
+        assert_eq!(portable.checksums_url, None);
+        let installed =
+            update_check("2.9.12", UpdateChannel::Beta, release.clone(), false).unwrap();
+        assert_eq!(installed.portable_release_url, None);
+        assert_eq!(installed.asset_name, release.asset_name);
+        assert_eq!(installed.asset_sha256, release.asset_sha256);
+    }
+
+    #[test]
+    fn nsis_uses_one_unquoted_directory_argument_only_for_setup_exe() {
+        let dir = Path::new(r"C:\Program Files\应用\Codex++");
+        let setup = Path::new("CodexPlusPlus-2.9.20-windows-x64-setup.EXE");
+        assert_eq!(
+            nsis_directory_arg(setup, dir).unwrap(),
+            std::ffi::OsStr::new(r"/D=C:\Program Files\应用\Codex++")
         );
-        assert!(
-            remaining.iter().any(|name| name == "notes.txt"),
-            "非安装包文件不得删除：{remaining:?}"
+        assert_eq!(
+            nsis_directory_arg(Path::new("CodexPlusPlus.msi"), dir),
+            None
         );
+    }
+
+    #[test]
+    fn download_prunes_skipped_versions_but_preserves_other_files_and_active_jobs() {
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        let keep = [
+            "CodexPlusPlus-2.9.20-windows-arm64-setup.exe",
+            "CodexPlusPlus-2.10.0-windows-x64-setup.exe",
+            "CodexPlusPlus-2.9.11-notes.zip",
+            "OtherApp-2.9.11-windows-x64-setup.exe",
+            "notes.txt",
+        ];
+        let expired = [
+            "CodexPlusPlus-2.9.19-windows-x64-setup.exe",
+            "CodexPlusPlus-2.9.20-rc.2-windows-arm64.zip",
+        ];
+        for name in keep.iter().chain(&expired) {
+            let path = dir.join(name);
+            std::fs::write(&path, b"x").unwrap();
+            std::fs::write(completion_marker(&path), b"1").unwrap();
+        }
+        let active = windows_release("2.9.18");
+        let _guard = InstallerDownload::acquire(&active, dir).unwrap();
+        let active_path = installer_path(&active, dir).unwrap();
+        std::fs::write(&active_path, b"active").unwrap();
+        let release = windows_release("2.9.20");
+        let current = download_asset_to(&release, b"setup", dir).unwrap();
+        assert_eq!(downloaded_installer(&release, dir), Some((current, 5)));
+        assert!(active_path.exists());
+        for name in keep.iter().chain(&expired) {
+            let path = dir.join(name);
+            assert_eq!(path.exists(), keep.contains(name), "{name}");
+            assert_eq!(
+                completion_marker(&path).exists(),
+                keep.contains(name),
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]

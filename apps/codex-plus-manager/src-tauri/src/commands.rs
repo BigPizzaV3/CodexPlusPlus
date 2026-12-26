@@ -11005,6 +11005,7 @@ pub async fn check_update() -> CommandResult<Value> {
                     "prerelease": update.prerelease,
                     "channel": update.channel,
                     "updateAvailable": update.update_available,
+                    "portableReleaseUrl": update.portable_release_url,
                     // 安装包是否已经在后台下好：界面据此显示「安装」而不是「下载并安装」。
                     "downloaded": downloaded,
                     "downloading": downloading,
@@ -11037,7 +11038,7 @@ fn update_download_dir() -> std::path::PathBuf {
 }
 
 fn update_download_state(update: &codex_plus_core::update::UpdateCheck) -> (bool, bool) {
-    if !update.update_available {
+    if !update.update_available || update.portable_release_url.is_some() {
         return (false, false);
     }
     let release = codex_plus_core::update::Release {
@@ -11085,6 +11086,12 @@ pub async fn download_update(
             json!({ "downloaded": false }),
         );
     };
+    if codex_plus_core::update::is_windows_portable() {
+        return failed(
+            "Windows 便携版请从发布页下载 ZIP 并手动覆盖。",
+            json!({ "downloaded": false }),
+        );
+    }
     let dir = update_download_dir();
     let download = if wait_only == Some(true) {
         codex_plus_core::update::wait_for_update_download(&release, &dir).await
@@ -11191,6 +11198,12 @@ where
             }),
         );
     };
+    if codex_plus_core::update::is_windows_portable() {
+        return failed(
+            "Windows 便携版请从发布页下载 ZIP 并手动覆盖。",
+            json!({ "currentVersion": codex_plus_core::version::VERSION, "progress": 0 }),
+        );
+    }
     let download_dir = update_download_dir();
     let options = configured_update_download_options();
     let mut restore = None;
