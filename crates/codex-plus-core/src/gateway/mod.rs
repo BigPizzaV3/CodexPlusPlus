@@ -55,6 +55,7 @@ pub(crate) mod native_images;
 pub mod key_pool;
 pub mod meta_sync;
 pub mod model_sync;
+pub mod native_models;
 pub mod opencode;
 pub mod otlp;
 pub mod own_models;

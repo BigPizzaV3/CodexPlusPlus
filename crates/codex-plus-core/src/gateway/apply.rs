@@ -378,11 +378,14 @@ fn write_agent_config(
         .into_agent_scope(agent);
     let default_model = binding_default_model(&gateway, binding);
     let (selected_model, _) = crate::model_suffix::parse_model_suffix(binding.model.trim());
-    route::check_selected_default(
-        &gateway,
-        binding,
-        if default_model.is_empty() { &selected_model } else { &default_model },
-    )?;
+    // 固定的原生 ID 失效时仍需刷新其余模型和带前缀入口。默认 ID 继续由请求路由严格校验。
+    if binding.native_model_default(&default_model).is_none() {
+        route::check_selected_default(
+            &gateway,
+            binding,
+            if default_model.is_empty() { &selected_model } else { &default_model },
+        )?;
+    }
     if route::is_disabled_group_model(&gateway, &binding.model)
         && default_model.is_empty()
     {
@@ -1135,7 +1138,13 @@ fn codex_model_metadata(
         // 不加后缀就分不开（与直连模式按模型聚合的写法一致，注入层会去掉后缀再显示），
         // 选中后输入框里也看得出是哪一家。注入层只认 24 个字以内的后缀，账号名太长时用供应商 id。
         // 「模型名后带供应商」关掉时，换成看不见的标记（每家不同），选择器照样分得清，界面上只显示模型名。
-        let display = if providers <= 1 {
+        let native = binding.native_model_default(&model);
+        let native_default = native.is_some();
+        let display = if native_default && gateway.model_suffix {
+            format!("{display}（原生 ID）")
+        } else if native_default {
+            format!("{display}{AUTO_MARK}")
+        } else if providers <= 1 {
             display
         } else if gateway.model_suffix {
             format!(
@@ -1146,12 +1155,17 @@ fn codex_model_metadata(
             format!("{display}{}", PROVIDER_MARK.repeat(index + 1))
         };
         fields.insert("display_name".into(), json!(display));
-        fields.insert("description".into(), json!(format!("{upstream} · {group}")));
+        let account = native
+            .and_then(|target| relay.accounts.iter().find(|account| account.id == target.credential_id))
+            .filter(|account| !account.name.trim().is_empty())
+            .map(|account| crate::gateway::accounts::mask_account_name(&account.name));
+        let owner = account.as_deref().unwrap_or(&group);
+        fields.insert("description".into(), json!(format!("{upstream} · {owner}")));
         fields.insert("codex_plus_group".into(), json!(group));
         fields.insert("codex_plus_group_id".into(), json!(relay.id));
         // 路由前缀只用于选供应商。官方线路用完整模板，第三方 GPT 只借上游的身份提示词，
         // 避免把官方的 code_mode_only 等能力带过去，也不用在配置里复制整段提示词（#3976）。
-        if model != upstream {
+        if model != upstream || native_default {
             if crate::official_login::member_uses_official_login_transport(relay) {
                 fields.insert("codex_plus_template_slug".into(), json!(upstream));
             } else if upstream.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("gpt-")) {
@@ -1176,7 +1190,8 @@ fn codex_model_metadata(
             .as_deref()
             .is_some_and(|alias| alias.eq_ignore_ascii_case(&model));
         if is_pinned_alias
-            || (route::strip_self_prefix(&relay.id, &model).eq_ignore_ascii_case(&canonical_key.1)
+            || (!native_default
+                && route::strip_self_prefix(&relay.id, &model).eq_ignore_ascii_case(&canonical_key.1)
                 && !seen_visible_provider_models.insert(canonical_key))
         {
             fields.insert("visibility".into(), json!("hide"));
@@ -2773,6 +2788,11 @@ fn enable_binding_inner(
     mut binding: AgentBinding,
 ) -> anyhow::Result<(GatewaySettings, bool)> {
     let gateway = ctx.gateway.load()?;
+    // 原生 ID 绑定按模型单独保存；旧版界面或未刷新的草稿不能清掉、复活或替换账号。
+    binding.native_model_defaults = gateway
+        .binding(agent)
+        .map(|current| current.native_model_defaults.clone())
+        .unwrap_or_default();
     // 路由组按 Agent 各自一份（#2972）：检查默认模型能不能路由时只看这个 Agent 的。
     ensure_routable(&gateway.for_agent(agent), &binding)?;
     if *agent == ToolId::Codex {
@@ -5652,6 +5672,11 @@ pub(crate) fn forget_provider_in(gateway: &mut GatewaySettings, id: &str) -> boo
             route::member_outlives_provider(remaining, id, &slug)
         };
         for binding in gateway.bindings.values_mut() {
+            for target in binding.native_model_defaults.values_mut() {
+                if target.selection.provider_id == id {
+                    target.selection.provider_removed = true;
+                }
+            }
             // 保留托管 slug，继续明确报错，不能清空后回落到 Codex 默认模型。
             for target in [
                 &mut binding.memory_extract_target,

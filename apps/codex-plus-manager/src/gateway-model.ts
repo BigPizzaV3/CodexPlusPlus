@@ -20,6 +20,7 @@ export type GroupSticky = "cache" | "session" | "sessionPersistent" | "sessionPe
 export type ClaudeRoleModels = { opus: string; sonnet: string; haiku: string; subagent: string };
 
 export type DefaultModelSelection = { providerId: string; upstreamModel: string; providerSource: string; providerRemoved?: boolean };
+export type NativeModelDefault = DefaultModelSelection & { credentialId?: string };
 
 export type MemoryTarget =
   | ({ kind: "provider"; reselect?: boolean } & DefaultModelSelection)
@@ -31,6 +32,7 @@ export type AgentBinding = {
   subscriptionResetPriority?: boolean;
   model: string;
   defaultModelSelection?: DefaultModelSelection | null;
+  nativeModelDefaults?: Record<string, NativeModelDefault>;
   extraModels: string[];
   claudeRoles: ClaudeRoleModels;
   unknownModel: UnknownModelPolicy;
@@ -121,6 +123,7 @@ export type GatewayPoolEntry = {
   protocol: "responses" | "chatCompletions" | "anthropicMessages" | "gemini";
   official: boolean;
   models: string[];
+  nonNativeModels?: string[];
   keyCount: number;
   /** 后端旧版没有这两个字段（直连模式里挑出来的供应商列表）。 */
   enabled?: boolean;
@@ -710,6 +713,8 @@ export function codexWebsocketPresentation(
 
 export type GatewayPayload = {
   gateway: GatewaySettings;
+  /** 仅在 Codex 视角填充，公共路由编辑器和其他 Agent 仍使用各自的规则。 */
+  nativeModelDefaults?: Record<string, NativeModelDefault>;
   port: number;
   helperRunning: boolean;
   codexProxyPending?: boolean;
@@ -1039,11 +1044,12 @@ const agentPayloads = new WeakMap<GatewayPayload, Map<string, GatewayPayload>>()
 export function payloadForAgent(payload: GatewayPayload | null, agent: string): GatewayPayload | null {
   if (!payload) return payload;
   const groups = groupsForAgent(payload, agent);
-  if (groups === payload.groups) return payload;
+  const nativeModelDefaults = agent === "codex" ? payload.gateway.bindings.codex?.nativeModelDefaults : undefined;
+  if (groups === payload.groups && nativeModelDefaults === payload.nativeModelDefaults) return payload;
   let cache = agentPayloads.get(payload);
   if (!cache) agentPayloads.set(payload, (cache = new Map()));
   let scoped = cache.get(agent);
-  if (!scoped) cache.set(agent, (scoped = { ...payload, groups }));
+  if (!scoped) cache.set(agent, (scoped = { ...payload, groups, nativeModelDefaults }));
   return scoped;
 }
 
@@ -1067,7 +1073,7 @@ export function payloadForGroupEditor(payload: GatewayPayload | null, agent: str
   const scoped = payloadForAgent(payload, agent);
   if (!scoped) return scoped;
   const exclude = scoped.gateway.bindings[groupOwner(agent)]?.poolExclude ?? [];
-  return { ...scoped, pool: agentPoolProviders(scoped, exclude) };
+  return { ...scoped, nativeModelDefaults: undefined, pool: agentPoolProviders(scoped, exclude) };
 }
 
 /** 模型组当作模型时的名字：`group/<组 id>`。 */
@@ -1095,6 +1101,53 @@ export function providerEnabled(entry: GatewayPoolEntry): boolean {
 /** Agent 能用的池内供应商：打开的，再去掉它「挑选」里排除的。 */
 export function agentPoolProviders(payload: GatewayPayload | null, exclude: string[] = []): GatewayPoolEntry[] {
   return (payload?.pool ?? []).filter((entry) => providerEnabled(entry) && !exclude.includes(entry.id));
+}
+
+export type NativeModelTarget = { providerId: string; credentialId?: string; label: string };
+
+function nativeTargets(entry: GatewayPoolEntry, model: string): NativeModelTarget[] {
+  const credentials = entry.credentials ?? [];
+  const usable = credentials.filter(({ settings }) => !settings.disabled &&
+    (!settings.models?.length || settings.models.some((name) => name.trim().toLowerCase() === model.toLowerCase())));
+  const name = maskAccountName(entry.name || entry.id);
+  if (entry.account || entry.official || credentials.some((credential) => credential.kind === "account")) {
+    return usable.filter((credential) => credential.kind === "account").map((credential) => ({
+      providerId: entry.id,
+      credentialId: credential.id,
+      label: maskAccountName(credential.label || name),
+    }));
+  }
+  return credentials.length && !usable.length ? [] : [{ providerId: entry.id, label: name }];
+}
+
+/** 按上游原生名去重。登录账号逐个列出，同一 API 供应商的 Key 池只列一项。 */
+export function nativeModelOptions(entries: GatewayPoolEntry[], exclude: string[]) {
+  const options = new Map<string, { model: string; targets: NativeModelTarget[] }>();
+  for (const entry of entries) {
+    if (!providerEnabled(entry) || exclude.includes(entry.id)) continue;
+    const skip = new Set([...(entry.nonNativeModels ?? []), ...(entry.imageModels ?? [])].map((model) => model.toLowerCase()));
+    for (const model of entry.models) {
+      const key = model.toLowerCase();
+      if (skip.has(key)) continue;
+      skip.add(key);
+      const targets = nativeTargets(entry, model);
+      if (!targets.length) continue;
+      const existing = options.get(key);
+      if (existing) existing.targets.push(...targets);
+      else options.set(key, { model, targets });
+    }
+  }
+  return options;
+}
+
+export function nativeModelTarget(payload: GatewayPayload, choice: NativeModelDefault, exclude: string[]) {
+  const model = choice.upstreamModel;
+  const provider = servingProviders(payload, model, exclude).find((entry) => entry.id === choice.providerId);
+  if (choice.providerRemoved || !provider || (provider.source ?? "") !== choice.providerSource) return;
+  // 账号被替换但槽位没变时，由后端根据身份摘要核对。失效的裸名不会出现在实际目录中。
+  const codex = payload.agents.find((agent) => agent.agent === "codex");
+  if (codex && !codex.models.some((slug) => slug.toLowerCase() === model.toLowerCase())) return;
+  return nativeTargets(provider, model).find((target) => target.credentialId === choice.credentialId);
 }
 
 /** Agent 能用的全部模型：池内供应商的模型（去重，按池顺序）+ 有成员的模型组。与后端 `pool_models` 一致。 */
@@ -1132,6 +1185,8 @@ export function qualifiedProvider(payload: GatewayPayload | null, model: string,
 export function modelRoutable(payload: GatewayPayload | null, model: string, exclude: string[] = []): boolean {
   if (disabledGroup(payload, model)) return false;
   const lower = model.trim().toLowerCase();
+  const native = payload?.nativeModelDefaults?.[lower];
+  if (payload && native) return Boolean(nativeModelTarget(payload, native, exclude));
   return agentModels(payload, exclude).some((known) => known.toLowerCase() === lower) || qualifiedProvider(payload, model.trim(), exclude) !== null;
 }
 
@@ -1312,9 +1367,10 @@ export function pickerSections(
       .filter((model) => providerHit || matches(query, model, `${entry.id}/${model}`))
       .flatMap((model) => {
         const groupDisabled = Boolean(disabledGroup(payload, model));
+        const native = payload.nativeModelDefaults?.[model.toLowerCase()];
         const multi = servingProviders(payload, model, exclude).length > 1;
-        if (multi && !groupDisabled && !shared.some((known) => known.toLowerCase() === model.toLowerCase())) shared.push(model);
-        const value = multi || groupDisabled ? `${entry.id}/${model}` : model;
+        if (multi && !native && !groupDisabled && !shared.some((known) => known.toLowerCase() === model.toLowerCase())) shared.push(model);
+        const value = native || multi || groupDisabled ? `${entry.id}/${model}` : model;
         if (unlisted.has(value.toLowerCase())) return [];
         return [{
           model: value,
@@ -1325,6 +1381,13 @@ export function pickerSections(
       });
     if (items.length) sections.push({ key: `provider:${entry.id}`, title: maskAccountName(entry.name), avatar: avatar(entry.name), items });
   }
+  const nativeItems = Object.values(payload.nativeModelDefaults ?? {}).flatMap((choice) => {
+    const target = nativeModelTarget(payload, choice, exclude);
+    const model = choice.upstreamModel;
+    if (!target || !matches(query, model, target.label, target.providerId)) return [];
+    return [{ model, label: prettyModelName(model), sub: target.label, avatar: avatar(target.label) }];
+  });
+  if (nativeItems.length) sections.push({ key: "native", title: "原生模型 ID", avatar: "", items: nativeItems });
   const autoItems = shared
     .filter((model) => activeAutoGroup(payload, model))
     .map((model) => ({
@@ -1394,6 +1457,14 @@ export function providerDisplayName(payload: GatewayPayload | null, relayId?: st
 export function modelDisplay(payload: GatewayPayload | null, model: string, exclude: string[] = [], selection?: DefaultModelSelection | null): ModelView {
   const title = model.trim() || agentModels(payload, exclude)[0] || "";
   const selectedModel = modelSlugFromRowName(title);
+  const native = payload?.nativeModelDefaults?.[selectedModel.toLowerCase()];
+  if (payload && native) {
+    const target = nativeModelTarget(payload, native, exclude);
+    return {
+      title: prettyModelName(native.upstreamModel), sub: target?.label ?? native.providerId, group: false,
+      ...(!target ? { issue: "unavailable" as const } : {}),
+    };
+  }
   if (selection && selectedModel.toLowerCase() === `${selection.providerId}/${modelSlugFromRowName(selection.upstreamModel)}`.toLowerCase()) {
     const provider = payload?.pool.find((entry) => entry.id === selection.providerId);
     const unavailable = selection.providerRemoved || !provider || !providerEnabled(provider) || exclude.includes(provider.id)
@@ -2490,7 +2561,9 @@ export function unlistedModels(payload: GatewayPayload | null): Set<string> {
   };
   for (const group of payload?.groups ?? []) if (!group.disabled && group.hideMembers) add(group);
   if (payload?.gateway.autoModels !== false) {
-    for (const group of payload?.autoGroups ?? []) if (group.hideMembers && !group.hidden) add(group);
+    for (const group of payload?.autoGroups ?? []) {
+      if (group.hideMembers && !group.hidden && !payload?.nativeModelDefaults?.[group.name.toLowerCase()]) add(group);
+    }
   }
   return hidden;
 }

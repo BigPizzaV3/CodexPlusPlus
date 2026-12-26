@@ -1318,7 +1318,7 @@ export function ModelList({
         </button>
         {filters.length ? <span aria-hidden="true" className="gw-mp-rail-sep" /> : null}
         {filters.map((section) => {
-          const label = section.key === "group" || section.key === "auto" ? t(section.title) : section.title;
+          const label = section.key === "group" || section.key === "auto" || section.key === "native" ? t(section.title) : section.title;
           const active = sectionOnly === section.key;
           return (
             <button
@@ -1374,7 +1374,7 @@ export function ModelList({
             const provider = providersBySection.get(section.key);
             const singleScope = sectionOnly === section.key;
             const expanded = singleScope || (searching ? !closedSearchSections.includes(section.key) : openSections[section.key] ?? expandedByDefault(section.key));
-            const titleText = section.key === "group" || section.key === "custom" || section.key === "auto" || section.key === "current" ? t(section.title) : section.title;
+            const titleText = section.key === "group" || section.key === "custom" || section.key === "auto" || section.key === "current" || section.key === "native" ? t(section.title) : section.title;
             return (
             <section className="gw-mp-section" data-section={section.key} key={section.key}>
               <div className="gw-mp-heading">
@@ -1696,6 +1696,8 @@ function TierPicker({
   pinProvider?: boolean;
 }) {
   const empty = emptyLabel ?? t("同默认模型");
+  // 记忆和本机判定模型独立保存严格目标，不使用主对话的原生 ID 绑定。
+  if (pinProvider && payload?.nativeModelDefaults) payload = { ...payload, nativeModelDefaults: undefined };
   const [open, setOpen] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const selection = memoryTarget?.kind === "provider" ? memoryTarget : undefined;

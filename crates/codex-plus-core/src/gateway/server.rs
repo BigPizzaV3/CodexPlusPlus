@@ -781,7 +781,8 @@ pub(crate) async fn open_responses_for_agent(
             request_body.as_bytes(),
         );
     }
-    if *agent == ToolId::Codex && conversation_request
+    let native_pinned = super::native_models::is_pinned(&gateway, agent, model);
+    if *agent == ToolId::Codex && conversation_request && !native_pinned
         && let Some(binding) = gateway.active_binding(agent)
     {
         let (slug, _) = crate::model_suffix::parse_model_suffix(model.trim());
@@ -803,6 +804,7 @@ pub(crate) async fn open_responses_for_agent(
     if gateway.dynamic_routing.enabled
         && !route::is_claude_review(agent, model)
         && conversation_request
+        && !native_pinned
         && !super::subagent_models::pinned_child(&gateway, agent, session_headers, model)
         && !super::dynamic_route::is_websocket_continuation(&request)
     {
@@ -1455,7 +1457,10 @@ async fn handle_claude_messages(
     let cache_session =
         dsh_chat_cache_session(&agent, &dialect, session_header, &request, session.as_deref());
     let mut routed_model: Option<String> = None;
-    if gateway.dynamic_routing.enabled && !route::is_claude_review(&agent, &client_model) {
+    if gateway.dynamic_routing.enabled
+        && !route::is_claude_review(&agent, &client_model)
+        && !super::native_models::is_pinned(&gateway, &agent, &client_model)
+    {
         let signals = super::dynamic_route::RequestSignals::extract(&request, path, &client_model);
         let matched = match super::dynamic_route::evaluate_rules(
             &gateway.dynamic_routing,

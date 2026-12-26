@@ -2453,6 +2453,179 @@ fn selected_login(account: &str) -> String {
     }).to_string()
 }
 
+fn native_model_fixture() -> Fixture {
+    use codex_plus_core::gateway::store::GatewayProvider;
+    use codex_plus_core::settings::RelayAccount;
+
+    let fixture = fixture(57451);
+    let ctx = &fixture.ctx;
+    ctx.settings.save(&BackendSettings {
+        relay_profiles_enabled: true,
+        native_auth_selection: Some(codex_plus_core::settings::NativeAuthSelection::None),
+        ..Default::default()
+    }).unwrap();
+    let mut gateway = ctx.gateway.load().unwrap();
+    gateway.auto_models = false;
+    let models = "gpt-6.3-astra\ngpt-6.2-sol";
+    gateway.providers.push(GatewayProvider::new(RelayProfile {
+        id: "openapi".into(),
+        name: "API".into(),
+        relay_mode: RelayMode::PureApi,
+        base_url: "https://api.test/v1".into(),
+        api_key: "fixture".into(),
+        model: "gpt-6.3-astra".into(),
+        model_list: models.into(),
+        protocol: RelayProtocol::Responses,
+        ..Default::default()
+    }, "custom"));
+    gateway.providers.push(GatewayProvider::new(RelayProfile {
+        id: "chatgpt".into(),
+        name: "ChatGPT".into(),
+        relay_mode: RelayMode::Official,
+        protocol: RelayProtocol::Responses,
+        auth_contents: selected_login("first"),
+        accounts: vec![RelayAccount {
+            id: "second".into(),
+            name: "Astra".into(),
+            auth_contents: selected_login("second"),
+        }],
+        model: "gpt-6.3-astra".into(),
+        model_list: models.into(),
+        ..Default::default()
+    }, "chatgpt"));
+    ctx.gateway.save(&gateway).unwrap();
+    enable_binding(ctx, &ToolId::Codex, binding()).unwrap();
+    fixture
+}
+
+/// #3974：自动建组关闭时，原生 ID 与带前缀入口同时进网关列表和本地子代理目录。
+#[test]
+fn native_model_default_is_independent_of_auto_groups_and_preserves_the_account() {
+    use codex_plus_core::gateway::{credentials, native_models, route::resolve_plan, server::exposed_models};
+    use codex_plus_core::gateway::store::CredentialSettings;
+
+    let _state = crate::common::IsolatedTestState::new();
+    let fixture = native_model_fixture();
+    let ctx = &fixture.ctx;
+    let model = "gpt-6.3-astra";
+    let before = ctx.gateway.load().unwrap();
+    assert!(!exposed_models(&before, &ToolId::Codex).contains(&model.to_string()));
+    credentials::set_credential_settings(&ctx.gateway, "chatgpt", "official", CredentialSettings {
+        models: vec!["gpt-6.2-sol".into()],
+        ..Default::default()
+    }).unwrap();
+    assert!(native_models::save_default(&ctx.gateway, model, Some("chatgpt"), None).is_err());
+    assert!(native_models::save_default(&ctx.gateway, model, Some("chatgpt"), Some("official")).is_err());
+    native_models::save_default(&ctx.gateway, model, Some("chatgpt"), Some("second")).unwrap();
+    native_models::save_default(&ctx.gateway, "gpt-6.2-sol", Some("openapi"), None).unwrap();
+    // 旧窗口仍可能用保存前的表单更新 Agent 接入设置。
+    enable_binding(ctx, &ToolId::Codex, before.binding(&ToolId::Codex).unwrap().clone()).unwrap();
+    for auto in [false, true] {
+        ctx.gateway.update(|gateway| {
+            gateway.auto_models = auto;
+            Ok(())
+        }).unwrap();
+        refresh_enabled(ctx).unwrap();
+        let gateway = ctx.gateway.load().unwrap();
+        let listed = exposed_models(&gateway, &ToolId::Codex);
+        let catalog = codex_catalog(ctx);
+        let entries = catalog["models"].as_array().unwrap();
+        for slug in [model, "chatgpt/gpt-6.3-astra", "openapi/gpt-6.3-astra"] {
+            assert_eq!(listed.iter().filter(|item| *item == slug).count(), 1, "{slug}");
+            let entry = entries.iter().find(|entry| entry["slug"] == slug).unwrap();
+            assert_ne!(entry["visibility"], "hide", "{slug}");
+        }
+        let bare = entries.iter().find(|entry| entry["slug"] == model).unwrap();
+        let official = entries.iter().find(|entry| entry["slug"] == "chatgpt/gpt-6.3-astra").unwrap();
+        assert_eq!(bare["codex_plus_group_id"], "chatgpt");
+        assert_eq!(bare["context_window"], official["context_window"]);
+        assert_eq!(bare["supported_reasoning_levels"], official["supported_reasoning_levels"]);
+        assert!(bare["supported_reasoning_levels"].as_array().unwrap()
+            .iter().any(|level| level["effort"] == "ultra"));
+        for slug in [model, "GPT-6.3-ASTRA[1M]"] {
+            let plan = resolve_plan(&gateway, &ToolId::Codex, slug, None).unwrap();
+            assert_eq!(plan.candidates.len(), 1);
+            assert_eq!(plan.candidates[0].relay.id, "chatgpt");
+            assert_eq!(plan.candidates[0].relay.account_id, "second");
+            assert_eq!(plan.candidates[0].upstream_model, model);
+        }
+        for slug in ["openapi/gpt-6.3-astra", "gpt-6.2-sol"] {
+            let plan = resolve_plan(&gateway, &ToolId::Codex, slug, None).unwrap();
+            assert_eq!(plan.candidates.len(), 1);
+            assert_eq!(plan.candidates[0].relay.id, "openapi");
+        }
+    }
+    native_models::save_default(&ctx.gateway, model, None, None).unwrap();
+    let gateway = ctx.gateway.load().unwrap();
+    assert_eq!(resolve_plan(&gateway, &ToolId::Codex, model, None).unwrap().candidates.len(), 2);
+    assert_eq!(gateway.binding(&ToolId::Codex).unwrap().native_model_defaults.len(), 1);
+}
+
+#[test]
+fn native_model_default_never_hands_off_to_another_account_or_paid_api() {
+    use codex_plus_core::gateway::{credentials, native_models, route::resolve_plan, server::exposed_models};
+    use codex_plus_core::gateway::store::CredentialSettings;
+
+    let _state = crate::common::IsolatedTestState::new();
+    let fixture = native_model_fixture();
+    let ctx = &fixture.ctx;
+    let store = &ctx.gateway;
+    let model = "gpt-6.3-astra";
+    native_models::save_default(store, model, Some("chatgpt"), Some("second")).unwrap();
+    native_models::save_default(store, "gpt-6.2-sol", Some("chatgpt"), Some("official")).unwrap();
+    let mut selected = binding();
+    selected.model = model.into();
+    enable_binding(ctx, &ToolId::Codex, selected).unwrap();
+    let assert_blocked = || {
+        let gateway = store.load().unwrap();
+        for name in [model, ""] {
+            let error = resolve_plan(&gateway, &ToolId::Codex, name, None).err().unwrap();
+            assert!(error.to_string().contains("固定"), "{error}");
+        }
+        let listed = exposed_models(&gateway, &ToolId::Codex);
+        assert!(!listed.contains(&model.to_string()));
+        assert!(listed.contains(&format!("openapi/{model}")));
+        assert!(resolve_plan(&gateway, &ToolId::Codex, "openapi/gpt-6.3-astra", None).is_ok());
+    };
+    credentials::set_credential_settings(store, "chatgpt", "second", CredentialSettings {
+        disabled: true,
+        ..Default::default()
+    }).unwrap();
+    assert_blocked();
+    refresh_enabled(ctx).unwrap();
+    assert!(codex_catalog(ctx)["models"].as_array().unwrap().iter()
+        .any(|entry| entry["slug"] == "openapi/gpt-6.3-astra"));
+    credentials::set_credential_settings(store, "chatgpt", "second", Default::default()).unwrap();
+    set_provider_enabled(store, "chatgpt", false).unwrap();
+    assert_blocked();
+    set_provider_enabled(store, "chatgpt", true).unwrap();
+    set_pool_member(store, &[ToolId::Codex], "chatgpt", false).unwrap();
+    assert_blocked();
+    set_pool_member(store, &[ToolId::Codex], "chatgpt", true).unwrap();
+    let promoted = credentials::remove_account(store, "chatgpt", "official").unwrap();
+    let plan = resolve_plan(&promoted, &ToolId::Codex, model, None).unwrap();
+    assert_eq!(plan.candidates.len(), 1);
+    assert_eq!(plan.candidates[0].relay.id, "chatgpt");
+    assert!(plan.candidates[0].relay.account_id.is_empty());
+    assert!(resolve_plan(&promoted, &ToolId::Codex, "gpt-6.2-sol", None).is_err());
+    let provider = promoted.provider("chatgpt").unwrap().clone();
+    store.update(|gateway| {
+        let relay = &mut gateway.providers.iter_mut().find(|p| p.relay.id == "chatgpt").unwrap().relay;
+        relay.auth_contents = selected_login("replacement");
+        Ok(())
+    }).unwrap();
+    assert_blocked();
+    delete_provider(store, "chatgpt").unwrap();
+    assert_blocked();
+    store.update(|gateway| {
+        gateway.providers.push(provider);
+        Ok(())
+    }).unwrap();
+    assert_blocked();
+    native_models::save_default(store, model, Some("chatgpt"), Some("official")).unwrap();
+    assert!(resolve_plan(&store.load().unwrap(), &ToolId::Codex, model, None).is_ok());
+}
+
 #[test]
 fn explicit_native_selection_updates_managed_session_identity_without_changing_gateway_route() {
     use codex_plus_core::gateway::apply::sync_codex_identity_after_selection;

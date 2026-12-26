@@ -6,6 +6,7 @@ import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { localProxyReasons } from "./relay-local-proxy";
 import { Cable, ChevronRight, Layers3, Loader2, Waypoints } from "lucide-react";
 import { Avatar, MemberStatusLabel, Switch, type Notify, type Run } from "./gateway-ui";
+import { AppSelect } from "./AppSelect";
 import { ProviderBillingRefresh } from "./ProviderRowReadings";
 import { ProviderRowReadings, providerRowSubtitle } from "./ProviderRowReadings";
 import { GraceBadge, SubscriptionName } from "./SubscriptionExpiry";
@@ -16,11 +17,14 @@ import {
   groupModelId,
   maskAccountName,
   memberStatus,
+  nativeModelOptions,
+  nativeModelTarget,
   payloadForAgent,
   providerEnabled,
   validateDraft,
   type GatewayPayload,
   type GatewayPoolEntry,
+  type NativeModelTarget,
   groupsForAgent,
 } from "./gateway-model";
 import { Menu, MenuItem, MenuSeparator } from "./ManagementPages";
@@ -652,6 +656,9 @@ export function CodexProviderList({
           </CxRow>
         </CxCard>
       ) : null}
+      {mode === "aggregate" && payload ? (
+        <NativeModelDefaults busy={busy} entries={entries} payload={payload} run={run} />
+      ) : null}
       {showResetPriority ? (
         <CxCard>
           <CxRow
@@ -721,6 +728,95 @@ export function CodexProviderList({
         </>
       ) : null}
     </div>
+  );
+}
+
+function NativeModelDefaults({ payload, entries, busy, run }: {
+  payload: GatewayPayload;
+  entries: GatewayPoolEntry[];
+  busy: string | null;
+  run: Run;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [adding, setAdding] = useState("");
+  const binding = payload.gateway.bindings.codex;
+  const saved = Object.entries(binding?.nativeModelDefaults ?? {});
+  const options = useMemo(
+    () => nativeModelOptions(expanded ? entries : [], binding?.poolExclude ?? []),
+    [expanded, entries, binding?.poolExclude],
+  );
+  if (!entries.length && !saved.length) return null;
+  const models = [...options].filter(([key]) => !binding?.nativeModelDefaults?.[key])
+    .map(([value, { model }]) => ({ value, label: model }));
+  const pending = models.find((option) => option.value === adding);
+  const save = async (model: string, target?: NativeModelTarget) => {
+    const ok = await run("nativeModelDefault", "save_gateway_native_model_default", {
+      model, providerId: target?.providerId ?? null, credentialId: target?.credentialId ?? null,
+    }, t("保存原生模型设置"), true);
+    if (ok) setAdding("");
+  };
+  const targetSelect = (model: string, current?: NativeModelTarget) => {
+    const targets: NativeModelTarget[] = options.get(model.toLowerCase())?.targets ?? [];
+    const key = (target: NativeModelTarget) => JSON.stringify([target.providerId, target.credentialId]);
+    return (
+      <div style={{ width: "min(240px, 34vw)" }}>
+        <AppSelect
+          ariaLabel={tf("为 {0} 选择供应商或账号", [model])}
+          disabled={busy !== null || !targets.length}
+          onChange={(value) => {
+            const target = targets.find((item) => key(item) === value);
+            if (target) void save(model, target);
+          }}
+          options={targets.map((target) => ({
+            value: key(target), label: target.label, hint: maskAccountName(target.providerId),
+          }))}
+          placeholder={current?.label ?? t("选择供应商或账号")}
+          size="sm"
+          value={current ? key(current) : ""}
+        />
+      </div>
+    );
+  };
+  const rows = saved.map(([key, choice]) => ({
+    key, choice, current: nativeModelTarget(payload, choice, binding?.poolExclude ?? []),
+  }));
+  return (
+    <CxCard>
+      <CxRow
+        title={t("原生模型 ID")}
+        badges={rows.some((row) => !row.current) ? <CxBadge tone="warn">{t("固定目标不可用")}</CxBadge> : null}
+        detail={t("按模型固定供应商或账号，保留带前缀的入口。固定目标不可用时请求会报错。")}
+      >
+        <button className="cx-secondary" aria-expanded={expanded} onClick={() => setExpanded(!expanded)} type="button">
+          {expanded ? t("收起") : t("配置")}
+        </button>
+      </CxRow>
+      {expanded ? (
+        <>
+          {rows.map(({ key, choice, current }) => (
+            <CxRow key={key} title={choice.upstreamModel}
+              detail={current ? maskAccountName(current.providerId) : tf("{0} 已不可用，请重新选择或移除绑定", [maskAccountName(choice.providerId)])}>
+              {targetSelect(choice.upstreamModel, current)}
+              <button className="cx-secondary" disabled={busy !== null} onClick={() => void save(choice.upstreamModel)} type="button">
+                {t("移除")}
+              </button>
+            </CxRow>
+          ))}
+          {models.length ? (
+            <CxRow title={t("添加模型")}>
+              <div style={{ width: "min(240px, 34vw)" }}>
+                <AppSelect ariaLabel={t("选择模型")} disabled={busy !== null} onChange={setAdding}
+                  options={models} placeholder={t("选择模型")} size="sm" value={pending?.value ?? ""} />
+              </div>
+            </CxRow>
+          ) : null}
+          {pending ? <CxRow title={pending.label}>{targetSelect(pending.label)}</CxRow> : null}
+          {!models.length && !rows.length ? <CxRow title={t("请先为 Codex 启用提供对话模型的供应商")} /> : null}
+          <CxRow title={t("子代理模型目录")}
+            detail={t("保存后同步本地目录。已打开的会话若仍提示未知模型，请重启 Codex 或使用该目录的 app-server。")} />
+        </>
+      ) : null}
+    </CxCard>
   );
 }
 

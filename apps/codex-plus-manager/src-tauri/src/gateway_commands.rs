@@ -18,6 +18,7 @@ use codex_plus_core::gateway::apply::{
 use codex_plus_core::gateway::key_pool::{self, PoolSnapshot};
 use codex_plus_core::gateway::meta_sync;
 use codex_plus_core::gateway::model_sync;
+use codex_plus_core::gateway::native_models;
 use codex_plus_core::gateway::usage::{local_day, sessions::SessionUsage, shift_day, usage_range};
 use codex_plus_core::gateway::store::{
     AgentBinding, GatewayGroup, GatewaySettings, GatewayStore, KeyRotationMode,
@@ -39,6 +40,9 @@ pub struct GatewayPoolEntry {
     pub protocol: RelayProtocol,
     pub official: bool,
     pub models: Vec<String>,
+    /// 非对话、内部专用模型，不参与原生 ID 选择。只传例外，避免重复传整份目录。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub non_native_models: Vec<String>,
     pub key_count: usize,
     /// 已保存的 Key（打码，#2782）：只有标识和头尾几位，Key 原文不传给界面。订阅账号等不用 Key 的为空。
     pub keys: Vec<apply::ProviderKeyView>,
@@ -352,13 +356,15 @@ fn pool_entry(
     >,
     upstream: (Vec<String>, Vec<String>),
 ) -> GatewayPoolEntry {
+    let models = codex_plus_core::gateway::route::relay_models(relay);
     GatewayPoolEntry {
         id: relay.id.clone(),
         name: relay.name.clone(),
         base_url: relay.base_url.trim().to_string(),
         protocol: relay.protocol,
         official: codex_plus_core::official_login::member_uses_official_login_transport(relay),
-        models: codex_plus_core::gateway::route::relay_models(relay),
+        non_native_models: models.iter().filter(|model| !native_models::is_candidate(model)).cloned().collect(),
+        models,
         key_count: key_pool::expand_keys(relay).len(),
         keys: Vec::new(),
         enabled,
@@ -703,6 +709,12 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
     );
     let mut gateway = gateway;
     gateway.providers.clear();
+    // 身份摘要只在后端比较，模型选择器复用已脱敏的凭据列表。
+    for binding in gateway.bindings.values_mut() {
+        for choice in binding.native_model_defaults.values_mut() {
+            choice.account_fingerprint.clear();
+        }
+    }
     GatewayPayload {
         image_options,
         image_auto,
@@ -1878,6 +1890,29 @@ pub fn save_gateway_multi_agent_routing(
         "保存多智能体角色模型路由失败",
         result,
     )
+}
+
+#[tauri::command]
+pub async fn save_gateway_native_model_default(
+    model: String,
+    provider_id: Option<String>,
+    credential_id: Option<String>,
+) -> CommandResult<Option<GatewayPayload>> {
+    run_provider_save(move || {
+        let ctx = context();
+        let result = native_models::save_default(
+            &ctx.gateway,
+            &model,
+            provider_id.as_deref(),
+            credential_id.as_deref(),
+        ).and_then(|_| {
+            apply::refresh_enabled_coalesced_wait(&ctx)
+                .context("原生模型设置已保存，但 Agent 配置刷新失败")?;
+            notify_codex_model_catalog_changed();
+            Ok(())
+        });
+        respond("原生模型设置已保存。", "更新原生模型设置失败", result)
+    }).await
 }
 
 #[tauri::command]

@@ -245,6 +245,22 @@ fn target(gateway: &GatewaySettings, model: &str) -> (String, String) {
 }
 
 #[test]
+fn native_model_default_is_an_explicit_child_request_even_for_native_spawn() {
+    use crate::gateway::{native_models, store::GatewayStore};
+
+    let fixture = Fixture::new();
+    let store = GatewayStore::at(fixture.home.join("gateway.json"));
+    store.save(&gateway()).unwrap();
+    let model = "gpt-6.1-sol";
+    native_models::save_default(&store, model, Some("inherit-a"), None).unwrap();
+    let gateway = store.load().unwrap();
+    fixture.apply(&gateway, "parent", "p1", None, "inherit-b/gpt-6.1-terra").unwrap();
+    let child = fixture.apply(&gateway, "child", "c1", Some(("parent", "p1")), model).unwrap();
+    assert_eq!(child["model"], model);
+    assert_eq!(target(&gateway, model), ("inherit-a".into(), model.into()));
+}
+
+#[test]
 fn child_inherits_parent_provider_and_model_instead_of_bare_override() {
     let fixture = Fixture::new();
     let gateway = gateway();

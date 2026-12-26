@@ -634,7 +634,7 @@ fn parent_rollout_model(
 
 fn patch_spawn_tools(
     tools: &mut Value,
-    inherited_model: Option<&str>,
+    guidance: Option<&str>,
     native: bool,
     role_routing: bool,
 ) {
@@ -649,7 +649,7 @@ fn patch_spawn_tools(
                 "multi_agent_v1" | "multi_agent_v2" | "multi_agent"
             );
         if tool["type"] == "namespace" {
-            patch_spawn_tools(&mut tool["tools"], inherited_model, native, role_routing);
+            patch_spawn_tools(&mut tool["tools"], guidance, native, role_routing);
         } else if (native && name == "spawn_agent")
             || matches!(
                 name.as_str(),
@@ -677,10 +677,8 @@ fn patch_spawn_tools(
                     AgentRole::Reviewer.agent_type(),
                 ));
             }
-            if let Some(model) = inherited_model {
-                policies.push(format!(
-                    "原生 spawn_agent 不要传 model；未指定角色模型时继承父回合完整模型身份 {model}，包括 group/ 聚合组，不要按当前默认模型改写供应商。"
-                ));
+            if let Some(guidance) = guidance {
+                policies.push(guidance.to_string());
             }
             tool["description"] = Value::String(format!(
                 "{original}\n{POLICY_MARKER} {}",
@@ -777,17 +775,17 @@ fn apply_decision(request: &mut Value, decision: Decision, role_routing: bool) {
     if let Some(model) = decision.replacement {
         request["model"] = Value::String(model);
     }
-    let inherited_model = decision.guidance.as_deref();
-    if inherited_model.is_none() && !role_routing {
+    let guidance = decision.guidance.as_deref();
+    if guidance.is_none() && !role_routing {
         return;
     }
     if let Some(tools) = request.get_mut("tools") {
-        patch_spawn_tools(tools, inherited_model, false, role_routing);
+        patch_spawn_tools(tools, guidance, false, role_routing);
     }
     if let Some(input) = request.get_mut("input").and_then(Value::as_array_mut) {
         for item in input {
             if item["type"] == "tool_search_output" {
-                patch_spawn_tools(&mut item["tools"], inherited_model, false, role_routing);
+                patch_spawn_tools(&mut item["tools"], guidance, false, role_routing);
             }
         }
     }
@@ -893,8 +891,8 @@ fn decide_at(
         bail!("子智能体不能把自己声明为父回合");
     }
     let explicit = identity.child
-        && !identity.native_spawn
-        && route::has_explicit_model_identity(gateway, binding, requested);
+        && (super::native_models::is_pinned(gateway, agent, requested)
+            || (!identity.native_spawn && route::has_explicit_model_identity(gateway, binding, requested)));
     let role_model_override = if identity.child && !explicit {
         identity
             .role
@@ -1213,10 +1211,18 @@ fn record_decision(
         bail!("父回合模型登记在请求期间发生变化");
     }
     maybe_cleanup(&database, now, report);
+    let guidance = (!prefer_parent && route::has_explicit_model_identity(gateway, binding, &model))
+        .then(|| {
+            let instruction = if binding.native_model_defaults.is_empty() {
+                "原生 spawn_agent 不要传 model；未指定角色模型时"
+            } else {
+                "原生 spawn_agent 默认省略 model，用户明确要求使用已固定的原生模型 ID 时传入该 ID；未指定角色模型或原生 ID 时"
+            };
+            format!("{instruction}继承父回合完整模型身份 {model}，包括 group/ 聚合组，不要按当前默认模型改写供应商。")
+        });
     Ok(Decision {
-        replacement: (rewrite && requested != model).then(|| model.clone()),
-        guidance: (!prefer_parent && route::has_explicit_model_identity(gateway, binding, &model))
-            .then_some(model),
+        replacement: (rewrite && requested != model).then_some(model),
+        guidance,
     })
 }
 

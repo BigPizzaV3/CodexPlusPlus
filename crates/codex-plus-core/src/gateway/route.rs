@@ -1,7 +1,7 @@
 //! 网关的路由：Agent 绑定 → 模型名 → 候选上游（供应商 × Key）列表。
 //!
 //! 只看网关自己的共享供应商和模型组（`gateway.json`），与直连模式的供应商无关。模型名有三种写法：
-//! - 裸模型名：由自动组路由，默认按池顺序依次尝试提供该模型的供应商；
+//! - 裸模型名：Codex 显式指定的原生 ID 优先，其余由自动组或池顺序路由；
 //! - `<供应商 id>/<模型>`：只发给这个供应商；
 //! - `group/<组 id>`：按模型组的成员与模式展开，成员也可以是另一个组，或带 `*` 的通配符。
 //!
@@ -434,7 +434,7 @@ pub fn active_auto_group(gateway: &GatewaySettings, model: &str) -> Option<Gatew
 
 /// 隐藏了成员的组（自建的、生效中的自动组）里，不再单独出现在 Agent 模型列表里的那些成员。
 /// 只算具体的模型（`<供应商 id>/<模型>` 或裸模型名），通配符和嵌套组不算。
-fn unlisted_members(gateway: &GatewaySettings) -> Vec<String> {
+fn unlisted_members(gateway: &GatewaySettings, binding: &AgentBinding) -> Vec<String> {
     let mut hidden: Vec<String> = Vec::new();
     let concrete = |member: &GroupMember| {
         let model = member.model.trim();
@@ -446,7 +446,10 @@ fn unlisted_members(gateway: &GatewaySettings) -> Vec<String> {
     }
     if gateway.auto_models {
         for group in auto_groups(gateway) {
-            if group.hide_members && !auto_group_settings(gateway, &group.name).hidden {
+            if group.hide_members
+                && binding.native_model_default(&group.name).is_none()
+                && !auto_group_settings(gateway, &group.name).hidden
+            {
                 hidden.extend(group.members.iter().filter_map(concrete));
             }
         }
@@ -457,7 +460,7 @@ fn unlisted_members(gateway: &GatewaySettings) -> Vec<String> {
 /// Agent 能用的全部模型：池内供应商的模型（去重，按池顺序），再加上有成员的路由组 `group/<id>`。
 pub fn pool_models(gateway: &GatewaySettings, binding: &AgentBinding) -> Vec<String> {
     let mut models: Vec<String> = Vec::new();
-    let unlisted = unlisted_members(gateway);
+    let unlisted = unlisted_members(gateway, binding);
     for relay in binding_pool_relays(gateway, binding) {
         // 生图模型不能聊天，不进 Agent 的模型列表（在「网关设置」的生图模型里选）。
         for model in chat_models(relay) {
@@ -601,13 +604,14 @@ pub fn codex_pinned_default_alias(gateway: &GatewaySettings, binding: &AgentBind
     let model = chat_models(relay)
         .into_iter()
         .find(|model| model.eq_ignore_ascii_case(&upstream))?;
-    (serving_count(&relays, &model) == 1
+    (binding.native_model_default(&model).is_none()
+        && serving_count(&relays, &model) == 1
         && !binding
             .declared_models()
             .iter()
             .any(|declared| declared.eq_ignore_ascii_case(&model))
         && !is_disabled_group_model(gateway, &model)
-        && !unlisted_members(gateway).contains(&model.to_ascii_lowercase())
+        && !unlisted_members(gateway, binding).contains(&model.to_ascii_lowercase())
         && !unavailable_registered_model(gateway, binding, &model)
         && model_is_routable(gateway, binding, &model))
     .then_some(model)
@@ -641,7 +645,7 @@ fn codex_pool_blocks_with_lookup(
     let mut shared: Vec<String> = Vec::new();
     let mut shared_seen: HashSet<String> = HashSet::new();
     // 隐藏了成员的组：成员不再单独列出，只能通过组来选。
-    let unlisted = unlisted_members(gateway);
+    let unlisted = unlisted_members(gateway, binding);
     for (relay_idx, relay) in lookup.relays.iter().enumerate() {
         let mut block = Vec::new();
         // 上游列表里 `<本家 id>/<模型>` 与裸 `<模型>` 常是同一个模型的两份写法（网关类上游会
@@ -666,7 +670,8 @@ fn codex_pool_blocks_with_lookup(
                 }
                 continue;
             }
-            if lookup.serving_count(model) > 1 {
+            // 即使后来只剩一家，也要保留带前缀的入口，避免失效的裸名指向这家。
+            if lookup.serving_count(model) > 1 || binding.native_model_default(model).is_some() {
                 let pinned = if unavailable_registered_model(gateway, binding, model) {
                     let Some(pinned) = qualified_catalog_model(gateway, binding, relay, model)
                     else {
@@ -680,7 +685,8 @@ fn codex_pool_blocks_with_lookup(
                     fresh_entry(&pinned, &mut block, &mut identities);
                 }
                 if shared_seen.insert(model.to_ascii_lowercase()) {
-                    shared.push(model.clone());
+                    let native = binding.native_model_default(model);
+                    shared.push(native.map_or(model, |target| &target.selection.upstream_model).clone());
                 }
             } else if !unlisted.contains(&model.to_ascii_lowercase()) {
                 let entry = match &pinned_default {
@@ -707,11 +713,14 @@ fn codex_pool_blocks_with_lookup(
         }
         blocks.push(block);
     }
-    // 自动组：每个生效中的自动组列一份裸模型名（隐藏了的、或关了自动建组时不列）。
+    // 原生 ID 的显式绑定独立于自动建组。其余裸名只在自动组生效时列出。
     blocks.push(
         shared
             .into_iter()
-            .filter(|model| gateway.auto_models && !auto_group_settings(gateway, model).hidden)
+            .filter(|model| {
+                binding.native_model_default(model).is_some()
+                    || (gateway.auto_models && !auto_group_settings(gateway, model).hidden)
+            })
             .filter(|model| !unlisted.contains(&model.to_ascii_lowercase()))
             .filter(|model| fresh(model))
             .collect(),
@@ -873,7 +882,7 @@ pub fn model_entry_members(
         return codex_memory_target_members(gateway, binding, model);
     }
     match selected_provider(gateway, binding, model) {
-        Ok(Some((relay, upstream))) => vec![(relay.clone(), upstream)],
+        Ok(Some(target)) => vec![target],
         Ok(None) => expand_model(gateway, binding, model, 0, &mut Vec::new(), false),
         // 这项明确选择已不可用；目录和子智能体不能把它当成别家的模型。
         Err(_) => Vec::new(),
@@ -1002,6 +1011,10 @@ pub(crate) fn codex_model_members(
 pub fn binding_default_model(gateway: &GatewaySettings, binding: &AgentBinding) -> String {
     let (slug, _) = crate::model_suffix::parse_model_suffix(binding.model.trim());
     if !slug.trim().is_empty() {
+        // 显式绑定失效时保留请求身份，让调度给出错误，不能把默认模型悄悄改到另一家。
+        if let Some(target) = binding.native_model_default(&slug) {
+            return target.selection.upstream_model.clone();
+        }
         let selection_unavailable = unavailable_registered_model(gateway, binding, &slug);
         if selection_unavailable
             || retired_codex_model(gateway, binding, &slug)
@@ -1018,7 +1031,7 @@ pub fn binding_default_model(gateway: &GatewaySettings, binding: &AgentBinding) 
             {
                 return model.clone();
             }
-            let unlisted = unlisted_members(gateway);
+            let unlisted = unlisted_members(gateway, binding);
             for model in models {
                 for relay in binding_pool_relays(gateway, binding) {
                     if serves(relay, &model)
@@ -1052,6 +1065,9 @@ pub fn binding_default_model(gateway: &GatewaySettings, binding: &AgentBinding) 
 
 /// 模型名是否能在池里路由：池里的模型、`group/<id>`，或 `<供应商 id>/<任意模型>`。
 pub fn model_is_routable(gateway: &GatewaySettings, binding: &AgentBinding, model: &str) -> bool {
+    if binding.native_model_default(model).is_some() {
+        return selected_provider(gateway, binding, model).is_ok();
+    }
     if is_disabled_group_model(gateway, model) {
         return false;
     }
@@ -1102,7 +1118,7 @@ pub fn binding_exposed_models(gateway: &GatewaySettings, binding: &AgentBinding)
     if !default.is_empty() && !listed_unavailable(gateway, binding, &default) {
         models.push(default);
     }
-    let unlisted = unlisted_members(gateway);
+    let unlisted = unlisted_members(gateway, binding);
     for model in pool_models(gateway, binding) {
         // #3445：登记的选择失效但模型仍被池内供应商服务时，除了裸名，也把各供应商的
         // 限定名一并列出——客户端历史上选过的那份不应消失（见
@@ -1418,6 +1434,7 @@ pub fn codex_alias_target(
         .into_iter()
         .chain(codex_pinned_default_alias(gateway, binding))
         .chain((!current.is_empty()).then_some(current))
+        .chain(binding.native_model_defaults.values().map(|target| target.selection.upstream_model.clone()))
         .chain(
             binding
                 .model_selections
@@ -1698,20 +1715,22 @@ pub(super) fn subagent_model_on_parent_provider(
     {
         return None;
     }
-    let (relay, _) = selected_provider(gateway, binding, parent)
-        .ok()?
-        .or_else(|| qualified_provider(gateway, binding, parent))?;
+    let resolve = |name: &str| {
+        selected_provider(gateway, binding, name).ok()?.or_else(|| {
+            qualified_provider(gateway, binding, name)
+                .map(|(relay, upstream)| (relay.clone(), upstream))
+        })
+    };
+    let (relay, _) = resolve(parent)?;
     // 限定名本身能路由任意模型，不能据此推断供应商提供它。再排除同名原生模型、选项或组冲突。
-    if !serves(relay, &model) {
+    if !serves(&relay, &model) {
         return None;
     }
     let qualified = format!("{}/{model}", relay.id);
     if group_by_model(gateway, &qualified).is_some() {
         return None;
     }
-    let (target, upstream) = selected_provider(gateway, binding, &qualified)
-        .ok()?
-        .or_else(|| qualified_provider(gateway, binding, &qualified))?;
+    let (target, upstream) = resolve(&qualified)?;
     (target.id == relay.id && upstream == model).then_some(qualified)
 }
 
@@ -1847,11 +1866,16 @@ fn declared_by_any(relays: &[&RelayProfile], model: &str) -> bool {
 }
 
 /// 已登记的选择不能因供应商变化或完整原生名称冲突而改派。
-fn selected_provider<'a>(
-    gateway: &'a GatewaySettings,
+fn selected_provider(
+    gateway: &GatewaySettings,
     binding: &AgentBinding,
     model: &str,
-) -> anyhow::Result<Option<(&'a RelayProfile, String)>> {
+) -> anyhow::Result<Option<(RelayProfile, String)>> {
+    if let Some(choice) = binding.native_model_default(model) {
+        return super::native_models::resolve(gateway, binding, model, choice)
+            .map(Some)
+            .with_context(|| format!("原生模型 {model} 的固定供应商或账号不可用，请在「连接与供应商」重新选择"));
+    }
     let Some(selection) = binding.selection_for(model) else {
         return Ok(None);
     };
@@ -1873,7 +1897,7 @@ fn selected_provider<'a>(
     {
         bail!("所选模型 {model} 与其他模型名称冲突，请重新选择模型");
     }
-    Ok(Some((&provider.relay, selection.upstream_model_name())))
+    Ok(Some((provider.relay.clone(), selection.upstream_model_name())))
 }
 
 pub(super) fn check_selected_default(
@@ -3097,8 +3121,8 @@ pub(crate) fn preview_binding_model_targets(
         Ok(selected) => selected,
         Err(_) => return Vec::new(),
     };
-    if let Some((relay, upstream)) = selected {
-        return vec![(relay.clone(), upstream)];
+    if let Some(target) = selected {
+        return vec![target];
     }
     if is_disabled_group_model(gateway, &model) {
         return Vec::new();
@@ -3123,7 +3147,7 @@ pub(crate) fn preview_binding_model_relays(
         Err(_) => return Vec::new(),
     };
     if let Some((relay, _)) = selected {
-        return vec![relay.clone()];
+        return vec![relay];
     }
     if is_disabled_group_model(gateway, &model) {
         return Vec::new();
@@ -3279,7 +3303,7 @@ fn resolve_plan_with(
                 .filter(|_| image_group.is_none())
                 .and_then(|group| sticky_ttl(group.sticky));
             let mut relays = match (selected, image_group.as_ref()) {
-                (Some((relay, upstream)), _) => vec![(relay.clone(), upstream)],
+                (Some(target), _) => vec![target],
                 (None, Some(group)) => {
                     let relays = expand_image_input_model(gateway, binding, group, advance);
                     if relays.is_empty() {
@@ -3317,7 +3341,7 @@ fn resolve_plan_with(
             if relays.is_empty() && group_id.is_none() {
                 // 原样转发的未知模型：交给默认模型所在的供应商。
                 relays = match selected_provider(gateway, binding, &default_model)? {
-                    Some((relay, upstream)) => vec![(relay.clone(), upstream)],
+                    Some(target) => vec![target],
                     None => expand_model(
                         gateway,
                         binding,
@@ -3622,6 +3646,9 @@ fn resolve_plan_with(
             waiting_candidates.clear();
             cooling = None;
         }
+    }
+    if candidates.is_empty() && waiting_candidates.is_empty() && binding.native_model_default(&model).is_some() {
+        bail!("原生模型 {model} 固定的供应商或账号当前没有可用凭据，请检查账号状态和模型分配");
     }
     let displaced_remembered = hold_on_switch
         .then_some(recalled_pair)

@@ -857,6 +857,19 @@ impl DefaultModelSelection {
     }
 }
 
+/// Codex 裸模型名的显式绑定。登录账号还要校验身份，避免首账号移除后换成下一位。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeModelDefault {
+    #[serde(flatten)]
+    pub selection: DefaultModelSelection,
+    /// 登录账号对应的凭据 id。API 供应商留空，仍由该供应商自己的 Key 池调度。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub credential_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub account_fingerprint: String,
+}
+
 /// 记忆阶段和 Claude 本机分类器各自保存选择类型。供应商短名可被复用，删除后保留失效记录。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -891,6 +904,9 @@ pub struct AgentBinding {
     /// 已写给这个 Agent 的明确选择；更换默认模型后旧会话仍可能使用。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub model_selections: Vec<DefaultModelSelection>,
+    /// 独立于自动建组，键是去掉窗口后缀的小写原生模型 ID。仅由专用保存命令修改。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub native_model_defaults: BTreeMap<String, NativeModelDefault>,
     /// Codex 曾公布且有明确路由的模型，失效后不能当成从未见过的模型回退。
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub known_models: std::collections::BTreeSet<String>,
@@ -973,6 +989,7 @@ impl Default for AgentBinding {
             model: String::new(),
             default_model_selection: None,
             model_selections: Vec::new(),
+            native_model_defaults: BTreeMap::new(),
             known_models: Default::default(),
             extra_models: Vec::new(),
             claude_roles: ClaudeRoleModels::default(),
@@ -1000,7 +1017,17 @@ impl Default for AgentBinding {
 }
 
 impl AgentBinding {
+    pub fn native_model_default(&self, model: &str) -> Option<&NativeModelDefault> {
+        if self.native_model_defaults.is_empty() {
+            return None;
+        }
+        self.native_model_defaults.get(&model.to_ascii_lowercase())
+    }
+
     pub fn selection_for(&self, model: &str) -> Option<&DefaultModelSelection> {
+        if let Some(target) = self.native_model_default(model) {
+            return Some(&target.selection);
+        }
         self.model_selections
             .iter()
             .find(|selection| selection.model_name().eq_ignore_ascii_case(model))

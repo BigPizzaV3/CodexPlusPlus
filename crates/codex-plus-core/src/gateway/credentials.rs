@@ -36,23 +36,39 @@ fn identity_field(kind: &str) -> &'static str {
     }
 }
 
+/// 原生模型 ID 固定账号时只留身份摘要。同一账号正常刷新 token 后仍可用；
+/// 旧凭据缺少稳定身份时，凭据变化后需重新确认，避免同一槽位被新账号接管。
+pub(super) fn account_fingerprint(relay: &RelayProfile) -> Option<String> {
+    use sha2::{Digest, Sha256};
+
+    let kind = login_kind(relay)?;
+    let identity = if kind == "chatgpt" {
+        crate::native_auth::account_scope(&relay.auth_contents)
+    } else {
+        login_identity(&kind, &relay.auth_contents)
+    };
+    let mut hash = Sha256::new();
+    hash.update(kind.as_bytes());
+    hash.update([0]);
+    hash.update(identity.as_deref().unwrap_or(&relay.auth_contents).as_bytes());
+    Some(format!("{:x}", hash.finalize()))
+}
+
+fn login_identity(kind: &str, contents: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(contents)
+        .ok()?
+        .get(identity_field(kind))?
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
 /// 两份登录凭据是不是同一个人的同一个账号。
 pub fn same_login(kind: &str, left: &str, right: &str) -> bool {
     if kind == "chatgpt" {
         return crate::gateway::accounts::same_chatgpt_login(left, right);
     }
-    let identity = |contents: &str| {
-        serde_json::from_str::<serde_json::Value>(contents)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get(identity_field(kind))
-                    .and_then(|field| field.as_str())
-                    .map(str::to_string)
-            })
-            .filter(|value| !value.is_empty())
-    };
-    identity(left).is_some_and(|left| Some(left) == identity(right))
+    login_identity(kind, left).is_some_and(|left| Some(left) == login_identity(kind, right))
 }
 
 /// 把一次登录得到的账号加进 `provider_id` 这一家。
@@ -177,6 +193,8 @@ pub fn remove_account(
             ensure_login_not_displaced(&provider.relay, credential_id, settings)?;
         }
         let primary = is_primary_credential(credential_id);
+        // 主账号移除后第二个账号会接替它的槽位。跟随被提升的账号，保留被移除账号的失效记录。
+        let promoted = primary.then(|| provider.relay.accounts[0].id.clone());
         let forgotten = if primary {
             if crate::official_login::is_lent_to_codex(&provider.relay) {
                 bail!("这个账号正借给 Codex 登录，先在 Codex 里换掉它再移除");
@@ -223,6 +241,19 @@ pub fn remove_account(
             vec![credential_id.to_string()]
         };
         ensure_enabled_credential(provider);
+        let primary_id = primary_credential_id(&provider.relay);
+        for binding in gateway.bindings.values_mut() {
+            for target in binding.native_model_defaults.values_mut() {
+                if target.selection.provider_id != provider_id || target.credential_id.is_empty() {
+                    continue;
+                }
+                if target.credential_id == credential_id || (primary && is_primary_credential(&target.credential_id)) {
+                    target.selection.provider_removed = true;
+                } else if promoted.as_deref() == Some(&target.credential_id) {
+                    target.credential_id = primary_id.clone();
+                }
+            }
+        }
         Ok(forgotten)
     })?;
     for key_id in forgotten {

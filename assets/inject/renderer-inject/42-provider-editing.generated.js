@@ -1865,6 +1865,8 @@ ${key} = ${value}`]);
     modelDispatch: () => modelDispatch,
     modelDisplay: () => modelDisplay,
     modelRoutable: () => modelRoutable,
+    nativeModelOptions: () => nativeModelOptions,
+    nativeModelTarget: () => nativeModelTarget,
     niceCeiling: () => niceCeiling,
     orderGatewayAgents: () => orderGatewayAgents,
     orderGroupMembers: () => orderGroupMembers,
@@ -2583,11 +2585,12 @@ ${count + 1}`;
   function payloadForAgent(payload, agent) {
     if (!payload) return payload;
     const groups = groupsForAgent(payload, agent);
-    if (groups === payload.groups) return payload;
+    const nativeModelDefaults = agent === "codex" ? payload.gateway.bindings.codex?.nativeModelDefaults : void 0;
+    if (groups === payload.groups && nativeModelDefaults === payload.nativeModelDefaults) return payload;
     let cache2 = agentPayloads.get(payload);
     if (!cache2) agentPayloads.set(payload, cache2 = /* @__PURE__ */ new Map());
     let scoped = cache2.get(agent);
-    if (!scoped) cache2.set(agent, scoped = { ...payload, groups });
+    if (!scoped) cache2.set(agent, scoped = { ...payload, groups, nativeModelDefaults });
     return scoped;
   }
   function allGroups(payload) {
@@ -2604,7 +2607,7 @@ ${count + 1}`;
     const scoped = payloadForAgent(payload, agent);
     if (!scoped) return scoped;
     const exclude = scoped.gateway.bindings[groupOwner(agent)]?.poolExclude ?? [];
-    return { ...scoped, pool: agentPoolProviders(scoped, exclude) };
+    return { ...scoped, nativeModelDefaults: void 0, pool: agentPoolProviders(scoped, exclude) };
   }
   function groupModelId(id) {
     return `${GROUP_MODEL_PREFIX}${id}`;
@@ -2623,6 +2626,45 @@ ${count + 1}`;
   }
   function agentPoolProviders(payload, exclude = []) {
     return (payload?.pool ?? []).filter((entry) => providerEnabled(entry) && !exclude.includes(entry.id));
+  }
+  function nativeTargets(entry, model) {
+    const credentials = entry.credentials ?? [];
+    const usable = credentials.filter(({ settings }) => !settings.disabled && (!settings.models?.length || settings.models.some((name2) => name2.trim().toLowerCase() === model.toLowerCase())));
+    const name = maskAccountName(entry.name || entry.id);
+    if (entry.account || entry.official || credentials.some((credential) => credential.kind === "account")) {
+      return usable.filter((credential) => credential.kind === "account").map((credential) => ({
+        providerId: entry.id,
+        credentialId: credential.id,
+        label: maskAccountName(credential.label || name)
+      }));
+    }
+    return credentials.length && !usable.length ? [] : [{ providerId: entry.id, label: name }];
+  }
+  function nativeModelOptions(entries, exclude) {
+    const options = /* @__PURE__ */ new Map();
+    for (const entry of entries) {
+      if (!providerEnabled(entry) || exclude.includes(entry.id)) continue;
+      const skip = new Set([...entry.nonNativeModels ?? [], ...entry.imageModels ?? []].map((model) => model.toLowerCase()));
+      for (const model of entry.models) {
+        const key = model.toLowerCase();
+        if (skip.has(key)) continue;
+        skip.add(key);
+        const targets = nativeTargets(entry, model);
+        if (!targets.length) continue;
+        const existing = options.get(key);
+        if (existing) existing.targets.push(...targets);
+        else options.set(key, { model, targets });
+      }
+    }
+    return options;
+  }
+  function nativeModelTarget(payload, choice, exclude) {
+    const model = choice.upstreamModel;
+    const provider = servingProviders(payload, model, exclude).find((entry) => entry.id === choice.providerId);
+    if (choice.providerRemoved || !provider || (provider.source ?? "") !== choice.providerSource) return;
+    const codex = payload.agents.find((agent) => agent.agent === "codex");
+    if (codex && !codex.models.some((slug) => slug.toLowerCase() === model.toLowerCase())) return;
+    return nativeTargets(provider, model).find((target) => target.credentialId === choice.credentialId);
   }
   function agentModels(payload, exclude = []) {
     const models = [];
@@ -2653,6 +2695,8 @@ ${count + 1}`;
   function modelRoutable(payload, model, exclude = []) {
     if (disabledGroup(payload, model)) return false;
     const lower = model.trim().toLowerCase();
+    const native = payload?.nativeModelDefaults?.[lower];
+    if (payload && native) return Boolean(nativeModelTarget(payload, native, exclude));
     return agentModels(payload, exclude).some((known) => known.toLowerCase() === lower) || qualifiedProvider(payload, model.trim(), exclude) !== null;
   }
   function memoryTargetFromPicker(item, previous) {
@@ -2767,9 +2811,10 @@ ${count + 1}`;
       const providerHit = matches(query, entry.name, entry.id);
       const items = entry.models.filter((model) => providerHit || matches(query, model, `${entry.id}/${model}`)).flatMap((model) => {
         const groupDisabled = Boolean(disabledGroup(payload, model));
+        const native = payload.nativeModelDefaults?.[model.toLowerCase()];
         const multi = servingProviders(payload, model, exclude).length > 1;
-        if (multi && !groupDisabled && !shared.some((known) => known.toLowerCase() === model.toLowerCase())) shared.push(model);
-        const value = multi || groupDisabled ? `${entry.id}/${model}` : model;
+        if (multi && !native && !groupDisabled && !shared.some((known) => known.toLowerCase() === model.toLowerCase())) shared.push(model);
+        const value = native || multi || groupDisabled ? `${entry.id}/${model}` : model;
         if (unlisted.has(value.toLowerCase())) return [];
         return [{
           model: value,
@@ -2782,6 +2827,13 @@ ${count + 1}`;
       });
       if (items.length) sections.push({ key: `provider:${entry.id}`, title: maskAccountName(entry.name), avatar: avatar(entry.name), items });
     }
+    const nativeItems = Object.values(payload.nativeModelDefaults ?? {}).flatMap((choice) => {
+      const target = nativeModelTarget(payload, choice, exclude);
+      const model = choice.upstreamModel;
+      if (!target || !matches(query, model, target.label, target.providerId)) return [];
+      return [{ model, label: prettyModelName(model), sub: target.label, avatar: avatar(target.label) }];
+    });
+    if (nativeItems.length) sections.push({ key: "native", title: "原生模型 ID", avatar: "", items: nativeItems });
     const autoItems = shared.filter((model) => activeAutoGroup(payload, model)).map((model) => ({
       model,
       label: prettyModelName(model),
@@ -2828,6 +2880,16 @@ ${count + 1}`;
   function modelDisplay(payload, model, exclude = [], selection) {
     const title = model.trim() || agentModels(payload, exclude)[0] || "";
     const selectedModel = modelSlugFromRowName(title);
+    const native = payload?.nativeModelDefaults?.[selectedModel.toLowerCase()];
+    if (payload && native) {
+      const target = nativeModelTarget(payload, native, exclude);
+      return {
+        title: prettyModelName(native.upstreamModel),
+        sub: target?.label ?? native.providerId,
+        group: false,
+        ...!target ? { issue: "unavailable" } : {}
+      };
+    }
     if (selection && selectedModel.toLowerCase() === `${selection.providerId}/${modelSlugFromRowName(selection.upstreamModel)}`.toLowerCase()) {
       const provider = payload?.pool.find((entry2) => entry2.id === selection.providerId);
       const unavailable = selection.providerRemoved || !provider || !providerEnabled(provider) || exclude.includes(provider.id) || (provider.source ?? "") !== selection.providerSource;
@@ -3586,7 +3648,9 @@ ${count + 1}`;
     };
     for (const group of payload?.groups ?? []) if (!group.disabled && group.hideMembers) add(group);
     if (payload?.gateway.autoModels !== false) {
-      for (const group of payload?.autoGroups ?? []) if (group.hideMembers && !group.hidden) add(group);
+      for (const group of payload?.autoGroups ?? []) {
+        if (group.hideMembers && !group.hidden && !payload?.nativeModelDefaults?.[group.name.toLowerCase()]) add(group);
+      }
     }
     return hidden;
   }

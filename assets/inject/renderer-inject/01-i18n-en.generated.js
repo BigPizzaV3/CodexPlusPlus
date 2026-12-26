@@ -689,6 +689,7 @@
     "原生会话归属暂不可读": "Native session ownership is currently unreadable",
     "原生会话目录暂不可用": "Native session directory is currently unavailable",
     "原生插件接口请求失败": "Native plugin API request failed",
+    "原生模型 ID": "Native model IDs",
     "原生浏览器状态": "Native browser status",
     "原生状态暂不可读": "Native state is currently unreadable",
     "原生线程归属暂不可读": "Native thread ownership is currently unreadable",

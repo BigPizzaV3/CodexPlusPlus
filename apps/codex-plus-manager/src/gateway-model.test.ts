@@ -37,6 +37,9 @@ import {
   qualifiedProvider,
   prettyModelName,
   modelRoutable,
+  nativeModelOptions,
+  nativeModelTarget,
+  payloadForAgent,
   parseContextWindow,
   parseKeyLimit,
   formatQueueWait,
@@ -258,6 +261,40 @@ test("默认模型选择保留供应商身份，旧裸名与共享选择器保�
   assert.deepEqual(modelDisplay(data, saved.model), { title: "DeepSeek-V4-Pro", sub: "DeepSeek", group: false });
   assert.equal(modelDisplay(data, "deepseek-v4-pro").auto, true);
   assert.equal(draftFromBinding({ ...blankBinding(), model: "deepseek-v4-pro" }).model, "deepseek-v4-pro");
+});
+
+test("原生 ID 只列出已分配模型的账号，并在 Codex 默认模型中保留裸名与前缀入口", () => {
+  const data = payload();
+  const model = "gpt-6.3-astra";
+  data.gateway.autoModels = false;
+  data.pool[0].models = [model, "tts-1"];
+  data.pool[0].nonNativeModels = ["tts-1"];
+  data.pool[1].models = [model.toUpperCase()];
+  data.pool[1].account = "chatgpt";
+  data.pool[1].credentials = [
+    { id: "official", kind: "account", label: "First", plan: "", settings: { models: ["gpt-6.2-sol"] } },
+    { id: "second", kind: "account", label: "Second", plan: "", settings: { models: [model] } },
+    { id: "third", kind: "account", label: "Third", plan: "", settings: { disabled: true } },
+  ];
+  const options = nativeModelOptions(data.pool, []);
+  assert.deepEqual([...options.keys()], [model]);
+  assert.deepEqual(options.get(model)?.targets.map((target) => target.credentialId), [undefined, "second"]);
+  assert.equal(nativeModelOptions(data.pool, ["glm"]).get(model)?.targets.length, 1);
+  const choice = { providerId: "glm", providerSource: "", credentialId: "second", upstreamModel: model };
+  data.gateway.bindings.codex = { ...blankBinding(), nativeModelDefaults: { [model]: choice } };
+  const codex = payloadForAgent(data, "codex")!;
+  const items = pickerSections(codex, "astra", initials).flatMap((section) => section.items);
+  assert.deepEqual(items.map((item) => item.model.toLowerCase()), [`deepseek/${model}`, `glm/${model}`, model]);
+  assert.equal(items[2].providerModel, undefined);
+  assert.equal(bindingFromDraft({ ...draftFromBinding(undefined), model }, undefined, items[2]).defaultModelSelection, null);
+  assert.equal(modelDisplay(codex, model).sub, "Second");
+  assert.equal(modelDisplay(payloadForAgent(data, "claude"), model).auto, true);
+  assert.equal(modelDisplay(payloadForGroupEditor(data, "codex"), model).auto, true);
+  assert.equal(nativeModelTarget(data, choice, ["glm"]), undefined);
+  assert.equal(nativeModelTarget(data, { ...choice, providerRemoved: true }, []), undefined);
+  data.agents = [{ agent: "codex", models: [`deepseek/${model}`] } as GatewayAgentView];
+  assert.equal(nativeModelTarget(data, choice, []), undefined);
+  assert.equal(modelDisplay(payloadForAgent({ ...data }, "codex"), model).issue, "unavailable");
 });
 
 test("明确选择的供应商模型保存来源，冲突时不显示成其他供应商", () => {
