@@ -8947,18 +8947,26 @@ pub fn set_user_scripts_skip_next_start(skip: bool) -> CommandResult<SettingsPay
 }
 
 /// 拓展的管理器面板（codexpp.json 的 `manager.page`）或设置页（`settings.page`，`kind` 为 "settings"）：
-/// 标题与 HTML，由前端放进沙箱 iframe。设置页在拓展停用时也能打开。
+/// 设置页在拓展停用时也能打开。新版前端预留独立文档，旧调用仍可取得原始 HTML。
 #[tauri::command]
-pub fn extension_manager_page(key: String, kind: Option<String>) -> Result<Value, String> {
+pub(crate) fn extension_manager_page(
+    key: String,
+    kind: Option<String>,
+    document: Option<crate::extension_panel::PanelInit>,
+    documents: tauri::State<'_, crate::extension_panel::PanelDocuments>,
+) -> Result<Value, String> {
     let manager = default_user_script_manager();
     let page = if kind.as_deref() == Some("settings") {
         manager.extension_settings_page(key.trim())
     } else {
         manager.extension_manager_page(key.trim())
     };
-    page
-        .map(|(title, html)| serde_json::json!({ "title": title, "html": html }))
-        .map_err(|error| format!("{error:#}"))
+    let (title, html) = page.map_err(|error| format!("{error:#}"))?;
+    if let Some(document) = document {
+        documents.prepare(document, &html)?;
+        return Ok(serde_json::json!({ "title": title }));
+    }
+    Ok(serde_json::json!({ "title": title, "html": html }))
 }
 
 /// 管理器面板的 `codexPlusManager.asset(path)`：只读本拓展包 assets/ 里的资源（设置页在拓展停用时也能取）。

@@ -2929,7 +2929,7 @@ fn load_extension_package(directory: &std::path::Path) -> ExtensionPackage {
     package
 }
 
-/// 管理器面板页的大小上限：页面整份读进 iframe 的 srcdoc，资源另经 `asset()` 取。
+/// 管理器面板页的大小上限：页面整份读进沙箱文档，资源另经 `asset()` 取。
 const EXTENSION_MANAGER_PAGE_MAX_BYTES: u64 = 1024 * 1024;
 
 /// 管理器里能被拓展页面顶替的内置页面（管理器的路由 id）。「万物皆拓展」「启动急救」「设置」三页不开放：

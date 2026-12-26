@@ -4604,6 +4604,8 @@ export const EN_PLAIN: Record<string, string> = {
   "收起面板": "Close panel",
   "正在加载面板…": "Loading panel…",
   "面板加载失败：": "Failed to load the panel: ",
+  "无效的面板文档标识": "Invalid panel document ID",
+  "面板文档暂不可用，请重新打开": "The panel is temporarily unavailable. Please reopen it.",
   "拓展页面": "Extension page",
   "由拓展提供的页面": "A page provided by an extension",
   "查看内置页面": "Show built-in page",

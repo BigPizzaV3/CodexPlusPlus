@@ -19,6 +19,7 @@ mod dsh_plugin_commands;
 mod dynamic_route_commands;
 mod extension_community_commands;
 mod extension_curation_commands;
+mod extension_panel;
 mod extension_publish_commands;
 mod fingerprint_commands;
 mod gateway_commands;
@@ -366,6 +367,11 @@ pub fn run() {
     let start_codex_at_login = autostart && codex_plus_core::watcher::watcher_start_codex();
     let start_codex_on_open = !autostart && codex_plus_core::watcher::watcher_start_codex_on_open();
     let app_result = tauri::Builder::default()
+        .manage(extension_panel::PanelDocuments::default())
+        .register_uri_scheme_protocol("cpp-panel", |context, request| {
+            context.app_handle().state::<extension_panel::PanelDocuments>()
+                .serve(context.webview_label(), &request)
+        })
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
             // 必须先于自动启动 Codex 和供应商配置恢复，否则新会话仍会拉起旧版拓展工具。
@@ -762,6 +768,7 @@ pub fn run() {
             commands::set_extension_config,
             commands::update_extension_config_live,
             commands::extension_manager_page,
+            extension_panel::discard_extension_panel,
             commands::extension_manager_asset,
             commands::extension_page_call,
             commands::extension_manager_backend_call,

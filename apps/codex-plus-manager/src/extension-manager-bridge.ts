@@ -1,6 +1,6 @@
 /**
  * 拓展的管理器面板（codexpp.json 的 `manager.page`）：拓展自己的 HTML 放进沙箱 iframe（允许脚本和表单，
- * 没有同源、弹窗、顶层跳转），页面里拿不到 Tauri 接口，资源请求与表单外发受下面的 CSP 限制；经 postMessage 调
+ * 没有同源、弹窗、顶层跳转），页面里拿不到 Tauri 接口，资源请求与表单外发受独立文档的 CSP 限制；经 postMessage 调
  * 宿主开放的几样：本拓展的配置、本拓展的常驻后台、本拓展 assets/ 里的资源、提示条、主题，
  * 以及清单 `manager.data` 声明过的只读管理器数据（`data`）、跳到管理器别的页面（`navigate`），
  * 和清单 `permissions.routes` 声明过、开放给拓展页面的 Codex++ 数据路由（`call`，例如桌宠的图库与音效）。
@@ -110,25 +110,20 @@ export async function handleManagerRequest(request: ManagerRequest, deps: Manage
   }
 }
 
-/** 资源经 asset() 取 data URL，网络请求交给拓展自己的常驻后台；CSP 不阻止 iframe 自导航，仍须信任拓展作者。 */
-export const MANAGER_PANEL_CSP = [
-  "default-src 'none'",
-  "form-action 'none'",
-  "base-uri 'none'",
-  "script-src 'unsafe-inline'",
-  "style-src 'unsafe-inline'",
-  "img-src data: blob:",
-  "font-src data:",
-  "media-src data: blob:",
-].join("; ");
+/** 文档 ID 和消息令牌各用独立的 128 位随机值，兼容没有 randomUUID 的 WebView。 */
+export function managerPanelId(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+}
 
-/** 生成注入到面板页最前面的引导脚本：把每份 srcdoc 的桥接令牌封进闭包（不暴露在 window），避免自导航后被外部页面复用桥接能力。 */
+/** 将每份文档的桥接令牌封进闭包，并在运行拓展 HTML 前移除包含令牌的脚本节点。 */
 export function managerPanelBootstrap(bridgeToken?: string): string {
   const tokenDecl = bridgeToken ? `  const bridgeToken = ${JSON.stringify(bridgeToken)};\n` : "";
   const postPayload = bridgeToken
     ? "{ __codexPlusManager: 1, token: bridgeToken, id, method, params }"
     : "{ __codexPlusManager: 1, id, method, params }";
   return `(() => {
+  document.currentScript?.remove();
 ${tokenDecl}  let seq = 0;
   const pending = new Map();
   const listeners = { theme: new Set(), config: new Set() };
@@ -174,11 +169,3 @@ ${tokenDecl}  let seq = 0;
 
 /** 注入到面板页最前面的引导脚本（无令牌基础版，供单元测试与兼容导出）。 */
 export const MANAGER_PANEL_BOOTSTRAP = managerPanelBootstrap();
-
-/** 把拓展的 HTML 包成 iframe 的 srcdoc：CSP 与引导脚本放在 head 最前面，页面自己的 CSP 只能更严。 */
-export function managerPanelSrcdoc(html: string, theme: ManagerTheme, bridgeToken?: string): string {
-  const head = `<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${MANAGER_PANEL_CSP}">`
-    + `<script>${managerPanelBootstrap(bridgeToken)}</script><script>document.documentElement.dataset.theme=${JSON.stringify(theme)}</script>`;
-  // 可信前缀先于任何拓展字节；重复的 html/head 标签和 HTML 片段交给浏览器解析，不能让注释吞掉 CSP。
-  return `<!doctype html><html><head>${head}${html}</head></html>`;
-}
