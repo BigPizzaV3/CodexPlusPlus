@@ -17,6 +17,19 @@ const appText = read("./App.tsx");
 const pageText = read("./ExtensionsPage.tsx");
 const page = ts.createSourceFile("ExtensionsPage.tsx", pageText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 
+test("面板和设置页从独立沙箱文档启动，主窗口脚本策略仍只信任自身", () => {
+  const csp = JSON.parse(read("../src-tauri/tauri.conf.json")).app.security.csp as string;
+  const directives = csp.split(";").map(item => item.trim());
+  assert.ok(directives.includes("script-src 'self'"));
+  assert.ok(directives.includes("frame-src cpp-panel://localhost http://cpp-panel.localhost https://cpp-panel.localhost"));
+  const panel = read("./ExtensionManagerPanel.tsx");
+  assert.doesNotMatch(panel, /srcDoc=/);
+  assert.match(panel, /convertFileSrc\(\w+, "cpp-panel"\)/);
+  assert.match(panel, /sandbox="allow-scripts allow-forms"/);
+  assert.match(panel, /event\.source !== target/);
+  assert.match(panel, /isManagerRequest\(event\.data,/);
+});
+
 function functionSource(name: string) {
   const node = page.statements.find(
     (statement): statement is ts.FunctionDeclaration => ts.isFunctionDeclaration(statement) && statement.name?.text === name,
