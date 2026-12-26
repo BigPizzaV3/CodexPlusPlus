@@ -1,5 +1,5 @@
 /**
- * 会话：Codex、Claude Code（含 Claude Desktop 里的）、Grok 的本地会话放在一起，可以复制恢复命令或删除。
+ * 会话：汇总本地会话并复制恢复命令。OpenCode 只读，删除交给其客户端处理。
  * 只读当前页签要看的 Agent，切到别的页签时才去读它的会话；读过的留在内存里，回来不用重读。
  * 删除前确认；Codex 会话走它自己的删除（带备份，可以撤销），Claude Code / Grok 的会话移进废纸篓，可以找回。
  * Claude Desktop 的会话由后端按 Desktop 的会话记录合并（标题、归档状态以 Desktop 为准），删除要求 Desktop 已退出。
@@ -11,7 +11,7 @@ import { appConfirm } from "./app-dialog";
 import { sessionUndo } from "./session-undo";
 import { invalidateCodexSessions, onCodexSessionsInvalidated, sessionDeleteSucceeded, sessionListCache as memo, type AgentList, type AgentLists } from "./session-list-cache";
 import { t, tf } from "./i18n";
-import { agentName, shortPath, type AgentSessionView, type SessionAgent } from "./gateway-model";
+import { agentName, SESSION_AGENTS, shortPath, type AgentSessionView, type SessionAgent } from "./gateway-model";
 import { AgentIcon, type Notify } from "./gateway-ui";
 import { CxBadge, CxBanner, CxCard, CxEmpty, CxFilters, CxLoading, CxSection, CxToolbar } from "./cx-layout";
 import { normalizeProjectPath, sessionResumeCommand, type ManagedSession } from "./management-model";
@@ -22,7 +22,6 @@ import { errorText } from "./lib/utils";
 
 type SessionPage<Row> = { status: string; message: string; sessions?: Row[]; limit?: number; hasMore?: boolean; totalCount?: number };
 
-const SESSION_AGENTS: SessionAgent[] = ["codex", "claude", "grok"];
 const SESSION_PAGE_SIZE = 100;
 /** 每个项目先显示的会话数；搜索时全部显示。 */
 const SESSION_GROUP_PREVIEW = 5;
@@ -170,7 +169,7 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents, showGrok
     setLists(withoutDeleted);
   };
   const remove = async (session: AgentSessionView) => {
-    if (session.agent === "codex" && (session.readOnly || !session.dbPath?.trim())) return;
+    if (session.agent === "opencode" || session.readOnly || (session.agent === "codex" && !session.dbPath?.trim())) return;
     const title = session.title || t("（没有标题）");
     const confirmed = await appConfirm(
       session.agent === "codex"
@@ -226,7 +225,7 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents, showGrok
     { id: "all", label: t("全部"), count: visibleSessionAgents.every((item) => lists[item]?.query === searchQuery && !errors[item]) ? visibleSessionAgents.reduce((sum, item) => sum + (lists[item]?.total ?? 0), 0) : undefined },
     ...visibleSessionAgents.map((item) => ({
       id: item,
-      label: item === "codex" ? "Codex" : item === "claude" ? "Claude Code" : "Grok",
+      label: agentName(item),
       count: lists[item]?.query === searchQuery && !errors[item] ? lists[item].total : undefined,
     })),
   ];
@@ -294,16 +293,17 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents, showGrok
               {visible.map((session) => {
                 const key = `${session.agent}:${session.id}`;
                 const title = session.title || t("（没有标题）");
+                const readOnly = session.readOnly || session.agent === "opencode";
                 return (
                   <SessionRow
                     key={key}
                     icon={<AgentIcon agent={session.agent} className="gw-session-agent" />}
                     title={title}
-                    badges={session.surface === "desktop" || session.archived || session.readOnly ? (
+                    badges={session.surface === "desktop" || session.archived || readOnly ? (
                       <>
                         {session.surface === "desktop" ? <CxBadge title={t("Claude Desktop 里的会话")}>Desktop</CxBadge> : null}
                         {session.archived ? <CxBadge>{t("已归档")}</CxBadge> : null}
-                        {session.readOnly ? <CxBadge title={session.dbPath}>{t("只读")}</CxBadge> : null}
+                        {readOnly ? <CxBadge title={session.dbPath ?? session.path}>{t("只读")}</CxBadge> : null}
                       </>
                     ) : undefined}
                     tooltip={`${agentName(session.agent)} · ${session.cwd || t("（没有目录）")}`}
@@ -314,7 +314,7 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents, showGrok
                     onCopy={() => void copyCommand(session)}
                     deleting={deleting === key}
                     deleteDisabled={deleting !== null || (session.agent === "codex" && (session.readOnly || !session.dbPath?.trim()))}
-                    onDelete={() => void remove(session)}
+                    onDelete={session.agent === "opencode" ? undefined : () => void remove(session)}
                   />
                 );
               })}

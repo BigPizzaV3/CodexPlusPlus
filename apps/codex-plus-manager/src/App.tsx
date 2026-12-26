@@ -13,7 +13,7 @@ import { TRAY_LANGUAGE_EVENT, type TrayRequest, type TrayResult } from "./tray-p
 import { AppDialogHost, appConfirm } from "./app-dialog";
 import { GatewayNavContext, getGatewayState, publishGatewayPayload, subscribeGatewayState } from "./gateway-store";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
-import { agentModels, bindingFromDraft, connectedAgents, draftFromBinding, maskAccountName, payloadForAgent, validateDraft, type GatewayPayload, type GatewayResult, type UsageRange } from "./gateway-model";
+import { agentModels, bindingFromDraft, connectedAgents, draftFromBinding, maskAccountName, payloadForAgent, SESSION_AGENTS, validateDraft, type GatewayPayload, type GatewayResult, type UsageRange } from "./gateway-model";
 import type { NativeAuthResult } from "./native-auth-model";
 import { ChatGptHistory } from "./ChatGptHistory";
 import { chatHistoryScope, switchChatHistoryScope } from "./chatgpt-history";
@@ -2051,7 +2051,7 @@ export function App() {
 
   // 会话页当前选中的 Agent 页签被用户隐藏时，回退到第一个可见的 Agent 页签。
   useEffect(() => {
-    const visibleTabs = filterVisibleSessionAgents(["codex", "claude", "grok"] as const, hiddenSidebarAgents, grokVisible);
+    const visibleTabs = filterVisibleSessionAgents(SESSION_AGENTS, hiddenSidebarAgents, grokVisible);
     if (sessionTab === "chatgpt" && visibleTabs.includes("codex")) return;
     const nextTab = resolveVisibleSessionTab<SessionTab>(sessionTab, visibleTabs);
     if (nextTab !== sessionTab) setSessionTab(nextTab);

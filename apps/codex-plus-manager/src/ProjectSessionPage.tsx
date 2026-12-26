@@ -68,13 +68,13 @@ export function useCopyFeedback() {
 /** 各 Agent 会话列表共用的一行：标题、相对时间（悬停看完整时间）、复制恢复命令、删除。 */
 export function SessionRow({ title, updatedAtMs, now, icon, badges, detail, tooltip, selected, onOpen, copied, copyFailed, onCopy, onDelete, deleting, deleteDisabled }: {
   title: string; updatedAtMs: number | null; now: number; icon?: ReactNode; badges?: ReactNode; detail?: ReactNode; tooltip?: string;
-  selected?: boolean; onOpen?: () => void; copied: boolean; copyFailed?: boolean; onCopy: () => void; onDelete: () => void; deleting?: boolean; deleteDisabled?: boolean;
+  selected?: boolean; onOpen?: () => void; copied: boolean; copyFailed?: boolean; onCopy: () => void; onDelete?: () => void; deleting?: boolean; deleteDisabled?: boolean;
 }) {
   const when = updatedAtMs ? relativeTime(updatedAtMs, now) : null;
   return <CxRow className="cx-session-row" icon={icon} title={title} badges={badges} detail={detail} tooltip={tooltip} selected={selected} onClick={onOpen}>
     <time className="cx-session-time" title={updatedAtMs ? new Date(updatedAtMs).toLocaleString() : undefined}>{when ? (when.args.length ? tf(when.text, when.args) : t(when.text)) : t("未知时间")}</time>
     <button type="button" className="mg-icon-button" onClick={onCopy} aria-label={tf("复制恢复命令：{0}", [title])} title={copyFailed ? t("复制失败") : t("复制恢复命令")}>{copied ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}</button>
-    <button type="button" className="mg-icon-button cx-session-delete" disabled={deleteDisabled} onClick={onDelete} aria-label={tf("删除会话：{0}", [title])} title={t("删除会话")}>{deleting ? <Loader2 className="animate-spin" size={15} aria-hidden="true" /> : <Trash2 size={15} aria-hidden="true" />}</button>
+    {onDelete ? <button type="button" className="mg-icon-button cx-session-delete" disabled={deleteDisabled} onClick={onDelete} aria-label={tf("删除会话：{0}", [title])} title={t("删除会话")}>{deleting ? <Loader2 className="animate-spin" size={15} aria-hidden="true" /> : <Trash2 size={15} aria-hidden="true" />}</button> : null}
   </CxRow>;
 }
 

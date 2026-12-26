@@ -984,7 +984,7 @@ test("全部会话保留后端命中，部分失败仍可翻页，重新进入�
   const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
   const api = gatewayUI(async (command, args) => {
     if (command === "list_agent_sessions") {
-      assert.equal(args.agent, "claude");
+      assert.ok(args.agent === "claude" || args.agent === "opencode");
       return { status: "ok", sessions: [] };
     }
     assert.equal(command, "list_local_sessions");
@@ -1055,6 +1055,40 @@ test("会话写入刷新两个页签，迟到的旧查询不能恢复已删除�
   assert.equal(refresh(0, { query: "test" }), "本页");
 });
 
+test("OpenCode 会话在单独页签和全部中均能复制恢复命令，保留只读边界", async () => {
+  const fixture = { agent: "opencode", id: "ses_abc", title: "OpenCode test", cwd: "/demo/project one", archived: true, path: "/data/opencode.db" };
+  for (const agent of ["opencode", "all"]) {
+    const effects: Function[] = [];
+    const clipboard: string[] = [];
+    const api = gatewayUI(async (command, args) => {
+      if (command === "list_agent_sessions" && args.agent === "opencode") {
+        assert.deepEqual(args, { agent: "opencode", offset: 0, limit: 100, query: "" });
+        return { status: "ok", sessions: [fixture], totalCount: 1 };
+      }
+      return { status: "ok", sessions: [] };
+    }, {
+      useEffect: (effect) => { effects.push(effect); },
+      writeClipboard: async (text) => { clipboard.push(text); },
+    });
+    const view = api.mount(api.SessionsView, { agent, notify: noop });
+    view();
+    const cleanup = effects.splice(0).map((effect) => effect());
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const row = find(view(), (props) => !!props.onCopy).props;
+    assert.equal(row.title, fixture.title);
+    assert.match(row.tooltip, /^OpenCode · /);
+    assert.match(words(row.badges), /只读/);
+    assert.equal(row.onDelete, undefined);
+    row.onCopy();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(clipboard, ["cd -- '/demo/project one' && opencode --session ses_abc"]);
+    cleanup.forEach((fn) => fn?.());
+  }
+  assert.equal(sessionResumeCommand("opencode", "ses_abc", "D:/demo's", true),
+    "if (Set-Location -LiteralPath 'D:/demo''s' -PassThru) { opencode --session ses_abc }");
+  assert.equal(sessionResumeCommand("opencode", "ses_abc", "", false), "opencode --session ses_abc");
+});
+
 test("会话删除先危险确认，Desktop 提醒退出，按 Agent 使用正确的删除命令和恢复标识", async () => {
   const file = parse(readSource("./AgentSessions.tsx"));
   const screen = component("SessionsView", file);
@@ -1108,6 +1142,7 @@ test("全部页拒绝只读或缺失来源的删除，部分删除与撤销失�
     },
   });
   await remove({ ...session, readOnly: true });
+  await remove({ ...session, agent: "opencode" });
   await remove({ ...session, dbPath: "" });
   assert.equal(calls.length, 0);
   await remove(session);

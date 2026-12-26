@@ -185,7 +185,7 @@ Codex++ 是 AI 编程 Agent 的统一管理应用，构建于万物皆拓展的�
     <td valign="top"><strong>🤝 子 Agent 协作</strong><br>在 Codex 对话里委派 DeepSeek、Claude Code、Google Antigravity，可排队并发。</td>
   </tr>
   <tr>
-    <td valign="top"><strong>💬 会话管理</strong><br>Codex、Claude Code、Grok 的会话放在一起；删除撤销、导出、批量移动、<a href="docs/turn-rewind.md">轮次回退</a>。</td>
+    <td valign="top"><strong>💬 会话管理</strong><br>集中查看 Codex、Claude Code、OpenCode 和 Grok 会话。OpenCode 会话只读，可复制恢复命令。Codex 支持删除撤销、导出、批量移动和<a href="docs/turn-rewind.md">轮次回退</a>。</td>
     <td valign="top"><strong>🧵 Codex 多开</strong><br>每个供应商一个隔离实例。</td>
   </tr>
   <tr>

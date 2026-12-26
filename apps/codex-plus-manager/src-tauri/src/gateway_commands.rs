@@ -4444,7 +4444,7 @@ async fn unreadable_gateway_does_not_report_empty_balances_as_success() {
     assert!(recovered.payload.balances.is_empty());
 }
 
-/// Claude Code（含 Claude Desktop 里的）/ Grok 的本地会话（Codex 的会话走 `list_local_sessions`）。
+/// Claude Code（含 Claude Desktop）/ Grok / OpenCode 的本地会话。Codex 走 `list_local_sessions`。
 #[tauri::command]
 pub async fn list_agent_sessions(
     agent: String,
@@ -4466,6 +4466,12 @@ pub async fn list_agent_sessions(
         )),
         "grok" => sessions::grok_session_page(
             &codex_plus_core::grok_config::default_grok_home_dir(),
+            &query,
+            offset,
+            limit,
+        ),
+        "opencode" => sessions::opencode_session_page(
+            &sessions::opencode_db_path(&codex_plus_core::gateway::agents::AgentEnv::current()),
             &query,
             offset,
             limit,

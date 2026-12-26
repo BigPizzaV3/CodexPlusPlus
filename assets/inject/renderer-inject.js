@@ -24519,6 +24519,7 @@ ${key} = ${value}`]);
     MIN_GATEWAY_PORT: () => MIN_GATEWAY_PORT,
     QUEUE_REASON_PREFIX: () => QUEUE_REASON_PREFIX,
     RECENT_USE_MS: () => RECENT_USE_MS,
+    SESSION_AGENTS: () => SESSION_AGENTS,
     activeAutoGroup: () => activeAutoGroup,
     agentModels: () => agentModels,
     agentName: () => agentName,
@@ -25514,7 +25515,7 @@ ${count + 1}`;
     return `${hours}h${minutes % 60 ? `${minutes % 60}m` : ""}`;
   }
   var GATEWAY_CLAUDE_PROVIDER_ID = "codex-plus-gateway";
-  var GATEWAY_AGENT_NAMES = { claude: "Claude Code", grok: "Grok", codex: "Codex" };
+  var GATEWAY_AGENT_NAMES = { claude: "Claude Code", grok: "Grok", codex: "Codex", opencode: "OpenCode" };
   var BUILTIN_GATEWAY_AGENTS = ["codex", "claude", "grok"];
   var agentDisplayOrder = /* @__PURE__ */ new Map();
   function rememberGatewayAgentOrder(ids) {
@@ -26295,6 +26296,7 @@ ${count + 1}`;
     if (english) return `${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][month - 1]} ${day}`;
     return `${month}月${day}日`;
   }
+  var SESSION_AGENTS = ["codex", "claude", "opencode", "grok"];
   function filterSessions(sessions, agent, query) {
     const needle = query.trim().toLowerCase();
     return sessions.filter((session) => agent === "all" || session.agent === agent).filter((session) => !needle || [session.title, session.cwd, session.id].some((value) => value.toLowerCase().includes(needle))).sort((left, right) => right.updatedAtMs - left.updatedAtMs);

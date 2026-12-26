@@ -1787,7 +1787,7 @@ export const EN_PLAIN: Record<string, string> = {
   "按 Agent 筛选": "Filter by agent",
   "全部 Agent": "All agents",
   "所有 Agent 经 Codex++ 的请求：状态、模型、重试、token 用量与缓存命中": "Every agent's requests through Codex++: status, model, retries, token usage and cache hits",
-  "Codex、Claude Code、Grok 的本地会话放在一起：在终端继续，Codex 会话还能删除、归档与修复": "Local sessions from Codex, Claude Code and Grok in one place: resume in a terminal; Codex sessions can also be deleted, archived and repaired",
+  "查看 Codex、Claude Code、OpenCode 和 Grok 的本地会话，复制恢复命令。Codex 会话还能删除、归档与修复": "View local Codex, Claude Code, OpenCode, and Grok sessions and copy resume commands. You can also delete, archive, and repair Codex sessions.",
   "按 Agent 查看会话": "View sessions by agent",
   "Codex 的供应商配置由 Codex++ 直接管理": "Codex providers are managed directly by Codex++",
   "重新扫描": "Rescan",

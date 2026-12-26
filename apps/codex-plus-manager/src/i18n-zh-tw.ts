@@ -1643,7 +1643,7 @@ export const TW_PLAIN: Record<string, string> = {
   "按 Agent 筛选": "按 Agent 篩選",
   "全部 Agent": "全部 Agent",
   "所有 Agent 经 Codex++ 的请求：状态、模型、重试、token 用量与缓存命中": "所有 Agent 經 Codex++ 的請求：狀態、模型、重試、token 用量與快取命中",
-  "Codex、Claude Code、Grok 的本地会话放在一起：在终端继续，Codex 会话还能删除、归档与修复": "Codex、Claude Code、Grok 的本機會話放在一起：在終端繼續，Codex 會話還能刪除、歸檔與修復",
+  "查看 Codex、Claude Code、OpenCode 和 Grok 的本地会话，复制恢复命令。Codex 会话还能删除、归档与修复": "查看 Codex、Claude Code、OpenCode 和 Grok 的本機會話，複製恢復指令。Codex 會話還能刪除、歸檔與修復",
   "按 Agent 查看会话": "按 Agent 檢視會話",
   "Codex 的供应商配置由 Codex++ 直接管理": "Codex 的供應商組態由 Codex++ 直接管理",
   "重新扫描": "重新掃描",

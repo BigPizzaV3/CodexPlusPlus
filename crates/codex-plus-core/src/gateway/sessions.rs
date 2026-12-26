@@ -1,11 +1,11 @@
-//! 各 Agent 的本地会话：Claude Code（`~/.claude/projects/*/*.jsonl`）、Grok（`~/.grok/sessions/session_search.sqlite`）。
+//! 各 Agent 的本地会话：Claude Code（项目 JSONL）、Grok（搜索库）、OpenCode（只读会话库）。
 //! Codex 的会话沿用现有的会话库读取（`list_local_sessions`）。
 //!
 //! Claude Desktop 的 Code 会话另有一份会话记录（`<Desktop 数据目录>/claude-code-sessions/<账号>/<组织>/local_<id>.json`，
 //! 标题、目录、归档状态都在里面），对话内容仍是 `~/.claude/projects` 下的 jsonl（记录里的 `cliSessionId`，
 //! 改写 / 回退过的还有 `priorCliSessionIds`）。列表里这些 jsonl 合并成一条 Desktop 会话，不再按 jsonl 各出一条。
 //!
-//! 「继续」在终端里执行 Agent 自己的恢复命令（`claude --resume <id>`、`grok --resume <id>`、`codex resume <id>`）。
+//! 「继续」在终端里执行 Agent 自己的恢复命令（`claude --resume <id>`、`grok --resume <id>`、`codex resume <id>`、`opencode --session <id>`）。
 //! 「删除」把会话文件 / 目录移进废纸篓（可找回），Grok 另从它的会话索引里删掉这一行。
 
 use std::collections::HashSet;
@@ -34,12 +34,12 @@ pub struct AgentSession {
     pub title: String,
     pub cwd: String,
     pub updated_at_ms: u64,
-    /// 会话文件（Claude）或会话库（Grok）的位置。
+    /// 会话文件（Claude）或会话库（Grok、OpenCode）的位置。
     pub path: String,
     /// 会话来自哪个客户端：Claude Desktop 的会话是 `desktop`，命令行的不带。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub surface: Option<String>,
-    /// Desktop 里已归档。
+    /// 客户端里已归档。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
     /// 在终端恢复时用的 id（Desktop 会话是它的 `cliSessionId`，与列表 id 不同）。
@@ -265,6 +265,116 @@ pub fn grok_session_page(
         };
         if let Some(session) = session.matching(&terms) {
             page.push_match(session);
+        }
+    }
+    Ok(page)
+}
+
+/// OpenCode 在各系统都遵循 XDG 数据目录约定，和桌面端自身的 UI 状态库无关。
+pub fn opencode_db_path(env: &super::agents::AgentEnv) -> PathBuf {
+    env.xdg_data().join("opencode").join("opencode.db")
+}
+
+/// 仅查询顶层会话的索引和元数据。新旧库并存时以 v2 为准，保留未迁移的旧记录。
+pub fn opencode_session_page(
+    path: &Path,
+    query: &str,
+    offset: usize,
+    limit: usize,
+) -> anyhow::Result<AgentSessionPage> {
+    use rusqlite::{Connection, OpenFlags};
+
+    let mut page = AgentSessionPage::new(offset, limit);
+    if !path.try_exists()? {
+        return Ok(page);
+    }
+    let mut connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    connection.busy_timeout(std::time::Duration::from_millis(1500))?;
+    // 在同一个只读快照里计数和取页，读取运行中客户端已提交到 WAL 的记录。
+    let tx = connection.transaction()?;
+    let terms = search_terms(query);
+    let mut sources = Vec::new();
+    for table in ["session_v2", "session"] {
+        let mut columns = tx.prepare("SELECT name FROM pragma_table_info(?1)")?;
+        let names = columns
+            .query_map([table], |row| row.get::<_, String>(0))?
+            .collect::<Result<HashSet<_>, _>>()?;
+        if names.is_empty() {
+            continue;
+        }
+        let archived = if names.contains("time_archived") {
+            "time_archived IS NOT NULL"
+        } else {
+            "0"
+        };
+        let updated = if names.contains("time_updated") {
+            "time_updated"
+        } else {
+            "time_created"
+        };
+        let legacy_filter = if table == "session" && !sources.is_empty() {
+            " AND NOT EXISTS (SELECT 1 FROM session_v2 v WHERE v.id = s.id)"
+        } else {
+            ""
+        };
+        let from = format!("FROM {table} s WHERE parent_id IS NULL{legacy_filter}");
+        if terms.is_empty() {
+            // 分表计数，让 SQLite 可直接走 parent_id 索引，无需物化整份标题和目录。
+            page.total_count += tx.query_row(&format!("SELECT count(*) {from}"), [], |row| {
+                row.get::<_, usize>(0)
+            })?;
+        }
+        sources.push(format!(
+            "SELECT id, title, directory, {updated} AS time_updated, {archived} AS archived {from}"
+        ));
+    }
+    if sources.is_empty() {
+        bail!("OpenCode 会话库中没有 session_v2 或 session 表");
+    }
+    let source = sources.join(" UNION ALL ");
+    let mut sql = format!("{source} ORDER BY time_updated DESC, id ASC");
+    let mut bounds = Vec::new();
+    if terms.is_empty() {
+        page.has_more = page.total_count > offset.saturating_add(limit);
+        if offset >= page.total_count || limit == 0 {
+            return Ok(page);
+        }
+        sql.push_str(" LIMIT ?1 OFFSET ?2");
+        bounds.extend([limit.min(page.total_count), offset]);
+    }
+    let mut statement = tx.prepare(&sql)?;
+    let mut rows = statement.query(rusqlite::params_from_iter(bounds))?;
+    while let Some(row) = rows.next()? {
+        let session = AgentSession {
+            agent: "opencode".to_string(),
+            id: row.get("id")?,
+            title: row
+                .get::<_, Option<String>>("title")?
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+            cwd: row
+                .get::<_, Option<String>>("directory")?
+                .unwrap_or_default(),
+            updated_at_ms: row
+                .get::<_, Option<i64>>("time_updated")?
+                .unwrap_or_default()
+                .max(0) as u64,
+            archived: row.get("archived")?,
+            path: path.display().to_string(),
+            surface: None,
+            resume_id: None,
+        };
+        // 搜索与其他来源一样按完整标题和 Unicode 大小写匹配，不能先截断到第一页。
+        if let Some(session) = session.matching(&terms) {
+            if terms.is_empty() {
+                page.sessions.push(session);
+            } else {
+                page.push_match(session);
+            }
         }
     }
     Ok(page)
@@ -597,6 +707,7 @@ pub fn resume_command(agent: &str, id: &str) -> anyhow::Result<String> {
     Ok(match agent {
         "claude" => format!("claude --resume {id}"),
         "grok" => format!("grok --resume {id}"),
+        "opencode" => format!("opencode --session {id}"),
         "codex" => format!("codex resume {id}"),
         other => bail!("{other} 不支持恢复会话"),
     })
@@ -1036,12 +1147,96 @@ mod tests {
     }
 
     #[test]
+    fn opencode_uses_xdg_and_never_creates_a_missing_database() {
+        use crate::gateway::agents::{AgentEnv, Os};
+        let root = tempfile::tempdir().unwrap();
+        let env = AgentEnv::at(root.path()).with_os(Os::Windows);
+        let db = opencode_db_path(&env);
+        assert_eq!(db, root.path().join(".local/share/opencode/opencode.db"));
+        let custom = env.with_var("XDG_DATA_HOME", "~/other");
+        assert_eq!(
+            opencode_db_path(&custom),
+            root.path().join("other/opencode/opencode.db")
+        );
+        let page = opencode_session_page(&db, "", 0, 100).unwrap();
+        assert_eq!(page.total_count, 0);
+        assert!(!root.path().join(".local").exists());
+    }
+
+    #[test]
+    fn opencode_reads_wal_and_merges_top_level_sessions_before_paging() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("opencode.db");
+        let writer = rusqlite::Connection::open(&db).unwrap();
+        writer.execute_batch("
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE session(id TEXT PRIMARY KEY, parent_id TEXT, title TEXT, directory TEXT, time_created INTEGER);
+            INSERT INTO session VALUES
+                ('ses_old',NULL,'Résumé','D:/Older',1700000000001),
+                ('ses_b',NULL,'Stale','D:/Wrong',1900000000000),
+                ('ses_child',NULL,'Stale top-level','D:/Wrong',1900000000001);
+        ").unwrap();
+        let legacy = opencode_session_page(&db, "", 0, 1).unwrap();
+        assert_eq!(legacy.total_count, 3);
+        assert!(legacy.has_more);
+        assert!(!legacy.sessions[0].archived);
+        writer.execute_batch("
+            CREATE TABLE session_v2(id TEXT PRIMARY KEY, directory TEXT, title TEXT, parent_id TEXT,
+                time_archived INTEGER, time_updated INTEGER, model TEXT);
+            CREATE INDEX session_v2_parent_time_updated_idx ON session_v2(parent_id,time_updated DESC);
+            INSERT INTO session_v2 VALUES
+                ('ses_b','D:/Work',' New title ',NULL,0,1800000000000,'ignored'),
+                ('ses_a','D:/Work','First',NULL,NULL,1800000000000,NULL),
+                ('ses_child','D:/Work','child','ses_a',NULL,1800000000001,NULL);
+            BEGIN IMMEDIATE;
+            UPDATE session_v2 SET title='Uncommitted';
+        ").unwrap();
+        let first = opencode_session_page(&db, "", 0, 2).unwrap();
+        assert_eq!(first.total_count, 3);
+        assert!(first.has_more);
+        assert_eq!(first.sessions[0].id, "ses_a");
+        let second = &first.sessions[1];
+        assert_eq!(second.agent, "opencode");
+        assert_eq!(second.title, "New title");
+        assert_eq!(second.cwd, "D:/Work");
+        assert_eq!(second.path, db.display().to_string());
+        assert_eq!(second.updated_at_ms, 1800000000000);
+        assert!(second.archived);
+        let last = opencode_session_page(&db, "", 2, 2).unwrap();
+        assert_eq!(last.sessions.len(), 1);
+        assert_eq!(last.sessions[0].id, "ses_old");
+        assert_eq!(last.sessions[0].updated_at_ms, 1_700_000_000_001);
+        assert!(!last.has_more);
+        let matches = opencode_session_page(&db, "RÉSUMÉ older SES_OLD", 0, 1).unwrap();
+        assert_eq!(matches.sessions, last.sessions);
+        assert_eq!(matches.total_count, 1);
+        assert!(
+            opencode_session_page(&db, "Stale", 0, 50)
+                .unwrap()
+                .sessions
+                .is_empty()
+        );
+        writer
+            .execute_batch("ROLLBACK; DROP TABLE session;")
+            .unwrap();
+        let v2 = opencode_session_page(&db, "work", 1, 1).unwrap();
+        assert_eq!(v2.total_count, 2);
+        assert_eq!(v2.sessions[0].id, "ses_b");
+        assert!(!v2.has_more);
+    }
+
+    #[test]
     fn resume_commands_reject_unsafe_ids() {
         assert_eq!(
             resume_command("claude", "aaaa-1111").unwrap(),
             "claude --resume aaaa-1111"
         );
         assert_eq!(resume_command("codex", "abc").unwrap(), "codex resume abc");
+        assert_eq!(
+            resume_command("opencode", "ses_abc").unwrap(),
+            "opencode --session ses_abc"
+        );
+        assert!(resume_command("opencode", "ses_a && other").is_err());
         assert!(resume_command("claude", "x; rm -rf ~").is_err());
         assert!(resume_command("other", "abc").is_err());
         assert_eq!(shell_quote("/a b/it's"), "'/a b/it'\\''s'");

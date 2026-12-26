@@ -1308,7 +1308,7 @@ export function formatRemaining(ms: number | null | undefined): string {
 /** Claude 供应商列表里网关托管的那一条。 */
 export const GATEWAY_CLAUDE_PROVIDER_ID = "codex-plus-gateway";
 
-export const GATEWAY_AGENT_NAMES: Record<string, string> = { claude: "Claude Code", grok: "Grok", codex: "Codex" };
+export const GATEWAY_AGENT_NAMES: Record<string, string> = { claude: "Claude Code", grok: "Grok", codex: "Codex", opencode: "OpenCode" };
 
 /** 内置的三个 Agent：总览、托盘里总是列出。 */
 export const BUILTIN_GATEWAY_AGENTS = ["codex", "claude", "grok"];
@@ -2421,11 +2421,12 @@ export function shortDate(date: string, english = false): string {
 
 /* —————————————— 会话 —————————————— */
 
-export type SessionAgent = "codex" | "claude" | "grok";
+export const SESSION_AGENTS = ["codex", "claude", "opencode", "grok"] as const;
+export type SessionAgent = (typeof SESSION_AGENTS)[number];
 /** `surface: "desktop"` 是 Claude Desktop 里的会话；`resumeId` 是在终端恢复时用的 id（Desktop 会话与列表 id 不同）。 */
 export type AgentSessionView = {
   agent: SessionAgent; id: string; title: string; cwd: string; updatedAtMs: number;
-  surface?: "desktop"; archived?: boolean; resumeId?: string; dbPath?: string; readOnly?: boolean;
+  surface?: "desktop"; archived?: boolean; resumeId?: string; path?: string; dbPath?: string; readOnly?: boolean;
 };
 
 /** 合并各 Agent 的会话：按更新时间倒序，按 Agent 和关键词（标题、目录、id）过滤。 */

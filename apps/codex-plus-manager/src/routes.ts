@@ -219,7 +219,7 @@ export function routeSubtitle(route: Route) {
     claude: t("启动原版 Claude Desktop，选择 3p 或完整功能模式"),
     claudePatch: t("制作、更新与启动改过代码的 Desktop 副本；原件与 app.asar 不动"),
     requestLog: t("所有 Agent 经 Codex++ 的请求：状态、模型、重试、token 用量与缓存命中"),
-    sessions: t("Codex、Claude Code、Grok 的本地会话放在一起：在终端继续，Codex 会话还能删除、归档与修复"),
+    sessions: t("查看 Codex、Claude Code、OpenCode 和 Grok 的本地会话，复制恢复命令。Codex 会话还能删除、归档与修复"),
     context: t("同时管理 Codex、Claude Code、Grok 的 MCP 服务器：每列一个 Agent，打开即写入它的配置"),
     skills: t("从 GitHub 仓库安装 Skill，按 Agent 启用到 Codex、Claude Code 或 Grok"),
     prompts: t("集中管理多套全局系统提示词预设，按需无损同步到 Codex、Claude Code、Gemini CLI、OpenCode 与 Grok"),

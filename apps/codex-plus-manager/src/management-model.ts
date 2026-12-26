@@ -1,3 +1,5 @@
+import type { SessionAgent } from "./gateway-model";
+
 export type ManagedSession = {
   id: string; title: string; cwd: string; modelProvider: string; archived: boolean;
   updatedAtMs: number | null; rolloutPath: string; dbPath: string; readOnly?: boolean;
@@ -114,7 +116,7 @@ export function matchesManagementQuery(values: string[], query: string): boolean
 
 /** 与 gateway::sessions 的终端恢复命令一致。目录是字面量，不能让 shell 展开变量或通配符。 */
 export function sessionResumeCommand(
-  agent: "codex" | "claude" | "grok",
+  agent: SessionAgent,
   id: string,
   cwd: string,
   windows = typeof navigator !== "undefined" && /^Win/i.test(navigator.platform),
@@ -123,7 +125,9 @@ export function sessionResumeCommand(
     ? `'${value.replaceAll("'", "''")}'`
     : `'${value.replaceAll("'", "'\\''")}'`;
   const argument = /^[A-Za-z0-9_-]+$/.test(id) ? id : quote(id);
-  const command = agent === "codex" ? `codex resume ${argument}` : `${agent} --resume ${argument}`;
+  const command = agent === "codex" ? `codex resume ${argument}`
+    : agent === "opencode" ? `opencode --session ${argument}`
+    : `${agent} --resume ${argument}`;
   if (!cwd) return command;
   return windows
     ? `if (Set-Location -LiteralPath ${quote(cwd)} -PassThru) { ${command} }`
