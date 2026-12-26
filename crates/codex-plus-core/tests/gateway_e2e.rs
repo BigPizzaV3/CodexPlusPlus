@@ -852,10 +852,13 @@ async fn subscription_dispatch_guards(port: u16, official_seen: &Captured) {
         assert_eq!(quota::dispatch_decision(&gateway, &gateway.providers[0].relay).unwrap_err().status, 429);
         if !next && api_calls == 0 {
             // 再次请求在本地预判时拦截，HTTP 状态和选路判定一致。
-            let (blocked, _) = post(port, "/gw/grok/v1/responses", token, &json!({
+            let (blocked, body) = post(port, "/gw/grok/v1/responses", token, &json!({
                 "model": requested, "input": "hello again", "stream": false
             })).await;
-            assert_eq!(blocked, if action == SubscriptionLimitAction::NextPermitted { 403 } else { 429 });
+            assert_eq!(blocked, 429, "{name}");
+            let body: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["error"]["type"], "usage_limit_reached");
+            assert_eq!(body["error"]["code"], "usage_limit_reached");
             assert_eq!(official_seen.lock().unwrap().len(), before + 1);
             assert!(seen.lock().unwrap().is_empty());
         }
@@ -1827,6 +1830,34 @@ fn gateway_end_to_end() {
         ..codex_plus_core::settings::RelayProfile::default()
     };
     chatgpt.model = "gpt-6.1-sol".into();
+    // Codex 的流式 HTTP 入口在选路阶段就拒绝请求。只有明确达限才返回 usage_limit_reached。
+    let mut limited = GatewaySettings {
+        providers: providers(vec![chatgpt.clone()]),
+        ..Default::default()
+    };
+    limited.providers[0].relay.name = "ChatGPT · test-account@example.org".into();
+    let quota_token = "cpx-gw-codex-quota";
+    limited.bindings.insert("codex".into(), binding(&chatgpt.model, quota_token));
+    for (limit, status, code) in [
+        (0, 429, "usage_limit_reached"),
+        (90, 503, "subscription_usage_unavailable"),
+    ] {
+        limited.providers[0].subscription_policy = Some(codex_plus_core::gateway::store::SubscriptionPolicy {
+            default_used_percent_limit: Some(limit),
+            unknown_usage: codex_plus_core::gateway::store::SubscriptionUnknownUsage::Block,
+            ..Default::default()
+        });
+        save(&limited);
+        let (actual, body) = post(port, "/gw/codex/v1/responses", quota_token, &json!({
+            "model": chatgpt.model, "input": "test", "stream": true
+        })).await;
+        assert_eq!(actual, status);
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["error"]["type"], code);
+        assert_eq!(body["error"]["code"], code);
+        assert!(!body["error"]["message"].as_str().unwrap().contains("test-account"));
+        assert!(official_seen.lock().unwrap().is_empty());
+    }
     gateway.providers = providers(vec![chatgpt]);
     gateway
         .bindings

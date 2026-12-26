@@ -699,7 +699,10 @@ fn dispatch_for_at(
     let denied = |action, status, reason: &str| SubscriptionBlocked {
         action,
         status,
-        message: format!("ChatGPT 订阅账号「{}」：{reason}", relay.name),
+        message: format!(
+            "ChatGPT 订阅账号「{}」：{reason}",
+            super::accounts::mask_account_name(&relay.name)
+        ),
     };
     let Some(policy) = shared_policy(gateway, relay) else {
         return Ok(());

@@ -3526,8 +3526,11 @@ fn resolve_plan_with(
                     &error.action,
                     &crate::gateway::store::SubscriptionLimitAction::Stop
                 );
+                // 跳过禁止回退的 API 只是筛选候选，不能用它的 403 覆盖订阅达限或用量未知。
                 if blocked.as_ref().is_none_or(|old| {
-                    super::quota::action_rank(&error.action) <= super::quota::action_rank(&old.action)
+                    error.status != 403
+                        && super::quota::action_rank(&error.action)
+                            <= super::quota::action_rank(&old.action)
                 }) {
                     blocked = Some(error);
                 }
@@ -6435,7 +6438,7 @@ mod tests {
             assert_eq!(reset_ids(&sticky)[0], "sticky-paid");
             for (on_limit, status) in [
                 (SubscriptionLimitAction::Stop, 429),
-                (SubscriptionLimitAction::NextPermitted, 403),
+                (SubscriptionLimitAction::NextPermitted, 429),
                 (SubscriptionLimitAction::ApiFallback, 200),
             ] {
                 gw.providers[0].subscription_policy = Some(SubscriptionPolicy {
@@ -6514,7 +6517,7 @@ mod tests {
             }
             for (on_limit, status) in [
                 (SubscriptionLimitAction::Stop, 429),
-                (SubscriptionLimitAction::NextPermitted, 403),
+                (SubscriptionLimitAction::NextPermitted, 429),
                 (SubscriptionLimitAction::ApiFallback, 200),
             ] {
                 gw.providers[0].subscription_policy = Some(SubscriptionPolicy {
@@ -6642,12 +6645,12 @@ mod tests {
             CredentialSettings { models: vec!["other".into()], ..Default::default() },
         ] {
             gw.providers[0].credentials.settings.insert("official".into(), settings);
-            for (on_limit, status) in [(SubscriptionLimitAction::Stop, 429), (SubscriptionLimitAction::NextPermitted, 403)] {
+            for on_limit in [SubscriptionLimitAction::Stop, SubscriptionLimitAction::NextPermitted] {
                 gw.providers[0].subscription_policy = Some(SubscriptionPolicy { on_limit, ..Default::default() });
                 for mode in [GroupMode::InOrder, GroupMode::Rotate, GroupMode::Weighted] {
                     gw.groups[0].mode = mode;
                     let err = preview_plan(&gw, &ToolId::Claude, "group/eligible-quota", None).unwrap_err();
-                    assert_eq!(err.downcast_ref::<SubscriptionBlocked>().unwrap().status, status);
+                    assert_eq!(err.downcast_ref::<SubscriptionBlocked>().unwrap().status, 429);
                 }
             }
         }
@@ -6688,6 +6691,43 @@ mod tests {
             key_pool::reset(&id);
             quota::forget(&id);
         }
+    }
+
+    #[test]
+    fn auto_group_preserves_quota_error_after_trying_the_next_subscription() {
+        use crate::gateway::quota::SubscriptionBlocked;
+        use crate::gateway::store::{SubscriptionLimitAction, SubscriptionPolicy};
+
+        let model = "auto-quota-switch";
+        let mut gw = reset_gateway(
+            model,
+            vec![
+                reset_subscription("quota-first", model, 100_000),
+                reset_subscription("quota-second", model, 200_000),
+                provider("quota-paid-api", model),
+            ],
+        );
+        gw.bindings
+            .get_mut("codex")
+            .unwrap()
+            .subscription_reset_priority = false;
+        let plan =
+            |gw: &GatewaySettings| resolve_plan(gw, &ToolId::Codex, model, Some("quota-switch"));
+        let initial = plan(&gw).unwrap();
+        remember_answer(&initial, &initial.candidates[0]);
+        let limit = SubscriptionPolicy {
+            default_used_percent_limit: Some(0),
+            on_limit: SubscriptionLimitAction::NextPermitted,
+            ..Default::default()
+        };
+        gw.providers[0].subscription_policy = Some(limit.clone());
+        assert_eq!(reset_ids(&plan(&gw).unwrap()), ["quota-second"]);
+        gw.providers[1].subscription_policy = Some(limit);
+        let error = plan(&gw).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<SubscriptionBlocked>().unwrap().status,
+            429
+        );
     }
 
     #[test]

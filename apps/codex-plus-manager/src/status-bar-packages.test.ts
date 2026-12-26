@@ -324,4 +324,29 @@ test("请求状态条固定单行高度且流式更新原地改文案，不再�
   assert.equal(replaceCount, 1, "首次渲染建一次子节点，后续流式跳秒不应再 replaceChildren");
   assert.equal(appendCount, 1);
   assert.match(api.state.node._codexPlusParts.metaNode.textContent, /~500 tok/);
+  const { metaNode, errorNode } = api.state.node._codexPlusParts;
+  const current = { threadId: "t1", phase: "waiting", model: "gpt-6.2" };
+  api.state.requests = [{ ...current, threadId: "other", relayName: "Other" }, { ...current, relayName: "alpha01@example.org" }];
+  api.render();
+  assert.equal(metaNode.textContent, "al****01 · gpt-6.2");
+  api.state.requests = [{ ...current, relayName: "bravo02@example.org", model: "bravo02@example.org/gpt-6.2",
+    attemptDetails: [{ message: "quota for alpha01@example.org" }] }];
+  api.render();
+  assert.equal(metaNode.textContent, "br****02 · gpt-6.2");
+  assert.equal(errorNode.title, "quota for al****01");
+  api.state.requests = [{ ...current, relayName: "ChatGPT · ex****01@example.test", accountTag: "123abc",
+    model: "ChatGPT · ex****01@example.test/gpt-6.2",
+    attemptDetails: [{ message: "账号「ChatGPT · account8」：请检查 alpha01@example.org，额度已满" }] }];
+  api.render();
+  assert.equal(metaNode.textContent, "ChatGPT · ex****01 #123abc · gpt-6.2");
+  assert.equal(errorNode.title, "账号「ChatGPT · ac****t8」：请检查 al****01，额度已满");
+  for (const accountTag of ["123abc", "234bcd"]) {
+    api.state.requests = [{ ...current, relayName: "ChatGPT · account8", accountTag }];
+    api.render();
+    assert.equal(metaNode.textContent, "ChatGPT · ac****t8 #" + accountTag + " · gpt-6.2");
+  }
+  api.state.requests = [{ ...current, relayName: "Codex++ 本地服务" }];
+  api.render();
+  assert.equal(metaNode.textContent, "gpt-6.2");
+  assert.equal(appendCount, 1);
 });

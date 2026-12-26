@@ -92,6 +92,26 @@
     return String(value || "").replace(/^local:/, "").trim();
   }
 
+  function codexPlusProxyStatusMask(value) {
+    const mask = (name) => {
+      const chars = Array.from(name);
+      return chars.length > 4 ? chars.slice(0, 2).join("") + "****" + chars.slice(-2).join("") : chars[0] + "****";
+    };
+    // 错误提示里也可能引用上一次尝试的账号，保留引号和后面的失败原因。
+    return value.replace(/([^\s/@·<>「」,，:：()]+)@[^\s/@·<>「」,，:：()]+/gu, (_, local) => mask(local))
+      .replace(/((?:ChatGPT|Copilot|SuperGrok|GitHub Copilot)[^·/「」\n]*·\s*)([^/·「」,，:：\n]+)/gu,
+        (_, prefix, name) => prefix + (name.includes("****") ? name : mask(name)));
+  }
+
+  function codexPlusProxyStatusRoute(request) {
+    const relay = String(request.relayName || "").trim();
+    const model = String(request.model || "").trim();
+    const bare = relay && model.startsWith(relay + "/") ? model.slice(relay.length + 1) : model;
+    const name = relay === "Codex++ 本地服务" ? "" : codexPlusProxyStatusMask(relay);
+    const tag = /^[a-f\d]{6}$/i.test(request.accountTag || "") ? "#" + request.accountTag : "";
+    return [[name, tag].filter(Boolean).join(" "), codexPlusProxyStatusMask(bare)].filter(Boolean);
+  }
+
   function codexPlusProxyStatusText() {
     const language = (document.documentElement?.lang || navigator.language || "").toLowerCase();
     const zh = language.startsWith("zh");
@@ -247,12 +267,11 @@
 
     const attemptDetails = Array.isArray(request.attemptDetails) ? request.attemptDetails : [];
     const lastAttempt = attemptDetails.length ? attemptDetails[attemptDetails.length - 1] : null;
-    const lastErrorCode = String(lastAttempt?.code || "").trim();
-    const lastErrorMessage = String(lastAttempt?.message || "").trim();
+    const lastErrorCode = codexPlusProxyStatusMask(String(lastAttempt?.code || "").trim());
+    const lastErrorMessage = codexPlusProxyStatusMask(String(lastAttempt?.message || "").trim());
     const lastError = lastErrorCode || lastErrorMessage.slice(0, 80);
 
-    const meta = [];
-    if (request.model) meta.push(String(request.model));
+    const meta = codexPlusProxyStatusRoute(request);
     const startedAtMs = Number(request.startedAtMs) || 0;
     if (startedAtMs > 0) meta.push(codexPlusProxyStatusFormatDuration(codexPlusProxyStatusState.nowMs - startedAtMs));
     const estimated = Number(request.estimatedOutputTokens) || 0;

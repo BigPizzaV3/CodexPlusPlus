@@ -1010,6 +1010,13 @@ impl RequestLogSnapshot {
     }
 }
 
+// 同一供应商里的多个账号共享显示名。状态条只需区分实际发送的账号，不暴露完整身份摘要。
+fn status_account_tag(identity: Option<&str>) -> Option<&str> {
+    identity
+        .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|hash| &hash[..6])
+}
+
 /// 生成 `/proxy-status` 只读快照（进行中的代理请求按开始时间倒序），
 /// 供本地 helper HTTP 路由与同进程桥接直读共用。
 pub(crate) fn proxy_status_snapshot() -> Value {
@@ -1017,12 +1024,15 @@ pub(crate) fn proxy_status_snapshot() -> Value {
     active.sort_by_key(|entry| std::cmp::Reverse(entry.started_at_ms));
     let requests = active
         .into_iter()
-        .map(|entry| {
+        .map(|mut entry| {
+            // 只修改快照。先遮罩供应商名，避免 display_model 再把原始账号拼进模型前缀。
+            entry.relay_name = crate::gateway::accounts::mask_account_name(&entry.relay_name);
             serde_json::json!({
                 "id": entry.id,
                 "model": entry.display_model(),
                 "threadId": entry.thread_id,
                 "relayName": entry.relay_name,
+                "accountTag": status_account_tag(entry.account_identity.as_deref()),
                 "startedAtMs": entry.started_at_ms,
                 "attempts": entry.attempts,
                 "autoRetries": entry.auto_retries,
@@ -1994,6 +2004,45 @@ mod tests {
             inline_image_bytes: None,
             payload_shrunk: None,
         }
+    }
+
+    #[test]
+    fn status_bar_only_projects_a_short_account_fingerprint() {
+        let hash = "abcdef01".repeat(8);
+        assert_eq!(status_account_tag(Some(&hash)), Some("abcdef"));
+        assert_eq!(status_account_tag(Some("not-an-identity")), None);
+        assert_eq!(status_account_tag(Some(&"x".repeat(64))), None);
+        assert_eq!(status_account_tag(None), None);
+    }
+
+    #[test]
+    fn status_bar_follows_the_actual_account_across_retries_with_the_same_relay() {
+        let _guard = request_log_test_guard();
+        let mut request = entry("status-actual-account");
+        request.model = "stable/gpt-6".into();
+        let trace = RequestTrace {
+            relay_id: "stable".into(),
+            relay_name: "ChatGPT · example01@example.test".into(),
+            ..Default::default()
+        };
+        start_request(&request);
+        for tag in ["123abc", "456def"] {
+            let identity = format!("{tag}{}", "0".repeat(58));
+            publish_gateway_attempt(&request.id, &trace, true, Some(&identity));
+            let snapshot = proxy_status_snapshot();
+            let row = snapshot["requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == request.id)
+                .unwrap();
+            assert_eq!(row["accountTag"], tag);
+            assert_eq!(row["relayName"], "ChatGPT · ex****01@example.test");
+            assert_eq!(row["model"], "ChatGPT · ex****01@example.test/gpt-6");
+            assert!(!row.to_string().contains(&identity));
+        }
+        let original = live_requests().lock().unwrap().remove(&request.id).unwrap();
+        assert_eq!(original.relay_name, trace.relay_name);
     }
 
     #[test]

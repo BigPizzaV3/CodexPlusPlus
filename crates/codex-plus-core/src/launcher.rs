@@ -3991,8 +3991,8 @@ async fn handle_protocol_proxy_connection_inner(
                 let tool_unsupported = error.downcast_ref::<crate::protocol_proxy::UnsupportedToolChoice>();
                 let vlm_failure = error.downcast_ref::<crate::vision::VlmPreprocessError>();
                 let local_limited = error.downcast_ref::<crate::gateway::pipeline::LocalRateLimited>();
-                let subscription_status = error
-                    .downcast_ref::<crate::gateway::quota::SubscriptionBlocked>()
+                let subscription_block = error.downcast_ref::<crate::gateway::quota::SubscriptionBlocked>();
+                let subscription_status = subscription_block
                     .map(|blocked| crate::protocol_proxy::http_status_line(blocked.status));
                 let retired_model = error.downcast_ref::<crate::gateway::server::RetiredCodexModel>();
                 if let Some(mem_err) = error.downcast_ref::<crate::protocol_proxy::LocalMemoryPressure>() {
@@ -4041,8 +4041,19 @@ async fn handle_protocol_proxy_connection_inner(
                 // 502 响应与诊断日志都带上完整错误链，便于直接看到真实失败原因。
                 let error_chain = crate::protocol_proxy::error_chain(&error);
                 let body = serde_json::to_vec(
-                    &unsupported
-                        .map(|error| error.response_body())
+                    &subscription_block
+                        .map(|blocked| {
+                            // Codex 按 usage_limit_reached 识别额度耗尽，避免把本地拒绝当成可重试故障。
+                            let code = match blocked.status {
+                                429 => "usage_limit_reached",
+                                403 => "subscription_fallback_forbidden",
+                                _ => "subscription_usage_unavailable",
+                            };
+                            serde_json::json!({
+                                "error": { "type": code, "code": code, "message": blocked.message }
+                            })
+                        })
+                        .or_else(|| unsupported.map(|error| error.response_body()))
                         .or_else(|| search_unsupported.map(|error| error.response_body()))
                         .or_else(|| file_unsupported.map(|error| error.response_body()))
                         .or_else(|| tool_unsupported.map(|error| serde_json::json!({
