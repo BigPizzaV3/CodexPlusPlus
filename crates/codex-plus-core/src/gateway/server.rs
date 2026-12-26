@@ -1755,7 +1755,8 @@ async fn handle_claude_messages(
                     session.as_deref(), false, &mut None, &mut request_log,
                 ).await?;
                 let explicit_chat_zero = filtered.is_unmodified()
-                    && response.wire_api == UpstreamWireApi::ChatCompletions
+                    && (response.wire_api == UpstreamWireApi::ChatCompletions
+                        || response.request_trace.as_ref().is_some_and(|trace| trace.buffered_chat_usage.is_some()))
                     && request_log.entry.usage.as_ref().is_some_and(|usage| usage.cached_tokens_known && usage.cached_tokens == 0);
                 let delivery = filtered.finish().await;
                 drop(filtered);

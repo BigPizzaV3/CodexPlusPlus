@@ -246,6 +246,9 @@ pub struct RequestTrace {
     /// 仅由当前内置发送链绑定；反序列化的旧 trace 不能取得此资格。
     #[serde(skip)]
     pub upstream_model_bound: bool,
+    /// Chat 已在上游阶段转成 Responses。交付时仍按 Chat 的含缓存口径记账。
+    #[serde(skip)]
+    pub buffered_chat_usage: Option<Box<BufferedChatUsage>>,
     pub wire_api: String,
     /// 上游请求总次数（含失败切换与自动重试）。
     pub attempts: u32,
@@ -1522,10 +1525,18 @@ pub fn clear_request_logs_at(path: &Path) -> std::io::Result<()> {
 }
 
 /// 强证据不使用旧解析器的 cached=0 回退，也不把 HTTP 200 当作完成。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FinalResponseUsage {
     pub usage: RequestUsage,
     pub response_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BufferedChatUsage {
+    pub(crate) request: Option<RequestUsage>,
+    pub(crate) terminal: Option<FinalResponseUsage>,
+    pub(crate) model: String,
+    pub(crate) context: Option<Value>,
 }
 
 pub(crate) fn final_response_usage(value: &Value) -> Option<FinalResponseUsage> {
