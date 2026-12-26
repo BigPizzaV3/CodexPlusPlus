@@ -469,12 +469,13 @@
   flex: 1 1 auto;
   min-height: 0;
   max-height: none;
+  scroll-padding-top: 34px;
   border: 0;
   border-radius: 0;
 }
 
 :root .shell .request-log-page .request-log-row {
-  grid-template-columns: 100px 64px 96px minmax(90px, 1fr) 54px repeat(3, minmax(48px, 76px)) 56px 68px;
+  grid-template-columns: 78px 64px 118px minmax(112px, 1fr) 54px repeat(3, minmax(48px, 60px)) 60px 74px;
   min-width: 0;
   min-height: 40px;
   column-gap: 6px;
@@ -498,9 +499,54 @@
   border-top: 0;
 }
 
-:root .shell .request-log-page .request-log-entry:hover,
-:root .shell .request-log-page .request-log-entry[data-expanded="true"] {
+:root .shell .request-log-page .request-log-entry:hover {
   background: hsl(var(--accent) / 0.35);
+}
+
+:root .shell .request-log-page .request-log-entry[data-expanded="true"] {
+  background: hsl(var(--accent) / 0.75);
+}
+
+:root .shell .request-log-page .request-log-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+:root .shell .request-log-page .request-log-toggle svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  color: hsl(var(--muted-foreground));
+}
+
+:root .shell .request-log-page .request-log-toggle[aria-expanded="true"] svg {
+  transform: rotate(90deg);
+  color: hsl(var(--foreground));
+}
+
+/* 供应商名和上游模型都是判断路由的依据，允许分行显示。 */
+:root .shell .request-log-page .request-log-source > span,
+:root .shell .request-log-page .request-log-error-cell {
+  display: -webkit-box;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+:root .shell .request-log-page .request-log-model {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+:root .shell .request-log-page .request-log-model small {
+  flex-basis: 100%;
+  color: hsl(var(--muted-foreground));
+  font-size: var(--fs-small);
 }
 
 :root .shell .request-log-page .request-log-status {
@@ -581,7 +627,6 @@
 }
 
 /* 流式状态、重试说明等本地化文本可能比数字长，不能盖到下一列。 */
-:root .shell .request-log-page .request-log-toggle,
 :root .shell .request-log-page .request-log-row > :is(.request-log-muted, .request-log-retry, .request-log-cache) {
   min-width: 0;
   max-width: 100%;
@@ -615,7 +660,7 @@
 /* WebKit 页面缩放时，容器查询里的 px 和实际列宽比例不一致。用随字号缩放的 em 判断可用空间。 */
 @container request-logs (max-width: 62em) {
   :root .shell .request-log-page .request-log-row {
-    grid-template-columns: 100px 64px 92px minmax(90px, 1fr) repeat(2, minmax(48px, 76px)) 54px 68px;
+    grid-template-columns: 78px 64px 112px minmax(90px, 1fr) repeat(2, minmax(48px, 60px)) 54px 68px;
   }
 
   :root .shell .request-log-page .request-log-row > :nth-child(5),
@@ -630,7 +675,7 @@
 
 @container request-logs (max-width: 51em) {
   :root .shell .request-log-page .request-log-row {
-    grid-template-columns: 96px 64px 86px minmax(88px, 1fr) repeat(2, minmax(46px, 76px)) 68px;
+    grid-template-columns: 78px 64px 98px minmax(88px, 1fr) repeat(2, minmax(46px, 60px)) 68px;
   }
 
   :root .shell .request-log-page .request-log-row > :nth-child(9) {
@@ -662,8 +707,8 @@
     grid-area: 2 / 3;
   }
 
-  :root .shell .request-log-page .request-log-toggle {
-    white-space: normal;
+  :root .shell .request-log-page .request-log-toggle svg {
+    display: none;
   }
 }
 

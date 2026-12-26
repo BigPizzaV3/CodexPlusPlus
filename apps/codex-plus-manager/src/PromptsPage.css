@@ -162,6 +162,17 @@
   tab-size: 2;
 }
 
+.cx-prompts-editor-error {
+  align-self: center;
+  min-width: 0;
+  max-height: 5em;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  margin: 0 auto 0 0;
+  color: hsl(var(--status-error));
+  font-size: var(--fs-small);
+}
+
 .cx-prompts-editor-meta {
   display: flex;
   align-items: center;

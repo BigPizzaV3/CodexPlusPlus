@@ -41,7 +41,9 @@ import {
 import { managerNavPages, type ManagerExtensionPage, type ManagerNavGroup } from "./extension-manager-pages";
 import { Fragment, useEffect, useRef, useState } from "react";
 import { AgentGlyph, useGatewayPayload } from "./hub-shared";
-import { paletteShortcut } from "./command-palette-model";
+import { filterCommands, paletteShortcut } from "./command-palette-model";
+import { CxSearch } from "./cx-layout";
+import { onTabListKeyDown } from "./tablist-keys";
 import { agentName } from "./gateway-model";
 import { agentTabGroups, pageVisibleForTool } from "./page-groups";
 import { AppSelect } from "./AppSelect";
@@ -74,8 +76,9 @@ type SettingsNavEntry = {
   route: Route;
   /** route 为 settings 时只显示这些卡片（卡片 id）。 */
   sections?: string[];
-  group: "app" | "agent" | "tools" | "beta";
+  category: "app" | "agent" | "tools" | "beta";
   keywords?: string;
+  searchLabels?: string[];
 };
 
 /** Computer Use 依赖 macOS 版 ChatGPT.app 自带的运行时，其他平台侧栏里不放这一项。 */
@@ -83,15 +86,43 @@ const computerUseSupported = enhancementPlatformFromUserAgent(navigator.userAgen
 
 export function settingsNavEntries(codexAvailable: boolean): SettingsNavEntry[] {
   const entries: SettingsNavEntry[] = [
-    { key: "general", label: t("通用"), icon: Settings, route: "settings", sections: ["app-settings-general"], group: "app", keywords: "theme mode tour agent hide sidebar claude codex 主题 模式 引导 托盘 隐藏 侧栏" },
-    { key: "config", label: t("配置文件"), icon: FileCode2, route: "settings", sections: ["app-settings-config"], group: "app", keywords: "backup import export 备份 导入 导出 路径" },
-    { key: "doctor", label: t("配置体检"), icon: Stethoscope, route: "settings", sections: ["app-settings-doctor"], group: "app", keywords: "doctor ai config check health 体检 检查 诊断 配置" },
-    { key: "update", label: t("版本与更新"), icon: Download, route: "settings", sections: ["app-settings-update"], group: "app", keywords: "update version 更新 版本" },
-    { key: "logs", label: t("日志与诊断"), icon: ScrollText, route: "settings", sections: ["app-settings-logs", "app-settings-diagnostics"], group: "app", keywords: "logs diagnostics 日志 诊断" },
-    { key: "about", label: t("关于"), icon: Info, route: "settings", sections: ["app-settings-about"], group: "app", keywords: "about github 关于" },
-    { key: "codex", label: "Codex", icon: AppWindow, route: "agentSettings", group: "agent", keywords: "codex launch args takeover 启动参数 接管 维护 修复" },
-    { key: "cache", label: t("缓存清理"), icon: Trash2, route: "agentCache", group: "tools", keywords: "cache clean 缓存 清理" },
-    { key: "agentCollaboration", label: t("Agent 协作"), icon: GitBranch, route: "agentCollaboration", group: "beta", keywords: "collaboration 协作" },
+    {
+      key: "general", label: t("通用"), icon: Settings, route: "settings", sections: ["app-settings-general"], category: "app",
+      keywords: "theme mode zoom density tray tour agent hide sidebar claude codex 主题 模式 缩放 密度 引导 托盘 隐藏 侧栏",
+      searchLabels: [
+        t("外观"), t("界面主题"), t("管理器缩放"), t("列表密度"), t("界面语言"), t("显示的 Agent"),
+        t("窗口与托盘"), t("点击托盘图标弹出快捷面板"), t("关闭窗口后释放界面内存"), t("入门"), t("启动引导"), t("界面导览"),
+      ],
+    },
+    {
+      key: "config", label: t("配置文件"), icon: FileCode2, route: "settings", sections: ["app-settings-config"], category: "app",
+      keywords: "backup import export 备份 导入 导出 路径",
+      searchLabels: [t("配置备份与迁移"), t("导出完整配置"), t("导入配置草稿"), t("存放位置"), t("配置文件路径")],
+    },
+    { key: "doctor", label: t("配置体检"), icon: Stethoscope, route: "settings", sections: ["app-settings-doctor"], category: "app", keywords: "doctor ai config check health 体检 检查 诊断 配置" },
+    {
+      key: "update", label: t("版本与更新"), icon: Download, route: "settings", sections: ["app-settings-update"], category: "app", keywords: "update version 更新 版本",
+      searchLabels: [t("启动时自动检查更新"), t("有可用更新时自动下载"), t("更新通道"), t("安装包下载源（可选）")],
+    },
+    {
+      key: "logs", label: t("日志与诊断"), icon: ScrollText, route: "settings", sections: ["app-settings-logs", "app-settings-diagnostics"], category: "app", keywords: "logs diagnostics 日志 诊断",
+      searchLabels: [t("最近日志"), t("诊断报告")],
+    },
+    {
+      key: "about", label: t("关于"), icon: Info, route: "settings", sections: ["app-settings-about"], category: "app", keywords: "about github 关于",
+      searchLabels: [t("Codex 版本"), t("项目地址"), t("反馈与社区"), t("反馈问题"), "Discord", "Telegram"],
+    },
+    {
+      key: "codex", label: "Codex", icon: AppWindow, route: "agentSettings", category: "agent", keywords: "codex launch args takeover 启动参数 接管 维护 修复",
+      searchLabels: [
+        t("应用与入口"), t("Codex 应用"), t("Codex++ 应用入口"), t("开机启动"), t("登录时自动打开"),
+        t("登录时自动启动 Codex"), t("启动时自动最小化"), t("打开 Codex++ 时自动启动 Codex"),
+        t("自动接管官方 App"), t("开启自动接管"), t("高级"), t("跳过云会话连接"), t("额外启动参数"),
+        t("额外参数"), t("手动启动"), t("应用路径覆盖"), t("Debug 端口"), t("Helper 端口"),
+      ],
+    },
+    { key: "cache", label: t("缓存清理"), icon: Trash2, route: "agentCache", category: "tools", keywords: "cache clean 缓存 清理" },
+    { key: "agentCollaboration", label: t("Agent 协作"), icon: GitBranch, route: "agentCollaboration", category: "beta", keywords: "collaboration 协作" },
   ];
   return entries.filter((entry) => entry.key !== "codex" || codexAvailable);
 }
@@ -109,9 +140,9 @@ export function CustomizeTabs({ route, activeTool, onNavigate }: { route: Route;
     .filter((item): item is (typeof routes)[number] => Boolean(item) && (!item!.tools || pageVisibleForTool(item!, activeTool)));
   const label = (routeId: Route) => (routeId === "context" ? "MCP" : routeId === "skills" ? "Skills" : t("提示词"));
   return (
-    <nav aria-label={t("工具与提示词")} className="tp-tabs cx-pills" role="tablist">
+    <nav aria-label={t("工具与提示词")} className="tp-tabs cx-pills" onKeyDown={onTabListKeyDown} role="tablist">
       {items.map((item) => (
-        <button aria-selected={route === item.id} data-active={route === item.id} key={item.id} onClick={() => onNavigate(item.id)} role="tab" type="button">
+        <button aria-selected={route === item.id} data-active={route === item.id} key={item.id} onClick={() => onNavigate(item.id)} role="tab" tabIndex={route === item.id ? 0 : -1} type="button">
           {label(item.id)}
         </button>
       ))}
@@ -185,7 +216,7 @@ export function AppSidebar({
   /** 整体设置页当前显示的卡片。 */
   settingsSections?: string[];
   /** 打开某个设置分类（整体设置页的分类带卡片 id）。 */
-  onOpenSettings?: (route: Route, sections?: string[]) => void;
+  onOpenSettings?: (route: Route, sections?: string[], matchedLabel?: string) => void;
   /** 设置模式左上角「返回」：回到进设置前的页面。 */
   onExitSettings?: () => void;
 }) {
@@ -196,6 +227,9 @@ export function AppSidebar({
   // 收起了页面列表的 Agent：再点一次当前 Agent 收起 / 展开它下面的页面（#2913）。切到别的 Agent 时清掉。
   const [collapsedAgent, setCollapsedAgent] = useState<string | null>(null);
   const settingsMode = settingsModeRoutes.has(route);
+  useEffect(() => {
+    if (!settingsMode) setSettingsQuery("");
+  }, [settingsMode]);
   const onGlobalPage = globalNavigationRoutes.includes(route);
   const themeLabel = theme === "dark" ? t("切换到浅色") : t("切换到深色");
   const connectedAgents = new Set((gateway?.agents ?? []).filter((agent) => agent.enabled).map((agent) => agent.agent as string));
@@ -205,7 +239,7 @@ export function AppSidebar({
   useEffect(() => {
     if (gateway) storeCachedGatewayInUse(gatewayInUse);
   }, [gateway, gatewayInUse]);
-  const openSettings = (entryRoute: Route, sections?: string[]) => (onOpenSettings ? onOpenSettings(entryRoute, sections) : onNavigate(entryRoute));
+  const openSettings = onOpenSettings ?? onNavigate;
   // 选中底色是一块在条目之间滑动的色块：选中项或展开状态变了就滑过去。
   const navRef = useRef<HTMLElement>(null);
   useSideIndicator(navRef, [settingsMode, route, settingsSections.join(","), activeTool, collapsedAgent ?? "", activeExtensionKey ?? ""].join("|"));
@@ -214,9 +248,9 @@ export function AppSidebar({
     const codexAvailable = tools.some((tool) => tool.id === "codex" && tool.switchable);
     const entries = settingsNavEntries(codexAvailable);
     const activeKey = activeSettingsEntry(entries, route, settingsSections);
-    const query = settingsQuery.trim().toLowerCase();
-    const shown = query ? entries.filter((entry) => `${entry.label} ${entry.keywords ?? ""}`.toLowerCase().includes(query)) : entries;
-    const groups: Array<{ id: SettingsNavEntry["group"]; label?: string }> = [{ id: "app" }, { id: "agent" }, { id: "tools" }, { id: "beta", label: "Beta" }];
+    const shown = filterCommands(entries, settingsQuery);
+    const openEntry = (entry: (typeof shown)[number]) => openSettings(entry.route, entry.sections, entry.matchedLabel);
+    const groups: Array<{ id: SettingsNavEntry["category"]; label?: string }> = [{ id: "app" }, { id: "agent" }, { id: "tools" }, { id: "beta", label: "Beta" }];
     return (
       <aside className="side cx-side" data-mode="settings">
         <div aria-hidden="true" className="cx-titlebar-drag" data-tauri-drag-region />
@@ -224,23 +258,17 @@ export function AppSidebar({
           <ArrowLeft aria-hidden="true" />
           <span>{t("返回")}</span>
         </button>
-        <label className="cx-side-search">
-          <Search aria-hidden="true" />
-          <input
-            aria-label={t("搜索设置")}
-            onChange={(event) => setSettingsQuery(event.currentTarget.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && shown[0]) openSettings(shown[0].route, shown[0].sections);
-              if (event.key === "Escape") setSettingsQuery("");
-            }}
-            placeholder={t("搜索设置")}
-            value={settingsQuery}
-          />
-        </label>
+        <CxSearch
+          className="cx-side-search"
+          onEnter={() => { if (shown[0]) openEntry(shown[0]); }}
+          onQuery={setSettingsQuery}
+          placeholder={t("搜索设置")}
+          query={settingsQuery}
+        />
         <nav aria-label={t("设置分类")} className="cx-side-nav" data-tour="settings" ref={navRef}>
           <i aria-hidden="true" className="cx-side-indicator" />
           {groups.map((group) => {
-            const items = shown.filter((entry) => entry.group === group.id);
+            const items = shown.filter((entry) => entry.category === group.id);
             if (!items.length) return null;
             return (
               <div className="cx-side-group" key={group.id}>
@@ -254,7 +282,8 @@ export function AppSidebar({
                       className={`cx-side-item ${selected ? "active" : ""}`}
                       data-settings-entry={entry.key}
                       key={entry.key}
-                      onClick={() => openSettings(entry.route, entry.sections)}
+                      onClick={() => openEntry(entry)}
+                      title={settingsQuery ? entry.label : undefined}
                       type="button"
                     >
                       {entry.key === "codex" ? <AgentGlyph agent="codex" className="cx-side-icon" /> : <Icon aria-hidden="true" className="cx-side-icon" />}

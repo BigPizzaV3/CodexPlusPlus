@@ -5,10 +5,11 @@ import { localServiceRoutes, routeTitle, type Route } from "./routes";
 import { onTabListKeyDown } from "./tablist-keys";
 
 export function LocalServiceTabs({ value, onChange }: { value: Route; onChange: (next: Route) => void }) {
+  const active = value === "gatewaySettings" ? "gateway" : value;
   return (
     <nav aria-label={t("本地服务")} className="tp-tabs usage-tabs" onKeyDown={onTabListKeyDown} role="tablist">
       {localServiceRoutes.map((id) => (
-        <button aria-selected={value === id} data-active={value === id} key={id} onClick={() => onChange(id)} role="tab" tabIndex={value === id ? 0 : -1} type="button">
+        <button aria-selected={active === id} data-active={active === id} key={id} onClick={() => onChange(id)} role="tab" tabIndex={active === id ? 0 : -1} type="button">
           {/* 路由表里叫「本地服务总览」（⌘K 里单独出现时要看得懂），页签上已经有「本地服务」的标题，只写「总览」。 */}
           {id === "hub" ? t("总览") : routeTitle(id)}
         </button>

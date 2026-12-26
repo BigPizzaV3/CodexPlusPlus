@@ -18,6 +18,7 @@ import { t, tf } from "@/i18n";
 import { errorText } from "@/lib/utils";
 import { appConfirm } from "./app-dialog";
 import { maskAccountName } from "./gateway-model";
+import { onTabListKeyDown } from "./tablist-keys";
 import { CREDENTIAL_MASK, canDisplayRequestHeader, maskRequestText, requestPathLabel } from "./request-log-privacy";
 import "./RequestBodyInspector.css";
 
@@ -752,7 +753,7 @@ export function RequestBodyInspector({
 
   if (loading) {
     return (
-      <div className="rbi-root rbi-empty" onClick={stopBubble}>
+      <div aria-busy="true" className="rbi-root rbi-empty" onClick={stopBubble}>
         <Loader2 aria-hidden="true" className="rbi-spin h-3.5 w-3.5" />
         <span>{t("正在读取抓包报文…")}</span>
       </div>
@@ -802,7 +803,7 @@ export function RequestBodyInspector({
       onClick={stopBubble}
     >
       <div className="rbi-header">
-        <div className="rbi-tabs" role="tablist">
+        <div aria-label={t("请求报文检查与重放")} className="rbi-tabs" onKeyDown={onTabListKeyDown} role="tablist">
           {tabs.map((tab) => (
             <button
               aria-selected={activeTab === tab.id}
@@ -811,6 +812,7 @@ export function RequestBodyInspector({
               key={tab.id}
               onClick={() => { setActiveTab(tab.id); setShowBody(false); setRawMode(false); }}
               role="tab"
+              tabIndex={activeTab === tab.id ? 0 : -1}
               type="button"
             >
               <span>{tab.label}</span>

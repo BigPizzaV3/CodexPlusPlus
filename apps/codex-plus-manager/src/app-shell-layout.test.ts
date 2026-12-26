@@ -683,6 +683,18 @@ test("齿轮打开通用；深链到日志或诊断只选中对应分类，其�
   assert.match(functionSource("GlobalSettingsScreen"), /shown\("app-settings-doctor"\) \? <ConfigDoctorPanel/);
 });
 
+test("设置搜索按界面上的设置项名称跳转，并把命中项交给目标页定位", () => {
+  const { render, calls } = sidebar();
+  const page = () => render("settings", { settingsSections: ["app-settings-general"] });
+  const search = () => find(page(), p => p.placeholder === "搜索设置").props;
+  search().onQuery("缩放");
+  assert.equal(words(find(page(), p => p["data-settings-entry"] === "general")), "通用 · 管理器缩放");
+  search().onEnter();
+  search().onQuery("Debug 端口");
+  find(page(), p => p["data-settings-entry"] === "codex").props.onClick();
+  assert.deepEqual(calls, [["settings", ["app-settings-general"], "管理器缩放"], ["agentSettings", undefined, "Debug 端口"]]);
+});
+
 test("设置里重开引导重置进度，回到主导航后再导览；向导与更新提示互斥", () => {
   assert.equal(prop("OnboardingSetup", "cardSlot"), "setupSlot");
   assert.equal(prop("AppSidebar", "setupSlotRef"), "setSetupSlot");

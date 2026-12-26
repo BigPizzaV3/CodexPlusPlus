@@ -28,6 +28,7 @@ import {
   groupShareConflict,
   groupModeDescription,
   groupModeLabel,
+  groupModelId,
   GROUP_MODEL_PREFIX,
   groupStickyDescription,
   groupStickyLabel,
@@ -41,6 +42,7 @@ import {
   type GatewayGroupEntry,
   type GatewayPayload,
   type GatewayPoolEntry,
+  type UsageRange,
   type GroupMember,
   type MemberStatus,
   type ModelView,
@@ -67,7 +69,9 @@ import { TopbarActions } from "./TopbarActions";
 import { GatewayNavContext, publishGatewayPayload, refreshGateway, useGatewayState, useGatewayViewState } from "./gateway-store";
 import { useModalShell } from "./use-modal-shell";
 import "./GatewayPage.css";
-import { CxBadge, CxCard, CxLoading, CxRow, CxSection } from "./cx-layout";
+import { CxBadge, CxCard, CxEmpty, CxLoading, CxRow, CxSearch, CxSection } from "./cx-layout";
+import { matchesManagementQuery } from "./management-model";
+import { onTabListKeyDown } from "./tablist-keys";
 import { Menu, MenuItem } from "./ManagementPages";
 import { AgentGlyph } from "./hub-shared";
 import { RecentRouteFeed } from "./RoutingObservatory";
@@ -87,6 +91,7 @@ const IDLE_REFRESH_MS = 10_000;
 export function GatewayPage({
   notify,
   tab,
+  initialUsageRange,
   onTabChange,
   extraSettings,
   extraSections,
@@ -97,6 +102,7 @@ export function GatewayPage({
 }: {
   notify: Notify;
   tab: Tab;
+  initialUsageRange?: UsageRange;
   onTabChange: (tab: Tab) => void;
   /** 「网关设置」末尾附加的内容：主窗口传进来的新旧共用本地服务设置。 */
   extraSettings?: ReactNode;
@@ -194,7 +200,7 @@ export function GatewayPage({
           </>
         ) : null}
         {tab === "routing" && !loadFailed ? <RoutingView busy={busy} notify={notify} onManageProviders={onManageProviders ? () => onManageProviders() : undefined} payload={payload} run={run} view={routingView} viewSwitch={routingModeSwitch} /> : null}
-        {tab === "usage" ? <UsageView busy={busy} notify={notify} payload={payload} run={run} /> : null}
+        {tab === "usage" ? <UsageView busy={busy} initialRange={initialUsageRange} payload={payload} run={run} /> : null}
         {tab === "gateway" && !loadFailed ? (
           <>
             <GatewayView busy={busy} defaultAdvancedOpen extraSettings={extraSettings} notify={notify} onOpenCodexProviderSettings={onOpenCodexProviderSettings} payload={payload} run={run} />
@@ -283,19 +289,15 @@ function RoutingSettings({ payload, busy, run, viewSwitch, onManageProviders }: 
   const ownGroups = current?.groups ?? payload?.groups ?? [];
   const agentName = (id: string) => agentViews.find((view) => view.agent === id)?.name ?? id;
   const autoOn = payload?.gateway.autoModels !== false;
-  const needle = query.trim().toLowerCase();
-  const hit = (group: GatewayGroupEntry) =>
-    !needle || group.name.toLowerCase().includes(needle) || group.members.some((member) => member.model.toLowerCase().includes(needle));
-  const mine = ownGroups.filter(hit);
-  const autos = (payload?.autoGroups ?? []).filter(hit);
+  const searching = Boolean(query.trim());
   // 受影响的自定义顺序数量按全量自动组及后端历史记录统计，不受搜索框过滤影响。
   const orderSyncScope = useMemo(() => autoGroupOrderSyncScope(payload), [payload]);
   const hasAnyGroups = ownGroups.length + (payload?.autoGroups?.length ?? 0) > 0;
   // 编辑器的成员候选只来自这个 Agent 已接入、已打开的供应商。
   const editorPayload = useMemo(() => (agent ? payloadForGroupEditor(payload, agent) : payload), [payload, agent]);
-  // 自动组默认折叠，避免未自建组时铺满整屏；用户手动展开或搜索时再显示。
-  const [autosOpen, setAutosOpen] = useGatewayViewState<boolean | null>("routing.autosOpen", null);
-  const autosShown = autosOpen ?? Boolean(needle);
+  // 搜索结果直接展开，清除后恢复之前的折叠状态。
+  const [autosOpen, setAutosOpen] = useGatewayViewState("routing.autosOpen", false);
+  const autosShown = searching || autosOpen;
   // 「某 Agent 刚用过」过一阵要消失：数据没变时每分钟也重算一次成员状态。
   const [minute, setMinute] = useState(() => Math.floor(Date.now() / 60_000));
   useEffect(() => {
@@ -309,6 +311,18 @@ function RoutingSettings({ payload, busy, run, viewSwitch, onManageProviders }: 
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [payload, agent, ownGroups, minute],
   );
+  const matchesGroup = (group: GatewayGroupEntry, identifier: string) => {
+    if (!searching) return true;
+    const fields = [group.name, identifier];
+    for (const { model } of group.members) {
+      const { view } = viewOf(views, model);
+      fields.push(model, view.title, view.sub);
+    }
+    return matchesManagementQuery(fields, query);
+  };
+  const mine = ownGroups.filter((group) => matchesGroup(group, groupModelId(group.id)));
+  const autos = (payload?.autoGroups ?? []).filter((group) => matchesGroup(group, prettyModelName(group.name)));
+  const showAutoSection = !searching || (autoOn && autos.length > 0);
 
   const saveMine = (id: string, patch: GroupSettingsPatch) => {
     void run(`group:${id}`, "save_gateway_group_settings", {
@@ -345,10 +359,7 @@ function RoutingSettings({ payload, busy, run, viewSwitch, onManageProviders }: 
         {agentViews.length ? <RoutingAgentSelect current={current} onChange={setAgentPick} views={agentViews} /> : null}
         {/* 有组或正在搜索时显示搜索框；自动建组开关在「自动组」标题行右侧。 */}
         {hasAnyGroups || query ? (
-          <label className="cx-search gw-models-search">
-            <Search aria-hidden="true" />
-            <input aria-label={t("搜索组或模型")} onChange={(event) => setQuery(event.target.value)} placeholder={t("搜索组或模型")} value={query} />
-          </label>
+          <CxSearch className="cx-search gw-models-search" onQuery={setQuery} placeholder={t("搜索组或模型")} query={query} />
         ) : null}
         <button className="cx-primary" disabled={busy !== null || !payload} onClick={() => setEditing("new")} type="button">
           <Plus />
@@ -363,23 +374,26 @@ function RoutingSettings({ payload, busy, run, viewSwitch, onManageProviders }: 
 
       {!payload ? <CxCard><CxLoading /></CxCard> : null}
 
-      {payload ? (
+      {payload && searching && !mine.length && !showAutoSection ? (
+        <CxCard>
+          <CxEmpty title={t("没有匹配的组")}>
+            <button className="cx-secondary" onClick={() => setQuery("")} type="button">{t("清除搜索")}</button>
+          </CxEmpty>
+        </CxCard>
+      ) : null}
+      {payload && (!searching || mine.length > 0) ? (
         <SectionLabel>
           <span title={t("组让 Agent 把几个模型当成一个来选：按什么方式先试哪个、同一会话要不要固定、出错换谁，都在卡片上改。Agent 里以 group/<id> 出现。")}>{t("我的组")}</span><em>{mine.length}</em>
         </SectionLabel>
       ) : null}
-      {payload && mine.length === 0 ? (
+      {payload && !searching && mine.length === 0 ? (
         <div className="gw-card gw-empty">
-          <strong>{needle ? t("没有匹配的组") : t("还没有自己建的组")}</strong>
-          {needle ? null : (
-            <>
-              <span>{t("比如把两家的同一个模型编成「依次」组：第一家出错自动换第二家；或者把几个便宜模型编成「轮换」组分摊用量。")}</span>
-              <button className="cx-secondary" disabled={busy !== null} onClick={() => setEditing("new")} type="button">
-                <Plus />
-                {t("新建组")}
-              </button>
-            </>
-          )}
+          <strong>{t("还没有自己建的组")}</strong>
+          <span>{t("比如把两家的同一个模型编成「依次」组：第一家出错自动换第二家；或者把几个便宜模型编成「轮换」组分摊用量。")}</span>
+          <button className="cx-secondary" disabled={busy !== null} onClick={() => setEditing("new")} type="button">
+            <Plus />
+            {t("新建组")}
+          </button>
         </div>
       ) : null}
       {mine.map((group) => {
@@ -406,7 +420,7 @@ function RoutingSettings({ payload, busy, run, viewSwitch, onManageProviders }: 
         );
       })}
 
-      {payload ? (
+      {payload && showAutoSection ? (
         <SectionLabel
           aside={(
             <>
@@ -434,14 +448,16 @@ function RoutingSettings({ payload, busy, run, viewSwitch, onManageProviders }: 
             </>
           )}
         >
-          <button aria-expanded={autosShown} className="cx-section-toggle" onClick={() => setAutosOpen(!autosShown)} title={t("多家都有的模型自动成组，Agent 选不带供应商的模型名时走它")} type="button">
-            <ChevronRight aria-hidden="true" className="h-3.5 w-3.5" />
-            {t("自动组")}
-          </button>
+          {searching ? t("自动组") : (
+            <button aria-expanded={autosShown} className="cx-section-toggle" onClick={() => setAutosOpen(!autosShown)} title={t("多家都有的模型自动成组，Agent 选不带供应商的模型名时走它")} type="button">
+              <ChevronRight aria-hidden="true" className="h-3.5 w-3.5" />
+              {t("自动组")}
+            </button>
+          )}
           <em>{autos.length}</em>
         </SectionLabel>
       ) : null}
-      {!autosShown ? null : <>
+      {!showAutoSection || !autosShown ? null : <>
       {payload && !autoOn ? (
         <div className="gw-card gw-empty">
           <strong>{t("自动建组已关闭")}</strong>
@@ -450,8 +466,8 @@ function RoutingSettings({ payload, busy, run, viewSwitch, onManageProviders }: 
       ) : null}
       {payload && autoOn && autos.length === 0 ? (
         <div className="gw-card gw-empty">
-          <strong>{needle ? t("没有匹配的组") : t("还没有多家都有的模型")}</strong>
-          {needle ? null : <span>{t("两家以上的供应商都提供同一个模型时，这里会自动多出一个组。")}</span>}
+          <strong>{t("还没有多家都有的模型")}</strong>
+          <span>{t("两家以上的供应商都提供同一个模型时，这里会自动多出一个组。")}</span>
         </div>
       ) : null}
       {autoOn
@@ -1154,9 +1170,9 @@ function GroupEditor({
           ) : null}
           <div className="gw-field">
             <span>{t("模式")}</span>
-            <div aria-label={t("模式")} className="gw-tabs gw-mode-tabs" role="radiogroup">
+            <div aria-label={t("模式")} className="gw-tabs gw-mode-tabs" onKeyDown={onTabListKeyDown} role="radiogroup">
               {modes.map((item) => (
-                <button aria-checked={mode === item.value} data-active={mode === item.value} key={item.value} onClick={() => setMode(item.value)} role="radio" type="button">
+                <button aria-checked={mode === item.value} data-active={mode === item.value} key={item.value} onClick={() => setMode(item.value)} role="radio" tabIndex={mode === item.value ? 0 : -1} type="button">
                   {item.label}
                 </button>
               ))}
@@ -1165,9 +1181,9 @@ function GroupEditor({
           </div>
           <div className="gw-field">
             <span>{t("会话固定")}</span>
-            <div aria-label={t("会话固定")} className="gw-tabs gw-mode-tabs" role="radiogroup">
+            <div aria-label={t("会话固定")} className="gw-tabs gw-mode-tabs" onKeyDown={onTabListKeyDown} role="radiogroup">
               {STICKY_OPTIONS.map((item) => (
-                <button aria-checked={sticky === item} data-active={sticky === item} key={item} onClick={() => setSticky(item)} role="radio" type="button">
+                <button aria-checked={sticky === item} data-active={sticky === item} key={item} onClick={() => setSticky(item)} role="radio" tabIndex={sticky === item ? 0 : -1} type="button">
                   {t(groupStickyLabel(item))}
                 </button>
               ))}

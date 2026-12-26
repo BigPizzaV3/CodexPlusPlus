@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import { AgentGlyph, useGatewayPayload, useTodayUsage } from "./hub-shared";
 import { ClaudeAutoTakeoverRow } from "./ClaudeAutoTakeover";
-import { providerEnabled } from "./gateway-model";
+import { providerEnabled, type UsageRange } from "./gateway-model";
 import { TodayStats } from "./TodayStats";
 import { t, tf } from "@/i18n";
 import { CxSection, CxStatusIcon } from "./cx-layout";
@@ -48,7 +48,7 @@ export function HomeScreen({
   codexRunning: boolean;
   launchPending: boolean;
   onLaunchCodex: () => void;
-  onNavigate: (route: Route) => void;
+  onNavigate: (route: Route, usageRange?: UsageRange) => void;
   onOpenAgent: (agent: ToolId, destination?: Route) => void;
   autoTakeover: AutoTakeoverResult | null;
   /** 设置还没读到时为 null，开关先禁用。 */
@@ -335,7 +335,7 @@ export function HomeScreen({
 
       <CxSection
         aside={(
-          <button className="home-service-link" onClick={() => onNavigate("gatewayUsage")} type="button">
+          <button className="home-service-link" onClick={() => onNavigate("gatewayUsage", "today")} type="button">
             {t("用量明细")}
             <ChevronRight aria-hidden="true" />
           </button>

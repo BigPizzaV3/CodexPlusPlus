@@ -222,6 +222,28 @@ test("总览初次读取失败可重试，错误详情脱敏，恢复后显示�
   assert.match(text(hub()), /10\*{4}01@example.com/);
 });
 
+test("路由搜索支持组 ID 与供应商名，回显已收起的自动组，空结果只提示一次", () => {
+  const ui = gatewayUI();
+  const data = gatewayData(entry("primary", { name: "主供应商" }));
+  data.groups = [{ id: "coding", name: "编程", mode: "inOrder", members: [{ model: "primary/m", weight: 1 }] }];
+  data.autoGroups = [{ id: "auto:other", name: "other", mode: "inOrder", hidden: false, customized: false, members: [] }];
+  ui.publishGatewayPayload(data);
+  const page = ui.mount(ui.GatewayPage, { tab: "routing" })();
+  const settings = ui.mount(ui.mount(find(page, p => p.view === "settings"))());
+  const search = (query: string) => {
+    find(settings(), p => p.placeholder === "搜索组或模型").props.onQuery(query);
+    return nodes(settings()).filter(n => n.props.group).map(n => n.props.group.id);
+  };
+  action(settings(), "自动组").onClick();
+  action(settings(), "自动组").onClick();
+  assert.deepEqual(search("GROUP/coding 主供应商"), ["coding"]);
+  assert.deepEqual(search("other"), ["auto:other"]);
+  assert.deepEqual(search("unknown"), []);
+  assert.equal(nodes(settings()).filter(n => n.props.title === "没有匹配的组").length, 1);
+  action(settings(), "清除搜索").onClick();
+  assert.equal(action(settings(), "自动组")["aria-expanded"], false);
+});
+
 function groupEditor() {
   const ui = gatewayUI();
   ui.publishGatewayPayload(payload());
@@ -232,6 +254,20 @@ function groupEditor() {
   const editor = ui.mount(find(settings(), p => p.onSave));
   return { ui, settings, editor };
 }
+
+test("模型组编辑器的模式和会话固定分别只让已选项进入 Tab 顺序", () => {
+  const { editor } = groupEditor();
+  for (const label of ["模式", "会话固定"]) {
+    const group = () => find(editor(), p => p.role === "radiogroup" && p["aria-label"] === label);
+    const options = () => nodes(group()).filter(node => node.props.role === "radio");
+    assert.equal(typeof group().props.onKeyDown, "function");
+    const next = options()[1];
+    assert.equal(next.props.tabIndex, -1);
+    next.props.onClick();
+    assert.deepEqual(options().filter(node => node.props.tabIndex === 0).map(text), [text(next)]);
+    assert.equal(options()[1].props["aria-checked"], true);
+  }
+});
 
 test("模型组编辑器默认专属，勾选客户端后提示同名冲突，只提交已选客户端", async () => {
   const data = payload();
@@ -452,6 +488,55 @@ test("用量快速切换只接纳最后一次结果，点明细按时间和准�
     ["relay-a", false, null, null], [null, true, null, null], [null, false, "model-a", null],
     [null, false, null, "claude"], [null, false, null, null], [null, true, null, null],
   ]);
+});
+
+test("用量未读到与真实零用量分别显示，失败可重试，首页指定的今天不覆盖侧栏偏好", async () => {
+  let failed = true;
+  const ui = gatewayUI(async (cmd, args) => {
+    if (cmd === "load_gateway_balances") return { status: "ok", balances: [] };
+    assert.equal(cmd, "load_gateway_usage");
+    assert.equal(args.range, "today");
+    if (failed) return { status: "failed", message: "offline 100001@example.com" };
+    return { status: "ok", totals: { calls: 0, errors: 0, inputTokens: 0, outputTokens: 0 }, byAgent: [], byProvider: [], byModel: [] };
+  });
+  const view = (initialUsageRange?: string) => {
+    const page = ui.mount(ui.GatewayPage, { tab: "usage", initialUsageRange, notify: async () => {} })();
+    return ui.mount(find(page, p => p.run && "payload" in p));
+  };
+  const usage = view("today");
+  const values = () => find(usage(), p => p.items?.[0]?.label === "估算费用").props.items.map((item: any) => item.value);
+  assert.equal(action(usage(), "今天")["aria-checked"], true);
+  const fromSidebar = view();
+  assert.equal(action(fromSidebar(), "30 天")["aria-checked"], true);
+  assert.deepEqual(values(), Array(5).fill("—"));
+  action(usage(), "刷新").onClick();
+  await settle();
+  assert.deepEqual(values(), Array(5).fill("—"));
+  assert.ok(find(usage(), p => p.detail === "offline 10****01@example.com"));
+  failed = false;
+  action(usage(), "重试").onClick();
+  await settle();
+  assert.equal(values()[3], 0);
+  assert.ok(find(usage(), p => p.title === "这段时间还没有请求。"));
+});
+
+test("后端筛选为空时能清除筛选，日志加载失败时可重试，只有真正的空日志才引导接入", async () => {
+  let failed = false;
+  const ui = gatewayUI(async () => failed ? { status: "failed", message: "offline" } : { status: "ok", entries: [] });
+  const screen = ui.mount(ui.RequestLogScreen, { initialFocus: { range: "today", relayId: "primary", model: "m" } });
+  find(screen(), p => p.label === "自动刷新").props.onToggle();
+  action(screen(), "刷新").onClick();
+  await settle();
+  assert.ok(find(screen(), p => p.title === "没有匹配当前筛选条件的请求。"));
+  action(screen(), "清除筛选").onClick();
+  failed = true;
+  action(screen(), "刷新").onClick();
+  await settle();
+  assert.ok(!nodes(screen()).some(n => n.props.title === "还没有请求日志"));
+  failed = false;
+  action(screen(), "重试").onClick();
+  await settle();
+  assert.ok(find(screen(), p => p.title === "还没有请求日志"));
 });
 
 test("启动默认落在首页，统计与请求日志共用用量入口和页签", () => {

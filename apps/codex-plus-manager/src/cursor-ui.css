@@ -835,11 +835,21 @@
   color: hsl(var(--muted-foreground));
 }
 
-:root .shell .cx-search:focus-within {
-  border-color: hsl(var(--input));
+:root .shell .cx-search-field {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: inherit;
+  cursor: text;
 }
 
-:root .shell .cx-search svg {
+:root .shell :is(.cx-search, .cx-side-search, .mg-search):focus-within {
+  border-color: hsl(var(--ring) / 0.65);
+  box-shadow: 0 0 0 2px hsl(var(--ring) / 0.12);
+}
+
+:root .shell :is(.cx-search, .mg-search) svg {
   width: 15px;
   height: 15px;
   flex: none;
@@ -860,12 +870,19 @@
 
 :root .shell .cx-search-clear {
   display: inline-flex;
-  padding: 2px;
+  flex: none;
+  padding: 4px;
+  margin-right: -5px;
   border: 0;
   border-radius: var(--radius-xs);
   background: transparent;
   color: hsl(var(--muted-foreground));
   cursor: pointer;
+}
+
+:root .shell .cx-search-clear:hover {
+  background: hsl(var(--accent));
+  color: hsl(var(--foreground));
 }
 
 :root .shell .cx-toolbar-spacer {

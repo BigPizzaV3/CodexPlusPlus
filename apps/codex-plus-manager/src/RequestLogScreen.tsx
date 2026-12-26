@@ -1,7 +1,7 @@
 // 请求日志页。
 import { invoke } from "@tauri-apps/api/core";
-import { Check, Copy, RefreshCw, X } from "lucide-react";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Check, ChevronRight, Copy, RefreshCw, X } from "lucide-react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Switch } from "./gateway-ui";
 import { AppSelect, type AppSelectOption } from "./AppSelect";
 import { appConfirm } from "./app-dialog";
@@ -34,7 +34,7 @@ import { Menu, MenuItem } from "./ManagementPages";
 import { errorText } from "@/lib/utils";
 import { mergeRequestLogDelta, reuseRequestLogEntries, type RequestLogCursor } from "./request-log-merge";
 import { intlLocale, t, tf } from "@/i18n";
-import { CxCard, CxEmpty, CxFilters, CxLoading, CxToolbar } from "./cx-layout";
+import { CxBanner, CxCard, CxEmpty, CxFilters, CxLoading, CxToolbar } from "./cx-layout";
 import { RequestBodyInspector, type RequestBodyInspectorPoolItem } from "./RequestBodyInspector";
 import type { RequestLogEntry, Status } from "./app-types";
 import { isAudioProcessingUnavailable, isPayloadTooLarge, requestDiagnostic, requestDispatch, requestErrorSummary, requestPayloadFacts, requestPurpose } from "./request-purpose";
@@ -224,7 +224,8 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, prov
             }}
             type="button"
           >
-            {formatRequestLogTime(entry.startedAtMs || entry.timestampMs)}
+            <ChevronRight aria-hidden="true" />
+            <span>{formatRequestLogTime(entry.startedAtMs || entry.timestampMs)}</span>
           </button>
         </span>
         {running ? (
@@ -260,15 +261,15 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, prov
           <AgentGlyph agent={requestLogAgent(entry)} />
           <span className="request-log-ellipsis">{provider || "-"}</span>
         </span>
-        <span className="request-log-ellipsis" role="cell" title={entry.upstreamModel ? `${model} → ${upstream}` : model}>
+        <span className="request-log-model" role="cell" title={entry.upstreamModel && entry.upstreamModel !== entry.model ? `${model} → ${upstream}` : model}>
           {purpose && <em className="request-log-kind">{t(purpose)}</em>}
           {isImageRequest(entry) ? <em className="request-log-kind">{t("生图")}</em> : null}
           {entry.usage?.serviceTier === "priority" || entry.usage?.serviceTier === "fast" ? (
             <em className="request-log-kind" title={t("实际按 Fast（priority）档位返回")}>Fast</em>
           ) : null}
-          {model || "-"}
+          <span className="request-log-ellipsis">{model || "-"}</span>
           {entry.upstreamModel && entry.upstreamModel !== entry.model ? (
-            <small> → {upstream}</small>
+            <small className="request-log-ellipsis">→ {upstream}</small>
           ) : null}
         </span>
         <span
@@ -456,6 +457,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
   const payload = useGatewayPayload(10_000);
   const [entries, setEntries] = useState<RequestLogEntry[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
   // 时间段、供应商、模型在后端筛：日志只读最近 REQUEST_LOG_LIMIT 条，先截再筛会漏。
@@ -475,8 +477,46 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
   const [bodyCaptureBusy, setBodyCaptureBusy] = useState(false);
   const captureVersion = useRef(0);
   const [expanded, setExpanded] = useState<string | null>(null);
+  const tableRef = useRef<HTMLDivElement>(null);
   const [clearing, setClearing] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // 只在用户展开时滚动表格。长详情优先保留表头下的来源行，轮询更新不抢滚动位置。
+  useLayoutEffect(() => {
+    const table = tableRef.current;
+    if (!expanded || !table) return;
+    const row = table.querySelector(".request-log-entry[data-expanded]");
+    const detail = table.querySelector(".request-log-detail");
+    const head = table.querySelector(".request-log-head");
+    if (!row || !detail || !head) return;
+    const reveal = () => {
+      const above = row.getBoundingClientRect().top - head.getBoundingClientRect().bottom;
+      const overflow = detail.getBoundingClientRect().bottom - table.getBoundingClientRect().bottom;
+      table.scrollTop += Math.min(above, Math.max(0, overflow));
+    };
+    reveal();
+    // 报文异步到达后可能撑高详情。用户已经滚动过，就尊重其当前位置。
+    const loading = detail.querySelector('[aria-busy="true"]');
+    if (!loading || typeof MutationObserver === "undefined") return;
+    const position = table.scrollTop;
+    const pending = () => loading.isConnected && loading.getAttribute("aria-busy") === "true";
+    const onScroll = () => {
+      // WebKit 替换加载占位时会短暂缩小滚动区，只有加载期间的滚动才是用户主动移开。
+      if (pending() && table.scrollTop !== position) stop();
+    };
+    const stop = () => {
+      observer.disconnect();
+      table.removeEventListener("scroll", onScroll);
+    };
+    const observer = new MutationObserver(() => {
+      if (pending()) return;
+      stop();
+      reveal();
+    });
+    table.addEventListener("scroll", onScroll);
+    observer.observe(detail, { subtree: true, childList: true, attributeFilter: ["aria-busy"] });
+    return stop;
+  }, [expanded]);
 
   useEffect(() => {
     void invoke<{ status?: string; enabled?: boolean }>("request_inspect_request", { action: "status" })
@@ -486,6 +526,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
 
   const toggleBodyCapture = async () => {
     if (bodyCaptureBusy) return;
+    setError("");
     const next = !bodyCapture;
     setBodyCaptureBusy(true);
     try {
@@ -545,6 +586,8 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
     // 手动刷新、换筛选条件时整页重读：旧游标对应的是旧条件下的列表。
     if (!silent) {
       setLoading(true);
+      setLoadError("");
+      setError("");
       cursorRef.current = null;
     }
     const args = { ...filterRef.current, ...bounds, ...(silent && cursorRef.current ? { cursor: cursorRef.current } : {}) };
@@ -562,13 +605,13 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
           setMore(Boolean(result.more));
           setOldestMs(result.oldestMs ?? null);
         }
-        setError("");
+        setLoadError("");
       } else {
-        setError(result.message ? t(result.message) : t("读取请求日志失败。"));
+        setLoadError(result.message ? t(result.message) : t("读取请求日志失败。"));
       }
     } catch (cause) {
       if (id !== latestLoad.current) return;
-      setError(t(errorText(cause)));
+      setLoadError(t(errorText(cause)) || t("读取请求日志失败。"));
     } finally {
       if (id === latestLoad.current) setLoading(false);
     }
@@ -580,6 +623,11 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
   }, []);
 
   useEffect(() => {
+    // 换后端筛选条件时，上一组结果和游标都不再适用。
+    setEntries([]);
+    setExpanded(null);
+    setMore(false);
+    setOldestMs(null);
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [range, agentScope, filterArgs.relayId, filterArgs.relayUnknown, modelFilter]);
@@ -593,7 +641,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
     try {
       const result = await invoke<{ status: Status; message: string }>("clear_request_logs");
       if (result.status !== "ok") setError(t(result.message));
-      await load();
+      else await load();
     } catch (cause) {
       setError(t(errorText(cause)));
     } finally {
@@ -603,6 +651,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
 
   // 报问题要附日志片段：直接在文件管理器里显示日志文件（#3567）。
   const revealLog = async (kind: "request" | "diagnostic") => {
+    setError("");
     try {
       const result = await invoke<{ status: Status; message: string }>("reveal_log_file", { kind });
       if (result.status !== "ok") setError(t(result.message));
@@ -636,11 +685,11 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
 
   // 日志被清空/切换后，避免筛选项停留在已不存在的会话上。
   useEffect(() => {
-    if (sessionFilter === "all" || sessionFilter === "__none__") return;
+    if (loading || loadError || sessionFilter === "all" || sessionFilter === "__none__") return;
     if (!sessions.some((session) => session.id === sessionFilter)) {
       setSessionFilter("all");
     }
-  }, [sessionFilter, sessions]);
+  }, [sessionFilter, sessions, loading, loadError]);
 
   // 筛的时间段（或点进来的那一项）比日志里最早的一条还早：日志里看到的比统计少。
   const partial = oldestMs !== null && (sinceMs ?? 0) < oldestMs && (range !== "all" || relayFilter !== null || modelFilter !== "");
@@ -687,6 +736,8 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
     ];
   }, [entries, agentFilter]);
 
+  const hasFilters = Boolean(query.trim() || relayFilter || modelFilter)
+    || filter !== "all" || agentScope !== "all" || range !== "all" || sessionFilter !== "all";
   const resetAllFilters = () => {
     setQuery("");
     setFilter("all");
@@ -845,12 +896,21 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
       {error ? (
         <p className="field-hint request-log-error" role="alert">{maskRequestText(error)}</p>
       ) : null}
+      {loadError ? (
+        <CxBanner
+          detail={loadError === t("读取请求日志失败。") ? undefined : maskRequestText(loadError)}
+          title={<span role="alert">{t("读取请求日志失败。")}</span>}
+          tone="warn"
+        >
+          <button className="cx-secondary" onClick={() => void load()} type="button">{t("重试")}</button>
+        </CxBanner>
+      ) : null}
 
-      <CxCard className="request-log-card">
+      {!loadError || filtered.length ? <CxCard className="request-log-card">
         {loading && entries.length === 0 ? (
           <CxLoading label={t("正在读取请求日志…")} rows={6} />
         ) : filtered.length ? (
-            <div className="request-log-table" role="table" aria-label={t("请求日志")}>
+            <div className="request-log-table" ref={tableRef} role="table" aria-label={t("请求日志")}>
               <div className="request-log-row request-log-head" role="row">
                 <span role="columnheader">{t("时间")}</span>
                 <span role="columnheader">{t("状态")}</span>
@@ -881,7 +941,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
                 );
               })}
             </div>
-        ) : entries.length ? (
+        ) : hasFilters ? (
           <CxEmpty
             detail={more ? tf("仅检索最近 {0} 条", [REQUEST_LOG_LIMIT]) : undefined}
             title={t("没有匹配当前筛选条件的请求。")}
@@ -893,7 +953,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
         ) : (
           <CxEmpty title={t("还没有请求日志")} detail={t("直连上游、未经过本地服务的请求没有日志。将连接方式切换为「聚合」后，经过本地服务的新请求会显示在这里。")} />
         )}
-      </CxCard>
+      </CxCard> : null}
       {sinceMs !== null || more || partial ? (
         <p className="field-hint request-log-note">
           {rangeLabel}{more || partial ? " · " : ""}

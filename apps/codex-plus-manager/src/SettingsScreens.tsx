@@ -1,7 +1,7 @@
 // 设置页：整体设置、关于与更新、Codex 设置与安装维护、网关共用服务设置。
 import { appConfirm } from "./app-dialog";
 import { invoke } from "@tauri-apps/api/core";
-import { AlertTriangle, Copy, Download, Info, Github, ExternalLink, Play, MessageCircle, RefreshCw, Search, Upload, X } from "lucide-react";
+import { AlertTriangle, Copy, Download, Info, Github, ExternalLink, Play, MessageCircle, RefreshCw, Upload } from "lucide-react";
 import { useEffect, useMemo, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { Label } from "@/components/ui/label";
 import { webSearchSettingsIssue, type WebSearchSettings } from "./web-search-settings";
@@ -19,7 +19,7 @@ import { ReleaseNotes } from "./ReleaseNotes";
 import { Menu, MenuItem } from "./ManagementPages";
 import { getLanguage, t, tf } from "@/i18n";
 import type { ThemePreference } from "./theme-mode";
-import { CxBadge, CxCard, CxEmpty, CxFilters, CxRow, CxSection, CxStatusIcon } from "./cx-layout";
+import { CxBadge, CxCard, CxEmpty, CxFilters, CxRow, CxSearch, CxSection, CxStatusIcon } from "./cx-layout";
 import type {
   Actions,
   AutoTakeoverResult,
@@ -563,7 +563,7 @@ export function MaintenanceScreen({
         {/* 「登录时」的两个子选项只在开启登录打开后出现；「打开时启动 Codex」对手动打开也生效，单独一行。 */}
         <CxCard className="cx-set-switches">
           <CxRow
-            detail={t("登录系统后打开 Codex++")}
+            detail={watcher?.enabled ? t("登录系统后打开 Codex++") : t("开启后可设置登录时自动启动 Codex 或最小化到托盘。")}
             title={t("登录时自动打开")}
             tooltip={t("开启后注册系统登录项，关闭时移除；是否自动启动 Codex 由下面的独立开关决定。")}
           >
@@ -1145,15 +1145,7 @@ function LogsPanel({ logs, actions }: { logs: LogsResult | null; actions: Action
           onChange={(value) => setErrorsOnly(value === "errors")}
           value={errorsOnly ? "errors" : "all"}
         />
-        <label className="cx-search cx-log-search">
-          <Search aria-hidden="true" />
-          <input aria-label={t("搜索日志")} onChange={(event) => setQuery(event.currentTarget.value)} placeholder={t("搜索事件名或内容")} value={query} />
-          {query ? (
-            <button aria-label={t("清除搜索")} className="cx-search-clear" onClick={() => setQuery("")} type="button">
-              <X aria-hidden="true" />
-            </button>
-          ) : null}
-        </label>
+        <CxSearch ariaLabel={t("搜索日志")} className="cx-search cx-log-search" onQuery={setQuery} placeholder={t("搜索事件名或内容")} query={query} />
       </div>
       <CxCard className="cx-log-card">
         {shown.slice(0, limit).map((entry) => (
@@ -1217,16 +1209,46 @@ function DiagnosticsPanel({ diagnostics, actions }: { diagnostics: DiagnosticsRe
   );
 }
 
-/** 打开设置页时滚到指定分组（例如启动时提示更新 → 版本与更新），滚完清掉。 */
-export function AppSettingsFocus({ focus, onDone }: { focus: string | null; onDone: () => void }) {
+/** 深链按分组 id 定位，搜索则按当前语言的设置项名称定位。 */
+export function AppSettingsFocus({ focus, onDone, watcherReady }: {
+  focus: string | { label: string } | null;
+  onDone: () => void;
+  watcherReady: boolean;
+}) {
   useEffect(() => {
     if (!focus) return;
+    const startupOption = typeof focus !== "string"
+      && (focus.label === t("登录时自动启动 Codex") || focus.label === t("启动时自动最小化"));
+    if (startupOption && !watcherReady) return;
     const frame = window.requestAnimationFrame(() => {
-      document.getElementById(focus)?.scrollIntoView({ block: "start" });
+      if (typeof focus === "string") {
+        document.getElementById(focus)?.scrollIntoView({ block: "start" });
+      } else if (focus.label === t("界面语言")) {
+        // 语言控件在设置侧栏底部，直接打开选单，仍由用户选择语言。
+        const language = document.querySelector<HTMLButtonElement>(".cx-side-lang .app-select-trigger");
+        language?.focus({ preventScroll: true });
+        if (language?.getAttribute("aria-expanded") === "false") language.click();
+      } else {
+        const titles = [...document.querySelectorAll<HTMLElement>('.screen[data-settings-mode] :is(.cx-row-title > strong, .cx-section-head h2, .cx-set-disclosure > summary)')];
+        const findTitle = (label: string) => titles.find(node => node.firstChild?.textContent?.trim() === label);
+        // 登录项未启用时子选项尚未渲染，定位到说明如何启用它们的开关。
+        const title = findTitle(focus.label) ?? (startupOption ? findTitle(t("登录时自动打开")) : undefined);
+        if (title) {
+          const disclosure = title.closest("details");
+          if (disclosure) disclosure.open = true;
+          const target = title.closest<HTMLElement>(".cx-row") ?? title;
+          target.scrollIntoView({ block: "center" });
+          const control = target.querySelector<HTMLElement>("input:enabled, button:enabled, textarea:enabled")
+            ?? disclosure?.querySelector<HTMLTextAreaElement>("textarea:enabled");
+          control?.focus({ preventScroll: true });
+          const highlight = { backgroundColor: "hsl(var(--foreground) / 0.09)" };
+          target.animate([highlight, { ...highlight, offset: 0.7 }, { backgroundColor: "transparent" }], 1600);
+        }
+      }
       onDone();
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [focus, onDone]);
+  }, [focus, onDone, watcherReady]);
   return null;
 }
 

@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
-import { ArrowUpRight, ChevronLeft, ChevronRight, MessageSquare, Pin, Radio, Search } from "lucide-react";
+import { ArrowUpRight, ChevronLeft, ChevronRight, MessageSquare, Pin, Radio } from "lucide-react";
 import { AppSelect } from "./AppSelect";
-import { CxEmpty, CxSection } from "./cx-layout";
+import { CxEmpty, CxSearch, CxSection } from "./cx-layout";
 import { agentName, allGroups, formatTokens, maskAccountName, providerDisplayName, type GatewayPayload } from "./gateway-model";
 import { t, tf } from "./i18n";
 import { clockTime, flowAgent, flowStatus, type FlowEntry } from "./request-flow-model";
@@ -94,6 +94,36 @@ export function RecentRouteFeed({ payload }: { payload: GatewayPayload | null })
       {t("查看请求日志")} <ArrowUpRight aria-hidden="true" />
     </button>
   }>
+    {/* 筛选同时影响实时详情和历史列表，放在详情上方，避免空结果让输入框跳动。 */}
+    <div className="hub-routing-filters">
+      <div className="mg-segmented" role="group" aria-label={t("路由分组")}>
+        {(["sessions", "requests"] as const).map(mode => <button type="button" key={mode}
+          aria-pressed={view === mode} data-active={view === mode} onClick={() => { setView(mode); setVisible(batch); }}>
+          {t(mode === "sessions" ? "按会话" : "逐条请求")}
+        </button>)}
+      </div>
+      <CxSearch placeholder={t("搜索会话、模型或供应商")} query={query} onQuery={value => { setQuery(value); resetList(); }} />
+      <div className="mg-segmented" role="group" aria-label={t("请求状态")}>
+        {(["all", "ok", "error", "running"] as const).map(value => <button type="button" key={value}
+          aria-pressed={status === value} data-active={status === value} onClick={() => { setStatus(value); resetList(); }}>
+          {t(value === "all" ? "全部" : statusLabel[value])}
+        </button>)}
+      </div>
+      <AppSelect
+        label={t("请求时间范围")}
+        onChange={(next) => { setPeriod(next as keyof typeof periodLabel); resetList(); }}
+        options={(Object.keys(periodLabel) as (keyof typeof periodLabel)[]).map((value) => ({ value, label: t(periodLabel[value]) }))}
+        size="sm"
+        value={period}
+      />
+      <AppSelect
+        label={t("请求用途")}
+        onChange={(next) => { setPurpose(next as keyof typeof purposeLabel); resetList(); }}
+        options={(Object.keys(purposeLabel) as (keyof typeof purposeLabel)[]).map((value) => ({ value, label: t(purposeLabel[value]) }))}
+        size="sm"
+        value={purpose}
+      />
+    </div>
     {entry && active ? <div className="route-observatory-detail" ref={detailRef} tabIndex={-1}>
       <div className="route-observatory-session">
         <div>
@@ -131,40 +161,10 @@ export function RecentRouteFeed({ payload }: { payload: GatewayPayload | null })
       </div>}
     </div> : null}
     <div className="route-observatory-history">
-    <header className="route-history-heading"><h3>{t("最近请求")}</h3><small>{tf("网关最近 {0} 条", [groups.reduce((n, group) => n + group.requests.length, 0)])}</small></header>
-    <div className="hub-routing-filters">
-      <div className="mg-segmented" role="group" aria-label={t("路由分组")}>
-        {(["sessions", "requests"] as const).map(mode => <button type="button" key={mode}
-          aria-pressed={view === mode} data-active={view === mode} onClick={() => { setView(mode); setVisible(batch); }}>
-          {t(mode === "sessions" ? "按会话" : "逐条请求")}
-        </button>)}
-      </div>
-      <label className="cx-search">
-        <Search aria-hidden="true" />
-        <input type="search" aria-label={t("搜索会话、模型或供应商")} placeholder={t("搜索会话、模型或供应商")}
-          value={query} onChange={event => { setQuery(event.target.value); resetList(); }} />
-      </label>
-      <div className="mg-segmented" role="group" aria-label={t("请求状态")}>
-        {(["all", "ok", "error", "running"] as const).map(value => <button type="button" key={value}
-          aria-pressed={status === value} data-active={status === value} onClick={() => { setStatus(value); resetList(); }}>
-          {t(value === "all" ? "全部" : statusLabel[value])}
-        </button>)}
-      </div>
-      <AppSelect
-        label={t("请求时间范围")}
-        onChange={(next) => { setPeriod(next as keyof typeof periodLabel); resetList(); }}
-        options={(Object.keys(periodLabel) as (keyof typeof periodLabel)[]).map((value) => ({ value, label: t(periodLabel[value]) }))}
-        size="sm"
-        value={period}
-      />
-      <AppSelect
-        label={t("请求用途")}
-        onChange={(next) => { setPurpose(next as keyof typeof purposeLabel); resetList(); }}
-        options={(Object.keys(purposeLabel) as (keyof typeof purposeLabel)[]).map((value) => ({ value, label: t(purposeLabel[value]) }))}
-        size="sm"
-        value={purpose}
-      />
-    </div>
+    <header className="route-history-heading">
+      <h3>{t("最近请求")}</h3>
+      <small>{filtered ? tf("{0} 条请求", [rows.length]) : tf("网关最近 {0} 条", [rows.length])}</small>
+    </header>
     {!loaded || !entry || !active ? (
       <CxEmpty title={t(failed ? "读取失败" : !loaded ? "读取中…" : filtered ? "没有匹配的路由请求" : "暂无网关路由记录")}>
         {loaded && !failed && filtered ? (

@@ -3,7 +3,7 @@
  * 统一维护跨 Agent（Codex / Claude Code / Gemini CLI / OpenCode / Grok）的系统提示词预设，
  * 仅在用户显式点击应用时更新对应文件内的 Codex++ 托管区块，完整保留用户自写内容与拓展指令。
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -465,7 +465,10 @@ function ApplyPresetMenu({
 }
 
 /** 全局系统提示词预设管理页。 */
-export function PromptsPage({ notify }: { notify?: (message: string) => void }) {
+export function PromptsPage({ notify, onDirtyChange }: {
+  notify?: (message: string, status: "ok" | "failed") => void;
+  onDirtyChange?: (dirty: boolean, saving: boolean) => void;
+}) {
   const [presets, setPresets] = useState<PromptPreset[]>([]);
   const [agents, setAgents] = useState<AgentPromptStatus[]>([]);
   const [loading, setLoading] = useState(true);
@@ -477,10 +480,16 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
   const [draftSelections, setDraftSelections] = useState<Record<string, string>>({});
 
   // 右侧滑出编辑器抽屉状态
-  const [editor, setEditor] = useState<EditorDraft | null>(null);
+  const [editor, setEditor] = useState<(EditorDraft & { initial: EditorDraft }) | null>(null);
   const [editorMode, setEditorMode] = useState<"edit" | "preview">("edit");
   const [editorError, setEditorError] = useState("");
   const [savingPreset, setSavingPreset] = useState(false);
+  const dirty = editor !== null && (editor.name !== editor.initial.name || editor.description !== editor.initial.description
+    || editor.tagsText !== editor.initial.tagsText || editor.content !== editor.initial.content);
+  useLayoutEffect(() => {
+    onDirtyChange?.(dirty, savingPreset);
+    return () => onDirtyChange?.(false, false);
+  }, [dirty, savingPreset, onDirtyChange]);
 
   // Agent 全文预览抽屉状态
   const [previewAgentId, setPreviewAgentId] = useState<string | null>(null);
@@ -490,8 +499,8 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
   const notifyRef = useRef(notify);
   notifyRef.current = notify;
 
-  const emitNotice = useCallback((message: string) => {
-    notifyRef.current?.(message);
+  const emitNotice = useCallback((message: string, status: "ok" | "failed" = "ok") => {
+    notifyRef.current?.(message, status);
   }, []);
 
   const syncPayload = useCallback((result: PromptPresetsResponse) => {
@@ -508,13 +517,11 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
       });
       syncPayload(result);
     } catch (error) {
-      const message = formatError(error);
-      setLoadError(message);
-      emitNotice(tf("读取系统提示词失败：{0}", [message]));
+      setLoadError(formatError(error));
     } finally {
       setLoading(false);
     }
-  }, [emitNotice, syncPayload]);
+  }, [syncPayload]);
 
   useEffect(() => {
     void loadData();
@@ -528,7 +535,7 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
       try {
         return await task();
       } catch (error) {
-        emitNotice(formatError(error));
+        emitNotice(formatError(error), "failed");
         return null;
       } finally {
         lockRef.current = false;
@@ -560,27 +567,21 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
   const openEditor = (preset?: PromptPreset) => {
     setEditorError("");
     setEditorMode("edit");
-    if (preset) {
-      setEditor({
-        id: preset.id,
-        name: preset.name,
-        description: preset.description,
-        tagsText: preset.tags.join(", "),
-        content: preset.content,
-      });
-    } else {
-      setEditor({
-        id: null,
-        name: "",
-        description: "",
-        tagsText: "",
-        content: "",
-      });
-    }
+    const draft = {
+      id: preset?.id ?? null,
+      name: preset?.name ?? "",
+      description: preset?.description ?? "",
+      tagsText: preset?.tags.join(", ") ?? "",
+      content: preset?.content ?? "",
+    };
+    setEditor({ ...draft, initial: draft });
   };
 
-  const closeEditor = () => {
-    if (savingPreset) return;
+  const closeEditor = async () => {
+    if (!editor || savingPreset) return;
+    if (dirty && !(await appConfirm(t("有未保存的修改，关闭后会丢失。"), {
+      title: t("放弃修改？"), confirmText: t("放弃修改"), danger: true,
+    }))) return;
     setEditor(null);
     setEditorError("");
   };
@@ -613,9 +614,7 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
       );
       setEditor(null);
     } catch (error) {
-      const message = formatError(error);
-      setEditorError(message);
-      emitNotice(tf("保存预设失败：{0}", [message]));
+      setEditorError(tf("保存预设失败：{0}", [formatError(error)]));
     } finally {
       setSavingPreset(false);
     }
@@ -726,7 +725,7 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
       await copyText(text);
       emitNotice(tf("已复制{0}", [label]));
     } catch (error) {
-      emitNotice(tf("复制失败：{0}", [formatError(error)]));
+      emitNotice(tf("复制失败：{0}", [formatError(error)]), "failed");
     }
   };
 
@@ -786,8 +785,8 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
         </CxBanner>
       ) : null}
 
-      {/* 第一节：各 Agent 当前提示词 */}
-      <CxSection count={agents.length} title={t("各 Agent 当前提示词")}>
+      {/* 搜索只匹配预设。清空时恢复各 Agent 尚未应用的选择。 */}
+      {!query.trim() && <CxSection count={agents.length} title={t("各 Agent 当前提示词")}>
         <p className="cx-prompts-subtitle">
           {t("仅更新文件内的 Codex++ 托管区块，保留你手写的全部提示词与拓展指令，改写前自动备份")}
         </p>
@@ -932,7 +931,7 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
             })
           )}
         </CxCard>
-      </CxSection>
+      </CxSection>}
 
       {/* 第二节：提示词预设库 */}
       <CxSection count={filteredPresets.length} title={t("提示词预设库")}>
@@ -1044,6 +1043,7 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
           dismissOnBackdrop={false}
           footer={
             <>
+              {editorError ? <p className="cx-prompts-editor-error" role="alert">{editorError}</p> : null}
               <Action disabled={savingPreset} onClick={closeEditor}>
                 {t("取消")}
               </Action>
@@ -1065,6 +1065,8 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
 
           <Field label={t("预设名称")}>
             <input
+              data-autofocus=""
+              disabled={savingPreset}
               onChange={(event) => setEditor({ ...editor, name: event.target.value })}
               placeholder={t("例如：中文严谨工程规范")}
               required
@@ -1074,6 +1076,7 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
 
           <Field label={t("简介（可选）")}>
             <input
+              disabled={savingPreset}
               onChange={(event) => setEditor({ ...editor, description: event.target.value })}
               placeholder={t("简述该预设的适用场景或规则重点")}
               value={editor.description}
@@ -1082,6 +1085,7 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
 
           <Field hint={t("多个标签用逗号分隔，例如：chinese, engineering, rust")} label={t("标签（可选）")}>
             <input
+              disabled={savingPreset}
               onChange={(event) => setEditor({ ...editor, tagsText: event.target.value })}
               placeholder="chinese, engineering"
               value={editor.tagsText}
@@ -1133,6 +1137,7 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
               <textarea
                 aria-label={t("提示词内容（Markdown）")}
                 className="mg-code cx-prompts-editor-textarea"
+                disabled={savingPreset}
                 onChange={(event) => setEditor({ ...editor, content: event.target.value })}
                 placeholder={t("# 角色与规范\n\n- 默认使用中文回复\n- 改动前先核对上下文…")}
                 rows={16}
@@ -1154,11 +1159,6 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
             </div>
           </section>
 
-          {editorError ? (
-            <p className="mg-form-error" role="alert">
-              {editorError}
-            </p>
-          ) : null}
         </ManagementDrawer>
       ) : null}
 

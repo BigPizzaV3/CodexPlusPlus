@@ -20,11 +20,11 @@ export function nextTabIndex(key: string, current: number, count: number): numbe
 }
 
 /**
- * 挂在 role="tablist" 上：方向键 / Home / End 在页签间移动焦点并直接切过去（自动激活），
+ * 挂在 role="tablist" 或分段单选组上：方向键 / Home / End 移动焦点并直接切过去（自动激活），
  * 和 WAI-ARIA 页签的键盘约定一致。页签本身仍是普通按钮，点击照旧。
  */
 export function onTabListKeyDown(event: KeyboardEvent<HTMLElement>) {
-  const tabs = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]:not([disabled])')];
+  const tabs = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]:not([disabled]), [role="radio"]:not([disabled])')];
   const current = tabs.findIndex((tab) => tab === document.activeElement);
   if (current < 0) return;
   const next = nextTabIndex(event.key, current, tabs.length);

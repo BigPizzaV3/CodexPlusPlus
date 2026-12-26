@@ -12,6 +12,7 @@
 export type EscapeKeyEvent = {
   key: string;
   isComposing?: boolean;
+  keyCode?: number;
   preventDefault(): void;
   stopImmediatePropagation(): void;
 };
@@ -34,7 +35,7 @@ export function pushEscapeLayer(close: () => void): () => void {
 /** 处理一次按键：是 Esc 且有弹层时，只关栈顶那层并吞掉这次按键，返回是否处理了。 */
 export function handleEscapeKey(event: EscapeKeyEvent): boolean {
   // 输入法组字时的 Esc 是取消组字，不关弹层。
-  if (event.key !== "Escape" || event.isComposing) return false;
+  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return false;
   const top = layers[layers.length - 1];
   if (!top) return false;
   event.preventDefault();

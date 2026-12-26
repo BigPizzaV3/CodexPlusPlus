@@ -27,6 +27,8 @@ const transpile = (source: string) =>
 function runSwitchToolHarness(options: {
   initialTool: string;
   initialRoute: string;
+  dirtyPage?: string;
+  confirmDiscard?: () => boolean;
   callImpl: (command: string, args?: Record<string, unknown>) => Promise<unknown>;
 }) {
   let activeTool = options.initialTool;
@@ -51,6 +53,8 @@ function runSwitchToolHarness(options: {
   const context = vm.createContext({
     activeTool,
     route,
+    dirtyPage: { current: options.dirtyPage ?? null },
+    confirmDiscard: options.confirmDiscard,
     settingsForm,
     toolEntries: [
       { id: "codex", name: "Codex", switchable: true },
@@ -105,6 +109,20 @@ function runSwitchToolHarness(options: {
     state: () => ({ activeTool, route, settingsForm, calls, navigations, notices, resultNotices, refreshed }),
   };
 }
+
+test("从提示词草稿跳到其他 Agent，取消放弃时不写入工具选择也不切页", async () => {
+  const harness = runSwitchToolHarness({
+    initialTool: "codex", initialRoute: "prompts", dirtyPage: "prompts",
+    confirmDiscard: () => false,
+    callImpl: async () => ({ status: "ok" }),
+  });
+  await harness.switchTool("claude-desktop", "claude");
+  const state = harness.state();
+  assert.equal(state.activeTool, "codex");
+  assert.equal(state.route, "prompts");
+  assert.deepEqual(state.calls, []);
+  assert.deepEqual(state.navigations, []);
+});
 
 test("switchTool 使用独立 set_active_tool 命令，避免携带无关旧供应商快照导致切 Agent 被拒 (#3930)", async () => {
   const harness = runSwitchToolHarness({

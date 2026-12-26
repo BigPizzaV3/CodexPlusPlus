@@ -300,9 +300,13 @@ test("通用配置页有未保存的修改时，返回列表和侧栏切页都�
   answer = false;
   const routes: string[] = [];
   const closed: boolean[] = [];
-  const relayCommonDirty = { current: true };
-  const setRoute = vm.runInNewContext(compile(`(${appInitializer("setRoute")})`), {
-    ...translate, appConfirm, relayCommonDirty,
+  const dirtyPage: { current: string | null } = { current: "relayCommon" };
+  const setRoute = vm.runInNewContext(compile(`
+    const confirmDiscard = ${appInitializer("confirmDiscard")};
+    (${appInitializer("setRoute")});
+  `), {
+    ...translate, appConfirm, dirtyPage,
+    setInitialUsageRange: () => {},
     useCallback: (fn: unknown) => fn,
     setRelayCommonOpen: (open: boolean) => closed.push(open), setRouteState: (route: string) => routes.push(route),
   });
@@ -315,8 +319,19 @@ test("通用配置页有未保存的修改时，返回列表和侧栏切页都�
   await settle();
   assert.deepEqual(routes, ["home"]);
   assert.deepEqual(closed, [false]);
-  assert.equal(relayCommonDirty.current, false);
+  assert.equal(dirtyPage.current, null);
   setRoute("settings");
   assert.equal(confirms.length, 2);
   assert.deepEqual(routes, ["home", "settings"]);
+  dirtyPage.current = "prompts";
+  answer = false;
+  setRoute("prompts");
+  setRoute("home");
+  await settle();
+  assert.equal(confirms.length, 3);
+  assert.equal(dirtyPage.current, "prompts");
+  assert.deepEqual(routes, ["home", "settings"]);
+  dirtyPage.current = "savingPrompt";
+  assert.equal(await setRoute("home"), false);
+  assert.equal(confirms.length, 3);
 });

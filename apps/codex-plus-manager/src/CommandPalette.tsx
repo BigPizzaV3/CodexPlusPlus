@@ -1,5 +1,5 @@
 /** ⌘K 命令面板：跳到任意页面、切到某个 Agent 的页面、执行几个常用操作。 */
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { CornerDownLeft, Search } from "lucide-react";
 import { t } from "./i18n";
@@ -23,9 +23,10 @@ export function CommandPalette({ open, commands, onClose }: { open: boolean; com
   const [query, setQuery] = useState("");
   const [highlight, setHighlight] = useState(0);
   const dialog = useRef<HTMLDivElement>(null);
-  const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
+  const listId = useId();
   const results = useMemo(() => filterCommands(withRouteAliases(commands), query), [commands, query]);
+  const active = Math.min(highlight, results.length - 1);
   // 登记进 Esc 栈：面板盖在弹窗上时，Esc 只关面板，不关下面的弹窗。
   useEscapeLayer(open, onClose);
   useModalFocus(dialog, open);
@@ -34,19 +35,20 @@ export function CommandPalette({ open, commands, onClose }: { open: boolean; com
     if (!open) return;
     setQuery("");
     setHighlight(0);
-    window.setTimeout(() => input.current?.focus(), 0);
   }, [open]);
 
   useEffect(() => {
-    list.current?.querySelector(`[data-index="${highlight}"]`)?.scrollIntoView({ block: "nearest" });
-  }, [highlight]);
+    if (!list.current) return;
+    if (active <= 0) list.current.scrollTop = 0;
+    else list.current.querySelector(`[data-index="${active}"]`)?.scrollIntoView({ block: "nearest" });
+  }, [active, query]);
 
   if (!open) return null;
 
-  const choose = (command: PaletteCommand | undefined) => {
+  const choose = (command: (typeof results)[number] | undefined) => {
     if (!command) return;
     onClose();
-    command.run();
+    command.run(command.matchedLabel);
   };
 
   let lastGroup = "";
@@ -57,25 +59,30 @@ export function CommandPalette({ open, commands, onClose }: { open: boolean; com
           <Search aria-hidden="true" className="h-4 w-4" />
           <input
             aria-label={t("跳到页面、Agent 或执行操作…")}
+            aria-activedescendant={active >= 0 ? `${listId}-${active}` : undefined}
+            aria-autocomplete="list"
+            aria-controls={listId}
+            aria-expanded="true"
             data-autofocus=""
             onChange={(event) => { setQuery(event.currentTarget.value); setHighlight(0); }}
             onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
               if (event.key === "ArrowDown") {
                 event.preventDefault();
                 if (!results.length) return;
-                setHighlight((value) => Math.min(results.length - 1, value + 1));
+                setHighlight(Math.min(results.length - 1, active + 1));
               }
-              if (event.key === "ArrowUp") { event.preventDefault(); setHighlight((value) => Math.max(0, value - 1)); }
-              if (event.key === "Enter") { event.preventDefault(); choose(results[highlight]); }
+              if (event.key === "ArrowUp") { event.preventDefault(); setHighlight(Math.max(0, active - 1)); }
+              if (event.key === "Enter") { event.preventDefault(); choose(results[active]); }
             }}
             placeholder={t("跳到页面、Agent 或执行操作…")}
-            ref={input}
+            role="combobox"
             value={query}
           />
           <kbd>Esc</kbd>
         </div>
-        <div className="palette-results" ref={list} role="listbox">
-          {results.length === 0 ? <p className="palette-empty">{t("没有匹配项")}</p> : null}
+        <div aria-label={t("快速跳转")} className="palette-results" id={listId} ref={list} role="listbox">
+          {results.length === 0 ? <p className="palette-empty" role="status">{t("没有匹配项")}</p> : null}
           {results.map((command, index) => {
             const heading = command.group !== lastGroup ? command.group : null;
             lastGroup = command.group;
@@ -83,17 +90,20 @@ export function CommandPalette({ open, commands, onClose }: { open: boolean; com
               <div key={command.id}>
                 {heading ? <div className="palette-group">{heading}</div> : null}
                 <button
-                  aria-selected={index === highlight}
+                  aria-selected={index === active}
                   className="palette-item"
                   data-index={index}
+                  id={`${listId}-${index}`}
                   onClick={() => choose(command)}
+                  onMouseDown={(event) => event.preventDefault()}
                   onMouseMove={() => setHighlight(index)}
                   role="option"
+                  tabIndex={-1}
                   type="button"
                 >
                   <span className="palette-icon">{command.icon}</span>
                   <span className="palette-label">{command.label}</span>
-                  {index === highlight ? <CornerDownLeft aria-hidden="true" className="palette-enter" /> : null}
+                  {index === active ? <CornerDownLeft aria-hidden="true" className="palette-enter" /> : null}
                 </button>
               </div>
             );

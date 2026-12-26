@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Pause, Play, Plus, RefreshCw, Search } from "lucide-react";
 import { AppSelect } from "./AppSelect";
+import { CxSearch } from "./cx-layout";
 import { ManagementDrawer } from "./ManagementPages";
 import { SkillRepoUrlInput } from "./SkillDrawers";
 import { t, tf } from "./i18n";
@@ -92,6 +93,17 @@ export function SkillSourceMatchDrawer({ repos, id, localPath, agentLabel, curre
   }, [candidates, editingSource, matchingOnly]);
   const choices = Object.entries(selected).map(([localId, key]) => groups.get(localId)?.find((item) => keyOfCandidate(item) === key));
   const complete = choices.length > 0 && choices.every((item) => item && !item.conflict) && new Set(choices.map((item) => keyOfCandidate(item!))).size === choices.length;
+  const needle = query.trim().toLowerCase();
+  // 按名称命中整个 Skill 时列出它的全部来源；已勾选的来源始终保留，便于核对本次关联。
+  const rows = [...groups].flatMap(([localId, options]) => {
+    const matchesSkill = !id && `${localId} ${options[0]?.localName || ""}`.toLowerCase().includes(needle);
+    const filtered = !needle || matchesSkill ? options
+      : options.filter(item => `${item.repoKey} ${item.repoPath} ${item.remoteName}`.toLowerCase().includes(needle));
+    const choice = options.find(item => keyOfCandidate(item) === selected[localId]);
+    if (!id && !filtered.length && !choice) return [];
+    const visible = choice && !filtered.includes(choice) ? [choice, ...filtered] : filtered;
+    return [{ localId, options, choice, visible }];
+  });
 
   const add = async (value = input) => {
     const source = id ? resolveSkillSource(value, repos) : null;
@@ -189,21 +201,12 @@ export function SkillSourceMatchDrawer({ repos, id, localPath, agentLabel, curre
         ? `${tf("已暂停，已检查 {0}/{1} 个仓库", [progress, knownRepos.length])}${currentRepo ? ` · ${tf("正在完成当前仓库：{0}", [currentRepo])}` : ""}`
         : matchingOnly ? tf("已检查 {0} 个仓库，找到 {1} 个匹配来源", [progress, groups.get(id!)?.length || 0])
         : tf("已检查 {0} 个仓库，{1} 个 Skill 有候选来源", [progress, groups.size])}</p>}
-    {groups.size > 0 && <label className="mg-search mg-source-search"><Search size={14}/><input aria-label={t("搜索候选来源")} placeholder={t("搜索候选来源")} value={query} onChange={(event) => setQuery(event.currentTarget.value)}/></label>}
+    {groups.size > 0 && <CxSearch className="mg-search mg-source-search" placeholder={t("搜索候选来源")} query={query} onQuery={setQuery} />}
     {showResults && !!warnings.length && <details className="mg-source-warnings"><summary>{tf("{0} 项检查提示", [warnings.length])}</summary>{warnings.map((warning, index) => <p key={`${index}:${warning}`}>{warning}</p>)}</details>}
     {!scanning && !groups.size && showResults && <p className="mg-muted">{status === "paused" && progress < knownRepos.length
       ? t("已检查的仓库中没有候选来源，可继续扫描。") : t("没有找到候选来源，可添加 GitHub 仓库后重试。")}</p>}
-    {groups.size > 0 && <div className="mg-source-list">{[...groups].map(([localId, options]) => {
-      const needle = query.trim().toLowerCase();
-      const rowMatches = !needle || `${localId} ${options[0]?.localName || ""}`.toLowerCase().includes(needle);
-      const filtered = needle && !rowMatches
-        ? options.filter((item) => `${item.repoKey} ${item.repoPath} ${item.remoteName}`.toLowerCase().includes(needle))
-        : needle && id
-          ? options.filter((item) => `${item.repoKey} ${item.repoPath} ${item.remoteName}`.toLowerCase().includes(needle))
-          : options;
-      const choice = options.find((item) => keyOfCandidate(item) === selected[localId]);
-      if (!id && needle && !rowMatches && filtered.length === 0 && !choice) return null;
-      const visible = choice && !filtered.includes(choice) ? [choice, ...filtered] : filtered;
+    {groups.size > 0 && !rows.length && <p className="mg-muted" role="status">{t("没有匹配的来源")}</p>}
+    {rows.length > 0 && <div className="mg-source-list">{rows.map(({ localId, options, choice, visible }) => {
       if (id) {
         const agent = localPath?.replaceAll("\\", "/").match(/\/\.(codex|cursor|claude|agents|grok)\/skills\//i)?.[1].toLowerCase()
           || agentLabel?.toLowerCase().match(/\b(codex|cursor|claude|grok)\b/)?.[1];

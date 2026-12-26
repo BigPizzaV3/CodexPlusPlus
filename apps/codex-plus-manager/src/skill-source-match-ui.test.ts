@@ -58,6 +58,7 @@ test("batch discovery exposes local evidence and submits only preview-bound choi
           repoPath: "skills/alpha", remoteName: "Alpha", exact: true, localHash: "hidden-local",
           snapshot: "hidden-snapshot", remoteHash: "hidden-remote" }] };
     },
+    CxSearch: "CxSearch",
     AppSelect: "AppSelect", SkillRepoUrlInput: "SkillRepoUrlInput", ManagementDrawer: "ManagementDrawer", Pause: "Pause", Play: "Play", Plus: "Plus", RefreshCw: "RefreshCw", Search: "Search",
     discardSkillSourceScan, getSkillSourceScan, keyOfRepo,
   };
@@ -91,10 +92,21 @@ test("batch discovery exposes local evidence and submits only preview-bound choi
   assert.ok(elements.some((node) => node.type === "small" && node.children.includes("alpha · 锁文件")));
   assert.ok(elements.some((node) => node.type === "small" && node.children.includes("beta · 脚本中的链接")));
 
+  const search = (value: string) => {
+    const field = elements.find((node) => node.type === "CxSearch");
+    assert.ok(field);
+    field.props.onQuery(value);
+    render();
+  };
+  search("unknown");
+  assert.ok(elements.some((node) => node.props.role === "status" && node.children.includes("没有匹配的来源")));
+  search("alpha");
   const checkbox = elements.find((node) => node.type === "input" && node.props.type === "checkbox");
   assert.ok(checkbox);
   checkbox.props.onChange({ currentTarget: { checked: true } });
   render();
+  search("unknown");
+  assert.ok(elements.some((node) => node.type === "input" && node.props.type === "checkbox" && node.props.checked));
   const confirm = elements.find((node) => node.type === "button" && node.children.includes("关联所选 1 项"));
   assert.ok(confirm);
   assert.equal(confirm.props.disabled, false);
@@ -154,6 +166,7 @@ test("single-skill matching queries the requested repositories and binds only th
           { localId: "alpha", localName: "alpha", repoKey: "owner/repo@main",
             repoPath: ".codex/skills/alpha", remoteName: "alpha", exact: false, localPaths: ["C:/agents/other"] }] };
     },
+    CxSearch: "CxSearch",
     AppSelect: "AppSelect", SkillRepoUrlInput: "SkillRepoUrlInput", ManagementDrawer: "ManagementDrawer", Pause: "Pause", Play: "Play", Plus: "Plus", RefreshCw: "RefreshCw", Search: "Search",
     discardSkillSourceScan, getSkillSourceScan, keyOfRepo, resolveSkillSource,
   };
@@ -275,6 +288,7 @@ test("background scanning can be paused for a manual association and restarted a
       started.push(args.repoKey);
       return new Promise((resolve) => pending.push(resolve));
     },
+    CxSearch: "CxSearch",
     AppSelect: "AppSelect", SkillRepoUrlInput: "SkillRepoUrlInput", ManagementDrawer: "ManagementDrawer", Pause: "Pause", Play: "Play", Plus: "Plus", RefreshCw: "RefreshCw", Search: "Search",
     discardSkillSourceScan, getSkillSourceScan, keyOfRepo, resolveSkillSource,
   };
