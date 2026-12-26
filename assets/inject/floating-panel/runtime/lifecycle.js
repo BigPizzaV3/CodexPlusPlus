@@ -171,6 +171,7 @@
   function stopRuntime() {
     state.runtimeActive = false;
     state.runtimeGeneration += 1;
+    cancelComposerSubmission();
     state.latestTurnAnchor = null;
     if (state.domReadyHandler) document.removeEventListener("DOMContentLoaded", state.domReadyHandler);
     state.domReadyHandler = null;

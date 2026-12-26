@@ -1063,7 +1063,7 @@ fn persist_live_login(codex_home: &Path, expected_auth: &str, updated_auth: &str
         if std::fs::read_to_string(&path)? != contents {
             anyhow::bail!("原生登录在刷新发布前已更新，保留外部新凭据");
         }
-        crate::settings::atomic_write(&path, merged.as_bytes())
+        crate::settings::atomic_write_secret(&path, merged.as_bytes())
     })();
     if let Err(error) = result {
         let _ = crate::diagnostic_log::append_diagnostic_log(

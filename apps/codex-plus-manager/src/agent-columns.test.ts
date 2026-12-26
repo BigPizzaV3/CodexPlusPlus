@@ -22,13 +22,13 @@ const catalog = [
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 const code = ["AgentColumnSettings", "ManagementPages", "AgentColumnDialog"].map(name => {
   const source = readFileSync(new URL(`./${name}.tsx`, import.meta.url), "utf8");
-  return ts.transpileModule(source + (name === "ManagementPages" ? "\nexport { McpEditor };" : ""), {
+  return ts.transpileModule(source + (name === "ManagementPages" ? "\nexport { McpEditor, McpImport };" : ""), {
     compilerOptions: { jsx: ts.JsxEmit.React, jsxFactory: "jsx", jsxFragmentFactory: "fragment", module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText;
 });
 
 // 每个夹具单独挂载一个组件，第一次渲染后运行加载效果；所有写入只进内存。
-function fixture(storage = new Map<string, string>(), scrollBar?: object) {
+function fixture(storage = new Map<string, string>(), scrollBar?: object, mockInvoke?: (command: string, args: any) => unknown) {
   const slots: any[] = [];
   let cursor = 0;
   const effects: (() => void)[] = [];
@@ -65,7 +65,10 @@ function fixture(storage = new Map<string, string>(), scrollBar?: object) {
     "./SortableRows": icons, "./cx-layout": icons, "./hub-shared": icons, "./tablist-keys": {}, "./gateway-ui": {},
     "./TopbarActions": {}, "./AppSelect": {}, "@tauri-apps/plugin-dialog": { open: async () => "/agent/skills" }, "react-dom": {},
     "./i18n": { t: (s: string) => s, tf: (s: string) => s },
-    "@tauri-apps/api/core": { invoke: async (command: string, { agent, paths, action, payload }: any) => {
+    "@tauri-apps/api/core": { invoke: async (command: string, args: any) => {
+      const mocked = mockInvoke?.(command, args);
+      if (mocked !== undefined) return mocked;
+      const { agent, paths, action, payload } = args;
       if (command === "resource_import_request" && action === "buildMcpLink") {
         writes.push(...payload.agents);
         return { status: "ok", url: "fixture://import" };
@@ -428,6 +431,173 @@ test("MCP 新建切换 TOML 后仍可选目标，后续不可见的 Agent 不参
   assert.deepEqual(checkboxes().map(node => node.props.checked), [true, false]);
   button("保存").onClick();
   assert.deepEqual(saved, ["claude"]);
+});
+
+test("Claude 开关独立使用本机条目，关闭先确认，首次复制必须指定来源", async () => {
+  const calls: any[] = [];
+  const { render, nodes, button } = fixture(undefined, undefined, (command, args) => {
+    if (command === "load_agent_mcp" && args.agent === "opencode") {
+      return { status: "ok", config: { configPath: "opencode.json", entries: [] } };
+    }
+    if (command !== "save_agent_mcp") return;
+    calls.push(args);
+    const entry = { id: args.id, tomlBody: args.tomlBody, enabled: args.enabled };
+    return { status: "ok", config: { configPath: args.configPath, entries: [entry] } };
+  });
+  const draw = () => render("McpPage", {
+    entries: [{ id: "one", kind: "mcp", enabled: true, tomlBody: 'command = "codex"' }],
+    managementAgents: catalog, connected: [],
+  });
+  const toggle = (agent: string) => nodes.find(n => n.type === "AgentToggle" && n.props.agent === agent)!.props.onToggle();
+  draw();
+  await tick();
+  draw();
+  toggle("claude");
+  draw();
+  assert.equal(calls.length, 0);
+  button("确认停用").onClick();
+  await tick();
+  draw();
+  toggle("claude");
+  await tick();
+  draw();
+  assert.deepEqual(calls.map(call => [call.agent, call.enabled, call.toggleOnly, call.tomlBody]), [
+    ["claude", false, true, 'command = "claude"'],
+    ["claude", true, true, 'command = "claude"'],
+  ]);
+  toggle("opencode");
+  draw();
+  assert.equal(calls.length, 2);
+  button(skillAgentLabel("claude")).onClick();
+  await tick();
+  assert.equal(calls[2].agent, "opencode");
+  assert.equal(calls[2].tomlBody, 'command = "claude"');
+  assert.equal(calls[2].enabled, true);
+});
+
+test("MCP 多目标新增失败后可直接重试，改过草稿仍检查同名冲突", async () => {
+  const calls: string[] = [];
+  const notices: string[] = [];
+  let fail = true;
+  const { render, nodes, button } = fixture(undefined, undefined, (command, args) => {
+    if (command !== "save_agent_mcp") return;
+    calls.push(args.agent);
+    if (args.agent === "opencode" && fail) {
+      fail = false;
+      return { status: "failed", message: "fixture failed" };
+    }
+    return { status: "ok", config: { configPath: args.configPath, entries: [
+      { id: args.id, tomlBody: args.tomlBody, enabled: args.enabled },
+    ] } };
+  });
+  const draw = () => render("McpPage", {
+    entries: [], managementAgents: catalog, connected: [],
+    notify: async (_title: string, message: string) => { notices.push(message); },
+  });
+  const editor = () => nodes.find(n => n.type === "McpEditor")?.props;
+  const save = (body: string) => editor().onSave("new", body, ["claude", "opencode"]);
+  draw();
+  await tick();
+  draw();
+  button("添加服务器").onClick();
+  draw();
+  assert.equal(await save("command = 'one'"), false);
+  draw();
+  assert.equal(editor().results.claude.state, "saved");
+  assert.equal(editor().results.opencode.state, "failed");
+  assert.equal(await save("command = 'changed'"), false);
+  assert.match(notices.at(-1)!, /同名服务器/);
+  assert.deepEqual(calls, ["claude", "opencode"]);
+  draw();
+  assert.equal(await save("command = 'one'"), true);
+  draw();
+  assert.equal(editor(), undefined);
+  assert.deepEqual(calls, ["claude", "opencode", "opencode"]);
+});
+
+test("Codex 开关提交原始表体和独立启停值，新建后同步失败只重试同步", async () => {
+  const { render, nodes, button, writes } = fixture();
+  const body = "command = 'fixture'\n[tools.search]\nenabled = false # keep\n";
+  const options: any[] = [];
+  const entries = [{ id: "one", kind: "mcp", enabled: true, tomlBody: body }];
+  const draw = () => render("McpPage", {
+    entries, managementAgents: catalog, connected: [],
+    onSave: async (_kind: string, id: string, submitted: string, flags: any) => {
+      assert.equal(submitted, body);
+      options.push(flags);
+      if (id === "new" && flags.retrySyncContents === undefined) {
+        entries.push({ id, kind: "mcp", enabled: true, tomlBody: body });
+        flags.onSyncFailed("persisted");
+        return false;
+      }
+      return true;
+    },
+  });
+  draw();
+  await tick();
+  draw();
+  nodes.find(n => n.type === "AgentToggle" && n.props.agent === "codex")!.props.onToggle();
+  await tick();
+  assert.equal(options[0].enabled, false);
+  assert.equal(options[0].toggleOnly, true);
+  draw();
+  button("添加服务器").onClick();
+  draw();
+  const save = () => nodes.find(n => n.type === "McpEditor")!.props.onSave("new", body, ["codex", "claude"]);
+  assert.equal(await save(), false);
+  assert.deepEqual(writes, []);
+  draw();
+  assert.equal(await save(), true);
+  assert.equal(options[2].retrySyncContents, "persisted");
+  assert.deepEqual(writes, ["claude"]);
+});
+
+test("MCP 预览返回时已改输入则失效，晚到的成功、失败及旧确认回调都不能提交", async () => {
+  const pending = new Map<string, { resolve: (value: object) => void; reject: (reason: Error) => void }>();
+  const imported: string[] = [];
+  const { render, nodes, button } = fixture(undefined, undefined, (command, args) => {
+    assert.equal(command, "preview_mcp_servers_json");
+    return new Promise<object>((resolve, reject) => pending.set(args.json, { resolve, reject }));
+  });
+  const draw = () => render("McpImport", { onImport: async (json: string) => { imported.push(json); return true; } });
+  const edit = (value: string) => {
+    nodes.find(n => n.type === "textarea")!.props.onChange({ target: { value } });
+    draw();
+  };
+  const result = (id: string) => ({ status: "ok", entries: [{ id }], warnings: [] });
+  draw();
+  edit("A");
+  button("预览").onClick();
+  draw();
+  edit("B");
+  pending.get("A")!.resolve(result("A"));
+  await tick();
+  draw();
+  assert.ok(button("确认导入").disabled);
+  button("确认导入").onClick();
+  assert.deepEqual(imported, []);
+  button("预览").onClick();
+  draw();
+  edit("C");
+  button("预览").onClick();
+  pending.get("C")!.resolve(result("C"));
+  await tick();
+  pending.get("B")!.reject(new Error("stale"));
+  await tick();
+  draw();
+  assert.ok(!nodes.some(n => n.props.role === "alert"));
+  const confirmC = button("确认导入");
+  assert.ok(!confirmC.disabled);
+  edit("D");
+  edit("C");
+  confirmC.onClick();
+  assert.deepEqual(imported, []);
+  button("预览").onClick();
+  pending.get("C")!.resolve(result("C"));
+  await tick();
+  draw();
+  button("确认导入").onClick();
+  assert.deepEqual(imported, ["C"]);
 });
 
 test("多个目标含本地命令专用 Agent 时，HTTP TOML 会在第一次写入前被拒绝", async () => {

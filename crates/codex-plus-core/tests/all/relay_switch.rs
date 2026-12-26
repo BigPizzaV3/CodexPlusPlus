@@ -143,6 +143,88 @@ base_url = "https://b.example/v1"
 }
 
 #[test]
+fn switch_failure_preserves_writes_made_before_the_lock_and_prior_migration() {
+    use codex_plus_core::codex_sqlite::{
+        peek_pending_thread_model_migration_to, record_pending_thread_model_migration,
+    };
+    use std::time::{Duration, Instant};
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("codex");
+    std::fs::create_dir(&home).unwrap();
+    let mut old = pure_profile("a", "https://a.example/v1", "fixture");
+    old.config_contents.insert_str(0, "model = 'model-a'\n");
+    std::fs::write(home.join("config.toml"), &old.config_contents).unwrap();
+    std::fs::write(home.join("auth.json"), &old.auth_contents).unwrap();
+    let store = SettingsStore::new(temp.path().join("settings.json"));
+    store
+        .save(&BackendSettings {
+            active_relay_id: "a".to_string(),
+            relay_profiles: vec![old.clone()],
+            ..BackendSettings::default()
+        })
+        .unwrap();
+    record_pending_thread_model_migration(&home, "prior", "model-a").unwrap();
+    let pending_path = home.join("codex-plus-pending-thread-model-migration.json");
+    let prior = std::fs::read(&pending_path).unwrap();
+    let mut invalid = pure_profile("b", "https://b.example/v1", "");
+    invalid.config_contents.insert_str(0, "model = 'model-b'\n");
+    invalid.auth_contents = "{}".to_string();
+    let edited_config = format!("# concurrent\n{}", old.config_contents);
+    let edited_auth = r#"{"OPENAI_API_KEY":"fixture","concurrent":true}"#;
+    let next = BackendSettings {
+        active_relay_id: "b".into(),
+        relay_profiles: vec![old, invalid],
+        ..BackendSettings::default()
+    };
+
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(home.join(".codex-plus-config.lock"))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    let observed = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| switch_current_relay_profile(&store, &home, next, "a"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut observed = false;
+        while !worker.is_finished() && Instant::now() < deadline {
+            if store.load().is_ok_and(|settings| settings.active_relay_id == "b") {
+                observed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let config_result = std::fs::write(home.join("config.toml"), &edited_config);
+        let auth_result = std::fs::write(home.join("auth.json"), edited_auth);
+        drop(lock);
+        config_result.unwrap();
+        auth_result.unwrap();
+        let error = worker.join().unwrap().unwrap_err();
+        assert!(
+            error.to_string().contains("未检测到完整 custom provider"),
+            "{error:#}"
+        );
+        observed
+    });
+    assert!(observed);
+    assert_eq!(store.load().unwrap().active_relay_id, "a");
+    assert_eq!(
+        std::fs::read_to_string(home.join("config.toml")).unwrap(),
+        edited_config
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.join("auth.json")).unwrap(),
+        edited_auth
+    );
+    assert_eq!(std::fs::read(pending_path).unwrap(), prior);
+    assert_eq!(
+        peek_pending_thread_model_migration_to(&home).as_deref(),
+        Some("model-a")
+    );
+}
+
+#[test]
 fn switch_backfills_previous_profile_from_live_before_selecting_target() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("codex");

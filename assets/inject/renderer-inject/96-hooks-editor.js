@@ -389,20 +389,25 @@
   }
 
   async function codexPlusHooksEditorConfigWrite(client, edits) {
-    return client.sendRequest("config/batchWrite", {
+    const result = await client.sendRequest("config/batchWrite", {
       edits,
       filePath: null,
       expectedVersion: null,
       reloadUserConfig: true,
     });
+    if (!result || (result.status && !["ok", "okOverridden"].includes(result.status))) {
+      throw new Error(result?.message || "配置重载失败");
+    }
+    return result;
   }
 
   /** hooks/list 的结果按 key 合并（多个 cwd 会重复列出用户层）。 */
   async function codexPlusHooksEditorListHooks(client, cwds) {
     const result = await client.sendRequest("hooks/list", { cwds });
+    if (!Array.isArray(result?.data) || result.status === "failed") throw new Error(result?.message || "读取 hook 列表失败");
     const hooks = new Map();
     const warnings = [];
-    for (const entry of Array.isArray(result?.data) ? result.data : []) {
+    for (const entry of result.data) {
       for (const hook of Array.isArray(entry?.hooks) ? entry.hooks : []) {
         if (hook?.key && !hooks.has(hook.key)) hooks.set(hook.key, hook);
       }
@@ -500,6 +505,7 @@
 
   async function codexPlusHooksEditorReadState(client) {
     const result = await client.sendRequest("config/read", {});
+    if (!result?.config || result.status === "failed") throw new Error(result?.message || "读取 hook 配置失败");
     const state = result?.config?.hooks?.state;
     return state && typeof state === "object" ? state : {};
   }
@@ -708,6 +714,7 @@
       origins: new Map(),
       touched: new Set(),
       dirty: false,
+      pendingApply: null,
       listed: new Map(),
       warnings: [],
       reportedHomeMismatch: "",
@@ -789,10 +796,13 @@
     };
 
     const confirmDiscard = async () => {
-      if (!state.dirty) return true;
+      if (state.busy) return false;
+      if (!state.dirty && !state.pendingApply) return true;
       const answer = await ctx.ask({
         title: "放弃未保存的修改？",
-        message: `${state.file?.path || "当前文件"} 有未保存的修改。`,
+        message: state.pendingApply
+          ? "文件已经写入。放弃后会丢弃后续编辑，并停止重试尚未完成的配置更新。"
+          : `${state.file?.path || "当前文件"} 有未保存的修改。`,
         options: [{ value: "discard", label: "放弃修改" }],
       });
       return answer?.value === "discard";
@@ -805,6 +815,7 @@
       state.testing = null;
       state.touched = new Set();
       state.dirty = false;
+      state.pendingApply = null;
       state.rawText = state.file?.text || "";
       const parsed = state.file && !state.file.error ? codexPlusHooksEditorParse(state.file.text) : { doc: null, error: state.file?.error || "" };
       state.doc = parsed.doc;
@@ -848,18 +859,24 @@
       state.hookState = hookState;
     };
 
-    const load = async ({ keepIndex = true } = {}) => {
+    const load = async ({ keepIndex = true, roots = state.extraRoots, selectRoot = "" } = {}) => {
       if (!(await confirmDiscard())) return;
       state.busy = true;
       setStatus("正在读取…");
       try {
-        const result = await codexPlusHooksEditorBackend("/hooks/files", { roots: state.extraRoots });
+        const result = await codexPlusHooksEditorBackend("/hooks/files", { roots });
+        if (roots !== state.extraRoots) {
+          state.extraRoots = roots;
+          codexPlusHooksEditorSaveRoots(roots);
+        }
         const previous = state.file?.path;
         state.files = Array.isArray(result.files) ? result.files : [];
         state.codexHome = result.codexHome || "";
         state.configDefinesHooks = result.configDefinesHooks === true;
         const index = keepIndex ? Math.max(0, state.files.findIndex((file) => file.path === previous)) : 0;
-        openFile(index);
+        const selected = selectRoot ? state.files.findIndex((file) => file.root === selectRoot) : -1;
+        openFile(selected >= 0 ? selected : index);
+        if (selectRoot && rootInput.value.trim() === selectRoot) rootInput.value = "";
         const client = await codexPlusAppServerClient("local");
         await refreshListed(client);
         const skipped = Array.isArray(result.skipped) ? result.skipped : [];
@@ -873,85 +890,103 @@
     };
 
     const addRoot = async () => {
+      if (state.busy) return;
       const value = rootInput.value.trim();
       if (!value) return;
-      if (!state.extraRoots.includes(value)) state.extraRoots.push(value);
-      codexPlusHooksEditorSaveRoots(state.extraRoots);
-      rootInput.value = "";
-      await load();
-      const index = state.files.findIndex((file) => file.root === value);
-      if (index >= 0) {
-        openFile(index);
-        draw();
-      }
+      await load({ roots: [...new Set([...state.extraRoots, value])], selectRoot: value });
     };
 
     const removeRoot = async (target) => {
       if (state.busy) return;
-      if (!(await confirmDiscard())) return;
-      state.extraRoots = state.extraRoots.filter((item) => item !== target);
-      codexPlusHooksEditorSaveRoots(state.extraRoots);
-      await load({ keepIndex: state.file?.root !== target });
+      const roots = state.extraRoots.filter((item) => item !== target);
+      await load({ keepIndex: state.file?.root !== target, roots });
+    };
+
+    const draftText = () => state.doc ? codexPlusHooksEditorSerialize(state.doc) : state.rawText;
+
+    const writeDraft = async (client, text) => {
+      const hookState = state.doc ? await codexPlusHooksEditorReadState(client) : {};
+      if (text !== draftText()) throw new Error("内容又有修改，请再次保存");
+      const edits = state.doc
+        ? codexPlusHooksEditorMigrationEdits({ doc: state.doc, origins: state.origins, prefix: keyPrefix(), state: hookState })
+        : [];
+      const origins = codexPlusHooksEditorOrigins(state.doc);
+      const touchedPositions = [...origins].filter(([handler]) => state.touched.has(handler)).map(([, position]) => position);
+      const written = await codexPlusHooksEditorBackend("/hooks/file/write", {
+        scope: state.file.scope, root: state.file.root, text, expectedVersion: state.file.version || "",
+      });
+      // 文件提交已生效。后面的配置操作失败也要保留新版本，以及这次算好的位置映射。
+      state.file = { ...state.file, text, version: written.version, exists: true };
+      state.files[state.fileIndex] = state.file;
+      state.origins = origins;
+      state.dirty = draftText() !== text;
+      if (!state.dirty) state.touched.clear();
+      state.pendingApply = { edits, touchedPositions, reloaded: false, trusted: 0 };
+    };
+
+    const applyWrittenFile = async (client) => {
+      const pending = state.pendingApply;
+      if (!pending.reloaded) {
+        // edits 为空也要发，靠它触发 app-server 重读。
+        await codexPlusHooksEditorConfigWrite(client, pending.edits);
+        pending.reloaded = true;
+      }
+      await refreshListed(client);
+      if (state.trustOnSave && !pending.trusted && pending.touchedPositions.length) {
+        const trustEdits = [];
+        for (const position of pending.touchedPositions) {
+          const hook = state.listed.get(codexPlusHooksEditorKey(keyPrefix(), position));
+          if (hook?.currentHash && hook.trustStatus !== "trusted" && hook.trustStatus !== "managed") {
+            trustEdits.push({
+              keyPath: `hooks.state.${JSON.stringify(hook.key)}.trusted_hash`,
+              value: hook.currentHash,
+              mergeStrategy: "upsert",
+            });
+          }
+        }
+        if (trustEdits.length) {
+          await codexPlusHooksEditorConfigWrite(client, trustEdits);
+          pending.trusted = trustEdits.length;
+          await refreshListed(client);
+        }
+      }
+      state.pendingApply = null;
+      if (!state.dirty) openFile(state.fileIndex);
+      return pending;
     };
 
     const save = async () => {
-      if (!state.file || state.busy) return;
+      if (!state.file || state.busy || (!state.dirty && !state.pendingApply)) return;
+      const text = state.dirty ? draftText() : null;
       state.busy = true;
       draw();
       setStatus("正在保存…");
       try {
-        let text;
-        let edits = [];
         const client = await codexPlusAppServerClient("local");
-        if (state.doc) {
-          text = codexPlusHooksEditorSerialize(state.doc);
-          const hookState = await codexPlusHooksEditorReadState(client);
-          edits = codexPlusHooksEditorMigrationEdits({ doc: state.doc, origins: state.origins, prefix: keyPrefix(), state: hookState });
-        } else {
-          text = state.rawText;
-        }
-        const written = await codexPlusHooksEditorBackend("/hooks/file/write", {
-          scope: state.file.scope,
-          root: state.file.root,
-          text,
-          expectedVersion: state.file.version || "",
-        });
-        // 先把开关记录搬到新位置，再让 app-server 重读 hooks（edits 为空也要发，靠它触发重读）。
-        await codexPlusHooksEditorConfigWrite(client, edits);
-        const touchedPositions = state.doc
-          ? codexPlusHooksEditorRows(state.doc).filter((row) => state.touched.has(row.handler)).map((row) => row.position)
-          : [];
-        state.file = { ...state.file, text, version: written.version, exists: true };
-        state.files[state.fileIndex] = state.file;
-        openFile(state.fileIndex);
-        await refreshListed(client);
-        let trusted = 0;
-        if (state.trustOnSave && touchedPositions.length) {
-          const trustEdits = [];
-          for (const position of touchedPositions) {
-            const hook = state.listed.get(codexPlusHooksEditorKey(keyPrefix(), position));
-            if (hook?.currentHash && hook.trustStatus !== "trusted" && hook.trustStatus !== "managed") {
-              trustEdits.push({
-                keyPath: `hooks.state.${JSON.stringify(hook.key)}.trusted_hash`,
-                value: hook.currentHash,
-                mergeStrategy: "upsert",
-              });
-            }
+        let applied;
+        if (state.pendingApply) {
+          // 重试前确认位置仍属于上次写入的文件，避免把开关或信任搬到其他窗口写入的 hook。
+          const result = await codexPlusHooksEditorBackend("/hooks/files", { roots: state.extraRoots });
+          const current = result.files?.find((file) => file.path === state.file.path);
+          if (!current || current.error || current.version !== state.file.version) {
+            throw new Error("文件已在别处被修改，请重新读取");
           }
-          if (trustEdits.length) {
-            await codexPlusHooksEditorConfigWrite(client, trustEdits);
-            trusted = trustEdits.length;
-            await refreshListed(client);
-          }
+          applied = await applyWrittenFile(client);
         }
+        if (text !== null) {
+          await writeDraft(client, text);
+          applied = await applyWrittenFile(client);
+        }
+        const { edits, trusted } = applied;
         const loaded = state.file.scope === "user" || state.file.trusted;
         setStatus(
-          `已保存 ${written.path}${edits.length ? `，搬迁了 ${edits.length} 条开关记录` : ""}${trusted ? `，信任了 ${trusted} 条 hook` : ""}。`
+          `已保存 ${state.file.path}${edits.length ? `，搬迁了 ${edits.length} 条开关记录` : ""}${trusted ? `，信任了 ${trusted} 条 hook` : ""}。`
             + (loaded ? "新会话立即生效，已打开的会话下一轮生效。" : "这个项目还没被 Codex 信任，hooks 不会加载。"),
           loaded ? "ok" : "warn",
         );
       } catch (error) {
-        setStatus(`保存失败：${error?.message || error}`, "error");
+        const message = state.pendingApply ? "文件已保存，配置更新未完成。可点“保存”重试" : "保存失败";
+        setStatus(`${message}：${error?.message || error}`, "error");
       } finally {
         state.busy = false;
         draw();
@@ -1194,13 +1229,13 @@
       const actions = el(
         "div",
         { className: "che-actions" },
-        hook && (hook.trustStatus === "untrusted" || hook.trustStatus === "modified") && !state.dirty
+        hook && (hook.trustStatus === "untrusted" || hook.trustStatus === "modified") && !state.dirty && !state.pendingApply
           ? el("button", { type: "button", text: "信任", disabled: state.busy, onclick: () => void trustHook(hook) })
           : null,
         row.editable ? el("button", { type: "button", text: "试运行", disabled: state.busy, onclick: () => { state.testing = row.handler; state.editing = null; draw(); } }) : null,
         row.editable ? el("button", { type: "button", text: "编辑", disabled: state.busy, onclick: () => { state.editing = row.handler; state.testing = null; draw(); } }) : null,
         el("button", { type: "button", className: "che-danger", text: "删除", disabled: state.busy, onclick: () => void removeRow(row) }),
-        enableSwitch(hook, state.dirty ? "先保存或放弃修改，再切换开关" : ""),
+        enableSwitch(hook, state.dirty || state.pendingApply ? "先保存或放弃修改，再切换开关" : ""),
       );
       const view = el(
         "div",
@@ -1367,7 +1402,7 @@
       const trustBox = el("input", { type: "checkbox", checked: state.trustOnSave, onchange: (event) => { state.trustOnSave = event.target.checked; } });
       const saveBar = el(
         "div",
-        { className: "che-toolbar", hidden: !state.dirty },
+        { className: "che-toolbar", hidden: !state.dirty && !state.pendingApply },
         el("button", { type: "button", className: "che-primary", text: "保存", disabled: state.busy, onclick: () => void save() }),
         el("button", {
           type: "button",

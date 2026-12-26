@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import vm from "node:vm";
 
 const root = path.resolve(import.meta.dirname, "../../..");
 const read = (relative: string) => readFileSync(path.join(root, relative), "utf8");
@@ -24,6 +25,229 @@ function literal(source: string, pattern: RegExp, label: string): string {
   assert.ok(match, `找不到${label}`);
   return match[1];
 }
+
+const nextTick = () => new Promise<void>(resolve => setImmediate(resolve));
+
+function recordingFixture() {
+  const timers = new Map<number, { delay: number; fn: () => void }>();
+  let timer = 0;
+  let request = "";
+  const writes: string[] = [];
+  const copies: string[] = [];
+  const permissions: Array<(stream: unknown) => void> = [];
+  const recorders: Recorder[] = [];
+  class Recorder {
+    static isTypeSupported() { return true; }
+    static fail = false;
+    active = false;
+    listeners: Record<string, (event?: object) => void> = {};
+    constructor() { recorders.push(this); }
+    addEventListener(name: string, handler: () => void) { this.listeners[name] = handler; }
+    start() {
+      if (Recorder.fail) throw new Error("start failed");
+      this.active = true;
+    }
+    stop() {
+      this.active = false;
+      this.listeners.dataavailable?.({ data: new Blob(["fixture"]) });
+      this.listeners.stop?.();
+    }
+  }
+  class Notice {
+    children: Notice[] = [];
+    listeners: Record<string, () => void> = {};
+    style = {};
+    selected = false;
+    select() { this.selected = true; }
+    setAttribute() {}
+    remove() {}
+    append(...children: Notice[]) { this.children.push(...children); }
+    replaceChild(field: Notice, button: Notice) { this.children[this.children.indexOf(button)] = field; }
+    addEventListener(event: string, fn: () => void) { this.listeners[event] = fn; }
+  }
+  let current: ReturnType<typeof editor>;
+  const document = {
+    querySelectorAll: () => [current], activeElement: null as unknown,
+    execCommand(_method: string, _ui: boolean, text: string) { writes.push(text); return true; },
+    addEventListener() {}, createElement: () => new Notice(), body: { appendChild() {} },
+  };
+  function editor(id: string) {
+    return {
+      isConnected: true,
+      getBoundingClientRect: () => ({ width: 500, height: 30 }),
+      closest: (selector: string) => selector.includes("data-conversation-id") && id ? { dataset: { conversationId: id } } : null,
+      focus() { document.activeElement = this; },
+    };
+  }
+  const context = vm.createContext({
+    window: {
+      __claudeCnDictationCall(payload: string) { request = JSON.parse(payload).id; },
+      addEventListener() {},
+    },
+    location: { hostname: "localhost", protocol: "app:", href: "app://localhost/chat/a" },
+    document, Blob, MediaRecorder: Recorder,
+    FileReader: class { result = "fixture"; onload?: () => void; readAsDataURL() { this.onload?.(); } },
+    navigator: {
+      mediaDevices: { getUserMedia: () => new Promise(resolve => permissions.push(resolve)) },
+      clipboard: { writeText: async (text: string) => { copies.push(text); } },
+    },
+    setInterval() {},
+    setTimeout(fn: () => void, delay: number) { timers.set(++timer, { delay, fn }); return timer; },
+    clearTimeout: (id: number) => timers.delete(id),
+  });
+  const source = page.replace("return 'ok';", "window.fixture = { state, callHost, onButtonClick, cancelRecording }; return 'ok';");
+  assert.equal(vm.runInContext(source, context), "ok");
+  timers.clear();
+  const { state, callHost, onButtonClick, cancelRecording } = context.window.fixture;
+  const mount = (id: string) => {
+    if (current) current.isConnected = false;
+    current = editor(id);
+    state.editor = current;
+  };
+  mount("A");
+  return {
+    state, context, permissions, recorders, writes, copies, timers, Recorder,
+    callHost, click: onButtonClick, cancel: cancelRecording, mount,
+    grant() {
+      const track = { stopped: 0, stop() { this.stopped++; } };
+      permissions.shift()!({ getTracks: () => [track] });
+      return track;
+    },
+    deliver() {
+      assert.ok(request);
+      context.window.__claudeCnDictationDeliver(request, { ok: true, text: "文本 A" });
+    },
+    fire(delay: number) {
+      const entry = [...timers].find(([, task]) => task.delay === delay);
+      if (!entry) return false;
+      timers.delete(entry[0]);
+      entry[1].fn();
+      return true;
+    },
+  };
+}
+
+test("权限未返回时连点只录一次，停止时立即锁定状态并释放轨道", async () => {
+  const f = recordingFixture();
+  f.click();
+  f.click();
+  assert.equal(f.state.phase, "requesting");
+  assert.equal(f.permissions.length, 1);
+  const track = f.grant();
+  await nextTick();
+  assert.equal(f.recorders.length, 1);
+  assert.equal(f.recorders[0].active, true);
+  f.click();
+  f.click();
+  assert.equal(f.state.phase, "transcribing");
+  await nextTick();
+  f.deliver();
+  await nextTick();
+  assert.equal(track.stopped, 1);
+  assert.equal(f.recorders[0].active, false);
+  assert.equal(f.state.phase, "idle");
+  assert.deepEqual(f.writes, ["文本 A"]);
+  assert.equal(f.timers.size, 0);
+});
+
+test("录音取消后迟到的流与启动失败的流均被释放", async () => {
+  const f = recordingFixture();
+  f.click();
+  f.cancel();
+  f.click();
+  const stale = f.grant();
+  await nextTick();
+  assert.equal(stale.stopped, 1);
+  assert.equal(f.state.phase, "requesting");
+  f.Recorder.fail = true;
+  const failed = f.grant();
+  await nextTick();
+  assert.equal(failed.stopped, 1);
+  assert.equal(f.state.phase, "idle");
+  assert.equal(f.state.stream, null);
+  assert.equal(f.state.recorder, null);
+});
+
+test("回投时只重绑同一会话，换会话或无法确认时结果可手动复制", async () => {
+  for (const change of ["same", "route", "marker", "unknown"]) {
+    const f = recordingFixture();
+    if (change === "unknown") f.mount("");
+    f.click();
+    f.grant();
+    await nextTick();
+    f.click();
+    await nextTick();
+    if (change === "route") f.context.location.href = "app://localhost/chat/b";
+    if (change === "marker") f.mount("B");
+    if (change === "unknown") f.mount("");
+    if (change === "same") f.mount("A");
+    f.deliver();
+    await nextTick();
+    assert.equal(f.state.phase, "idle");
+    assert.deepEqual(f.writes, change === "same" ? ["文本 A"] : []);
+    assert.deepEqual(f.copies, []);
+    if (change !== "same") {
+      await f.state.notice.children[0].listeners.click();
+      assert.deepEqual(f.copies, ["文本 A"]);
+    }
+  }
+});
+
+test("桥接缺失最多重试 20 次，总超时覆盖等待 binding 的时间", async () => {
+  for (const deadline of [false, true]) {
+    const f = recordingFixture();
+    delete f.context.window.__claudeCnDictationCall;
+    const pending = f.callHost({ action: "transcribe" });
+    if (deadline) {
+      assert.ok(f.fire(180000));
+    } else {
+      for (let i = 0; i < 20; i++) assert.ok(f.fire(150));
+      assert.equal(f.fire(150), false);
+    }
+    await assert.rejects(pending, deadline ? /没有响应/ : /未就绪/);
+    assert.equal(Object.keys(f.state.pending).length, 0);
+    assert.equal(f.timers.size, 0);
+  }
+});
+
+test("回投前桥接超时或取消后，迟到结果也不会写入输入框", async () => {
+  for (const cancel of [false, true]) {
+    const f = recordingFixture();
+    f.click();
+    f.grant();
+    await nextTick();
+    f.click();
+    await nextTick();
+    if (cancel) f.cancel();
+    else assert.ok(f.fire(180000));
+    await nextTick();
+    f.deliver();
+    await nextTick();
+    assert.equal(f.state.phase, "idle");
+    assert.equal(Object.keys(f.state.pending).length, 0);
+    assert.equal(f.fire(180000), false);
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+test("剪贴板不可用时，切换会话后主动取回的结果可手动选中复制", async () => {
+  const f = recordingFixture();
+  f.click();
+  f.grant();
+  await nextTick();
+  f.click();
+  await nextTick();
+  f.mount("B");
+  f.deliver();
+  await nextTick();
+  delete f.context.navigator.clipboard;
+  await f.state.notice.children[0].listeners.click();
+  const field = f.state.notice.children[0];
+  assert.equal(field.readOnly, true);
+  assert.equal(field.value, "文本 A");
+  assert.equal(field.selected, true);
+  assert.deepEqual(f.writes, []);
+});
 
 test("页面脚本调用的 binding 名与主进程注册的一致", () => {
   const binding = literal(hook, /const BINDING = '([^']+)'/, "hook.js 的 BINDING");

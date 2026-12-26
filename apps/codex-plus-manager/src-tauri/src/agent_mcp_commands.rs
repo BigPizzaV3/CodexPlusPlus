@@ -72,7 +72,7 @@ pub async fn load_agent_mcp(agent: String) -> Result<CommandResult<AgentMcpPaylo
     })
 }
 
-/// 写入（`toml_body` 有值）或移除（为空）一条 MCP 服务器；写前自动备份。
+/// 写入或移除一条 MCP 服务器。单独切换启停时由后端直接修改该 Agent 的原生条目。
 #[tauri::command]
 pub async fn save_agent_mcp(
     window: tauri::WebviewWindow,
@@ -80,6 +80,8 @@ pub async fn save_agent_mcp(
     id: String,
     toml_body: Option<String>,
     config_path: String,
+    enabled: Option<bool>,
+    toggle_only: Option<bool>,
 ) -> Result<CommandResult<AgentMcpPayload>, String> {
     if window.label() != crate::MAIN_WINDOW_LABEL {
         return Err("请从管理器主窗口操作。".into());
@@ -93,7 +95,18 @@ pub async fn save_agent_mcp(
             path == std::path::Path::new(&config_path),
             "配置位置已更改，请刷新后重试。"
         );
-        let backup = agent_mcp::save_at(agent, &path, &id, toml_body.as_deref())?;
+        let backup = if toggle_only == Some(true) {
+            let enabled = enabled.ok_or_else(|| anyhow::anyhow!("缺少 MCP 启停状态"))?;
+            agent_mcp::set_enabled_at(agent, &path, &id, enabled)?
+        } else {
+            let body = match (toml_body, enabled) {
+                (Some(body), Some(enabled)) => Some(
+                    codex_plus_core::mcp_config::set_mcp_body_enabled(&body, enabled)?,
+                ),
+                (body, _) => body,
+            };
+            agent_mcp::save_at(agent, &path, &id, body.as_deref())?
+        };
         let config = agent_mcp::load_at(agent, &path)?;
         Ok::<_, anyhow::Error>((name, backup, config))
     })
@@ -101,7 +114,9 @@ pub async fn save_agent_mcp(
     .map_err(|e| e.to_string())?;
     Ok(match result {
         Ok((name, backup, config)) => {
-            let message = if writing {
+            let message = if toggle_only == Some(true) && enabled == Some(false) {
+                format!("已在 {name} 停用 {server}。")
+            } else if writing || toggle_only == Some(true) {
                 format!("已把 {server} 写入 {name}。")
             } else {
                 format!("已从 {name} 移除 {server}。")

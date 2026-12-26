@@ -15,6 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 
+use crate::protocol_proxy::sse_framing::{append_utf8_safe, take_sse_block};
 use crate::request_log::RequestUsage;
 
 #[derive(Debug, Clone, Default)]
@@ -228,6 +229,10 @@ impl ResponsesSseToChatSse {
             }
             "response.completed" | "response.incomplete" => {
                 let response = event.get("response").cloned().unwrap_or(Value::Null);
+                if let Some(message) = response_failure(&response) {
+                    self.fail_into(output, "server_error", None, &message);
+                    return;
+                }
                 // 有的上游只在终止事件里给完整 output：补发还没处理过的项。
                 if let Some(items) = response.get("output").and_then(Value::as_array) {
                     for (index, item) in items.iter().enumerate() {
@@ -413,7 +418,7 @@ impl ResponsesSseToChatSse {
 
     fn finish_message(&mut self, response: &Value, output: &mut String) {
         let usage = responses_usage(response.get("usage"));
-        self.usage = Some(usage.request_usage());
+        self.usage = Some(usage.request_usage(response));
         let reason = finish_reason(response, self.next_tool_index > 0);
         self.ensure_started(output);
         let chunk = self.chunk(json!({}), Some(reason));
@@ -465,6 +470,9 @@ fn finish_reason(response: &Value, has_tool_calls: bool) -> &'static str {
 
 /// 非流式：Responses JSON → `chat.completion`。
 pub fn responses_json_to_chat(response: &Value, model: &str) -> Value {
+    if let Some(message) = response_failure(response) {
+        return chat_error_body(502, &message);
+    }
     let mut text = String::new();
     let mut refusal = String::new();
     let mut reasoning = Vec::new();
@@ -700,20 +708,7 @@ pub(crate) struct ResponsesSseReader {
 
 impl ResponsesSseReader {
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<(String, Value)> {
-        let mut data = std::mem::take(&mut self.utf8_remainder);
-        data.extend_from_slice(bytes);
-        let text = match std::str::from_utf8(&data) {
-            Ok(text) => text.to_string(),
-            // 只有结尾那个字符还没收完（error_len 为 None）才留到下一块；中间夹着坏字节时按替换字符处理，
-            // 不然之后每一块都在第 0 个字节解码失败，整个流就卡住不再输出。
-            Err(error) if error.error_len().is_none() => {
-                let valid = error.valid_up_to();
-                self.utf8_remainder = data[valid..].to_vec();
-                String::from_utf8_lossy(&data[..valid]).to_string()
-            }
-            Err(_) => String::from_utf8_lossy(&data).to_string(),
-        };
-        self.buffer.push_str(&text);
+        append_utf8_safe(&mut self.buffer, &mut self.utf8_remainder, bytes);
         let mut events = Vec::new();
         while let Some(block) = take_sse_block(&mut self.buffer) {
             events.extend(parse_sse_block(&block));
@@ -757,25 +752,6 @@ fn parse_sse_block(block: &str) -> Option<(String, Value)> {
         .or(event_name)
         .unwrap_or_default();
     Some((kind, event))
-}
-
-fn take_sse_block(buffer: &mut String) -> Option<String> {
-    let lf = buffer.find("\n\n").map(|index| (index, 2));
-    let crlf = buffer.find("\r\n\r\n").map(|index| (index, 4));
-    let (index, delimiter) = match (lf, crlf) {
-        (Some(left), Some(right)) => {
-            if left.0 <= right.0 {
-                left
-            } else {
-                right
-            }
-        }
-        (Some(value), None) | (None, Some(value)) => value,
-        (None, None) => return None,
-    };
-    let block = buffer[..index].to_string();
-    buffer.drain(..index + delimiter);
-    Some(block)
 }
 
 /// 流式事件所属 item 的标识：优先 item_id，其次 item.id，再次 output_index。
@@ -878,6 +854,24 @@ pub(crate) fn incomplete_reason(response: &Value) -> Option<&str> {
     )
 }
 
+/// HTTP 200 和 response.completed 都可能携带失败对象，先检查业务终态再构造客户端答复。
+pub(crate) fn response_failure(response: &Value) -> Option<String> {
+    if !matches!(
+        response["status"].as_str(),
+        Some("failed" | "cancelled" | "canceled")
+    ) && !matches!(response["type"].as_str(), Some("response.failed" | "error"))
+        && response["error"].is_null()
+    {
+        return None;
+    }
+    let (message, code) = upstream_failure(response);
+    Some(if code.is_empty() {
+        message
+    } else {
+        format!("{code}: {message}")
+    })
+}
+
 /// 失败事件的（消息，小写错误码）。
 pub(crate) fn upstream_failure(event: &Value) -> (String, String) {
     let message = event
@@ -885,6 +879,8 @@ pub(crate) fn upstream_failure(event: &Value) -> (String, String) {
         .or_else(|| event.pointer("/error/message"))
         .or_else(|| event.get("message"))
         .and_then(Value::as_str)
+        .or_else(|| event.pointer("/response/error").and_then(Value::as_str))
+        .or_else(|| event.get("error").and_then(Value::as_str))
         .unwrap_or("上游返回失败")
         .to_string();
     let code = event
@@ -904,6 +900,7 @@ pub(crate) fn upstream_failure(event: &Value) -> (String, String) {
 pub(crate) struct ResponsesUsage {
     pub(crate) input_tokens: u64,
     pub(crate) cached_tokens: u64,
+    pub(crate) cache_creation_tokens: u64,
     pub(crate) cached_tokens_known: bool,
     pub(crate) output_tokens: u64,
     pub(crate) reasoning_tokens: u64,
@@ -916,14 +913,27 @@ pub(crate) fn responses_usage(usage: Option<&Value>) -> ResponsesUsage {
             .and_then(|usage| usage.pointer(pointer))
             .and_then(Value::as_u64)
     };
-    let input_tokens = number("/input_tokens").unwrap_or(0);
+    let raw_input = number("/input_tokens").unwrap_or(0);
     let output_tokens = number("/output_tokens").unwrap_or(0);
-    let cached_tokens = number("/input_tokens_details/cached_tokens").unwrap_or(0);
-    let total_tokens = number("/total_tokens")
-        .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
+    let cache_read = number("/cache_read_input_tokens");
+    let cached = cache_read.or_else(|| number("/input_tokens_details/cached_tokens"));
+    let cached_tokens = cached.unwrap_or(0);
+    let cache_creation_tokens = usage
+        .and_then(crate::request_log::cache_creation_tokens)
+        .unwrap_or(0);
+    let total = number("/total_tokens");
+    // Anthropic 的 input_tokens 只含普通输入，读、写分别计入总输入一次。
+    let input_tokens = raw_input
+        .saturating_add(cache_read.unwrap_or(0))
+        .saturating_add(cache_creation_tokens);
     // Chat → Responses 的中间格式把缓存单列；只有总量精确对得上时才补回，原生 Responses 已含缓存。
-    let input_tokens = if cached_tokens > 0
-        && input_tokens.checked_add(cached_tokens).and_then(|n| n.checked_add(output_tokens)) == Some(total_tokens)
+    let input_tokens = if cache_read.is_none()
+        && cached_tokens > 0
+        && total.is_some()
+        && input_tokens
+            .checked_add(cached_tokens)
+            .and_then(|n| n.checked_add(output_tokens))
+            == total
     {
         input_tokens + cached_tokens
     } else {
@@ -932,23 +942,24 @@ pub(crate) fn responses_usage(usage: Option<&Value>) -> ResponsesUsage {
     ResponsesUsage {
         input_tokens,
         cached_tokens,
-        cached_tokens_known: number("/input_tokens_details/cached_tokens").is_some(),
+        cache_creation_tokens,
+        cached_tokens_known: cached.is_some(),
         output_tokens,
         reasoning_tokens: number("/output_tokens_details/reasoning_tokens").unwrap_or(0),
-        total_tokens,
+        total_tokens: total.unwrap_or_else(|| input_tokens.saturating_add(output_tokens)),
     }
 }
 
 impl ResponsesUsage {
     /// 请求日志用的 usage：与 Anthropic 那边一致，input 含缓存命中。
-    pub(crate) fn request_usage(&self) -> RequestUsage {
+    pub(crate) fn request_usage(&self, response: &Value) -> RequestUsage {
         RequestUsage {
             input_tokens: self.input_tokens,
             output_tokens: self.output_tokens,
             cached_tokens: self.cached_tokens,
             cached_tokens_known: self.cached_tokens_known,
             reasoning_tokens: self.reasoning_tokens,
-            service_tier: None,
+            service_tier: crate::request_log::response_service_tier(response).map(str::to_string),
         }
     }
 
@@ -974,7 +985,7 @@ mod tests {
             (json!({}), false),
             (json!({"input_tokens_details": {"cached_tokens": 0}}), true),
         ] {
-            let usage = responses_usage(Some(&details)).request_usage();
+            let usage = responses_usage(Some(&details)).request_usage(&Value::Null);
             assert_eq!(usage.cached_tokens, 0);
             assert_eq!(usage.cached_tokens_known, known);
         }

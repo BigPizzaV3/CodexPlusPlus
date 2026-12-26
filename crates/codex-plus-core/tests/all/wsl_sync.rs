@@ -367,6 +367,57 @@ trusted_hash = "abc"
 }
 
 #[test]
+fn missing_required_catalog_keeps_the_wsl_config_until_a_retry_can_copy_it() {
+    let windows = tempfile::tempdir().unwrap();
+    let wsl = tempfile::tempdir().unwrap();
+    let windows_home = windows.path().join(".codex");
+    let target = WslCodexTarget {
+        distro: "Ubuntu".to_string(),
+        linux_home: "/home/me/.codex".to_string(),
+        write_root: wsl.path().join(".codex"),
+    };
+    let previous = "model_catalog_json = \"/home/me/.codex/old.json\"\n";
+    let config = target.write_root.join("config.toml");
+    write(&config, previous);
+    write(&windows_home.join("config.toml"), &windows_side_config(&windows_home));
+    assert!(sync_codex_home_to_wsl(&windows_home, &target, &gateway_network()).is_err());
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), previous);
+
+    let catalog = "model-catalogs/relay.json";
+    write(&windows_home.join(catalog), r#"{"models":[]}"#);
+    sync_codex_home_to_wsl(&windows_home, &target, &gateway_network()).unwrap();
+    let updated: toml::Value = toml::from_str(&std::fs::read_to_string(config).unwrap()).unwrap();
+    assert_eq!(updated["model_catalog_json"].as_str(), Some("/home/me/.codex/model-catalogs/relay.json"));
+    assert!(target.write_root.join(catalog).is_file());
+}
+
+#[test]
+fn mounted_catalog_must_exist_in_the_selected_distro_before_publishing() {
+    let windows = tempfile::tempdir().unwrap();
+    let wsl = tempfile::tempdir().unwrap();
+    let target = WslCodexTarget {
+        distro: "Ubuntu".to_string(),
+        linux_home: LINUX_HOME.to_string(),
+        write_root: wsl.path().join("home/me/.codex"),
+    };
+    let config = target.write_root.join("config.toml");
+    let previous = "model_catalog_json = 'old.json'\n";
+    for (source, mounted) in [
+        ("D:/models/test.json", "/mnt/d/models/test.json"),
+        ("/home/me/.codex/native.json", "/home/me/.codex/native.json"),
+    ] {
+        write(&config, previous);
+        write(&windows.path().join("config.toml"), &format!("model_catalog_json = '{source}'\n"));
+        assert!(sync_codex_home_to_wsl(windows.path(), &target, &gateway_network()).is_err());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), previous);
+        write(&wsl.path().join(mounted.trim_start_matches('/')), r#"{"models":[]}"#);
+        sync_codex_home_to_wsl(windows.path(), &target, &gateway_network()).unwrap();
+        let updated: toml::Value = toml::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(updated["model_catalog_json"].as_str(), Some(mounted));
+    }
+}
+
+#[test]
 fn sync_writes_wsl_home_and_is_idempotent() {
     let windows = tempfile::tempdir().unwrap();
     let wsl_root = tempfile::tempdir().unwrap();

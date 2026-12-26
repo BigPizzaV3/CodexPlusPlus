@@ -366,6 +366,60 @@ async fn listing_is_cached_and_falls_back_when_github_fails() {
     assert!(off["entries"].as_array().unwrap().is_empty());
 }
 
+#[test]
+fn failed_install_record_preserves_package_switches_and_staging_for_retry() {
+    use std::fs;
+    let root = tempdir().unwrap();
+    let store = CommunityStore::new(root.path());
+    let manager = manager(root.path());
+    let record = root.path().join("extension_community.json");
+    let stage = |token: &str, version: &str, digest: Option<&str>| {
+        let staging = root.path().join(".extension_staging").join(token);
+        let candidate = staging.join("user/demo");
+        fs::create_dir_all(&candidate).unwrap();
+        fs::write(candidate.join("codexpp.json"), json!({
+            "id": "demo", "version": version, "renderer": "renderer.js"
+        }).to_string()).unwrap();
+        fs::write(candidate.join("renderer.js"), format!("// {version}")).unwrap();
+        fs::write(staging.join("prepare.json"), json!({
+            "id": "demo", "repo": "alice/demo", "version": version, "localDigest": digest
+        }).to_string()).unwrap();
+        candidate
+    };
+    let first = stage("first", "1.0.0", None);
+    fs::create_dir(&record).unwrap();
+    assert!(store.install(&manager, "first", true, false).is_err());
+    assert!(!manager.user_dir().join("demo").exists());
+    assert!(!manager.config_path().exists());
+    assert!(first.join("renderer.js").is_file());
+    fs::remove_dir(&record).unwrap();
+    store.install(&manager, "first", false, false).unwrap();
+    assert_eq!(manager.load_config().scripts.get("user:demo"), Some(&false));
+
+    #[cfg(unix)]
+    {
+        let installed = store.load_state();
+        let update = stage("update", "2.0.0", installed.installs["demo"].package_digest.as_deref());
+        let original = fs::read(manager.config_path()).unwrap();
+        let saved = root.path().join("record-before");
+        fs::rename(&record, &saved).unwrap();
+        // 首次读状态也会命中 NotFound；写入时拒绝覆盖悬空链接，触发开关和目录的回滚。
+        std::os::unix::fs::symlink(root.path().join("missing"), &record).unwrap();
+        assert!(store.install(&manager, "update", true, true).is_err());
+        assert_eq!(fs::read(manager.config_path()).unwrap(), original);
+        let entry = manager.user_dir().join("demo/renderer.js");
+        assert_eq!(fs::read_to_string(&entry).unwrap(), "// 1.0.0");
+        assert_eq!(fs::read_to_string(update.join("renderer.js")).unwrap(), "// 2.0.0");
+        fs::remove_file(&record).unwrap();
+        fs::rename(saved, &record).unwrap();
+        store.install(&manager, "update", true, false).unwrap();
+        assert_eq!(fs::read_to_string(entry).unwrap(), "// 2.0.0");
+        assert_eq!(store.load_state().installs["demo"].version, "2.0.0");
+        assert_eq!(manager.load_config().scripts.get("user:demo"), Some(&true));
+        assert!(!update.exists());
+    }
+}
+
 #[tokio::test]
 async fn installs_release_asset_pinned_to_tag_commit() {
     let root = tempdir().unwrap();

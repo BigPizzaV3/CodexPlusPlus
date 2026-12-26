@@ -104,7 +104,8 @@ fn media_part(part: &Value) -> anyhow::Result<Option<Value>> {
         let data = inline
             .get("data")
             .and_then(Value::as_str)
-            .unwrap_or_default();
+            .filter(|data| !data.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("inlineData 缺少 data"))?;
         let data_url = format!("data:{mime};base64,{data}");
         return Ok(Some(if mime.starts_with("image/") {
             json!({ "type": "input_image", "image_url": data_url })
@@ -128,14 +129,21 @@ fn media_part(part: &Value) -> anyhow::Result<Option<Value>> {
         let mime = field(file, "mimeType", "mime_type")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let Some(uri) = field(file, "fileUri", "file_uri").and_then(Value::as_str) else {
+        let Some(uri) = field(file, "fileUri", "file_uri")
+            .and_then(Value::as_str)
+            .filter(|uri| !uri.trim().is_empty())
+        else {
             bail!("fileData 缺少 fileUri");
         };
-        return Ok(Some(if mime.starts_with("image/") {
+        let mut part = if mime.starts_with("image/") {
             json!({ "type": "input_image", "image_url": uri })
         } else {
             json!({ "type": "input_file", "file_url": uri })
-        }));
+        };
+        if !mime.is_empty() {
+            part["mime_type"] = json!(mime);
+        }
+        return Ok(Some(part));
     }
     Ok(None)
 }
@@ -163,6 +171,33 @@ fn function_output(response: Option<&Value>) -> String {
         Value::String(text) => text.clone(),
         other => other.to_string(),
     }
+}
+
+fn function_response_output(response: &Value) -> anyhow::Result<Value> {
+    let text = function_output(response.get("response"));
+    let Some(parts) = response.get("parts") else {
+        return Ok(Value::String(text));
+    };
+    let parts = parts
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("functionResponse.parts 必须为数组"))?;
+    if parts.is_empty() {
+        return Ok(Value::String(text));
+    }
+    let mut output = Vec::new();
+    if !text.is_empty() {
+        output.push(json!({"type":"input_text", "text":text}));
+    }
+    for part in parts {
+        if let Some(media) = media_part(part)? {
+            output.push(media);
+        } else if let Some(text) = part.get("text").and_then(Value::as_str) {
+            output.push(json!({"type":"input_text", "text":text}));
+        } else {
+            bail!("无法转换 functionResponse.parts 中的内容");
+        }
+    }
+    Ok(Value::Array(output))
 }
 
 /// 函数调用与回答的配对状态（见模块文档）。
@@ -279,7 +314,7 @@ fn convert_content(
             outputs.push(json!({
                 "type": "function_call_output",
                 "call_id": call_id,
-                "output": function_output(response.get("response"))
+                "output": function_response_output(response)?
             }));
             continue;
         }
@@ -416,25 +451,58 @@ fn convert_tools(tools: &[Value]) -> Vec<Value> {
     converted
 }
 
-fn convert_tool_choice(config: &Value) -> Option<Value> {
-    let calling = field(config, "functionCallingConfig", "function_calling_config")?;
-    let allowed = field(calling, "allowedFunctionNames", "allowed_function_names")
-        .and_then(Value::as_array)
-        .map(|names| names.iter().filter_map(Value::as_str).collect::<Vec<_>>())
-        .unwrap_or_default();
-    match calling
+fn convert_tool_choice(config: &Value, tools: &[Value]) -> anyhow::Result<Option<Value>> {
+    let Some(calling) = field(config, "functionCallingConfig", "function_calling_config") else {
+        return Ok(None);
+    };
+    let mode = calling
         .get("mode")
-        .and_then(Value::as_str)?
-        .to_ascii_uppercase()
-        .as_str()
-    {
-        "AUTO" | "VALIDATED" => Some(json!("auto")),
-        "NONE" => Some(json!("none")),
-        // 只允许一个函数时可以精确指定；多个时 Responses 的 Chat 兼容链路没有对应物，退化为 required。
-        "ANY" if allowed.len() == 1 => Some(json!({ "type": "function", "name": allowed[0] })),
-        "ANY" => Some(json!("required")),
-        _ => None,
+        .and_then(Value::as_str)
+        .unwrap_or("AUTO")
+        .to_ascii_uppercase();
+    if mode == "NONE" {
+        return Ok(Some(json!("none")));
     }
+    let required = match mode.as_str() {
+        "ANY" => true,
+        "AUTO" | "VALIDATED" | "MODE_UNSPECIFIED" => false,
+        _ => bail!("无法转换 functionCallingConfig.mode"),
+    };
+    let mut allowed = Vec::new();
+    if let Some(names) = field(calling, "allowedFunctionNames", "allowed_function_names") {
+        for value in names
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("allowedFunctionNames 必须为数组"))?
+        {
+            let Some(name) = value.as_str().filter(|s| !s.trim().is_empty()) else {
+                bail!("allowedFunctionNames 包含无效的函数名");
+            };
+            if !tools
+                .iter()
+                .any(|tool| tool["type"] == "function" && tool["name"] == name)
+            {
+                bail!("allowedFunctionNames 中的函数缺少声明");
+            }
+            allowed.push(json!({"type":"function","name":name}));
+        }
+    }
+    if required && !tools.iter().any(|tool| tool["type"] == "function") {
+        bail!("functionCallingConfig.ANY 需要函数声明");
+    }
+    if required && allowed.is_empty() && tools.iter().any(|tool| tool["type"] != "function") {
+        allowed.extend(
+            tools
+                .iter()
+                .filter(|tool| tool["type"] == "function")
+                .map(|tool| json!({"type":"function", "name":tool["name"]})),
+        );
+    }
+    let mode = if required { "required" } else { "auto" };
+    Ok(Some(match allowed.len() {
+        0 => json!(mode),
+        1 if required => allowed.remove(0),
+        _ => json!({"type":"allowed_tools", "mode":mode, "tools":allowed}),
+    }))
 }
 
 /// thinkingConfig → reasoning.effort。`thinkingBudget: 0` 表示关闭思考，不带 reasoning。
@@ -510,16 +578,19 @@ pub fn gemini_to_responses(model: &str, request: &Value, stream: bool) -> anyhow
     }
     body.insert("input".to_string(), Value::Array(input));
 
-    if let Some(tools) = object.get("tools").and_then(Value::as_array) {
-        let tools = convert_tools(tools);
-        if !tools.is_empty() {
-            body.insert("tools".to_string(), Value::Array(tools));
-            if let Some(choice) =
-                field(request, "toolConfig", "tool_config").and_then(convert_tool_choice)
-            {
-                body.insert("tool_choice".to_string(), choice);
-            }
-        }
+    let tools = object
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|tools| convert_tools(tools))
+        .unwrap_or_default();
+    if let Some(config) = field(request, "toolConfig", "tool_config")
+        && let Some(choice) = convert_tool_choice(config, &tools)?
+        && !tools.is_empty()
+    {
+        body.insert("tool_choice".to_string(), choice);
+    }
+    if !tools.is_empty() && body.get("tool_choice").and_then(Value::as_str) != Some("none") {
+        body.insert("tools".to_string(), Value::Array(tools));
     }
 
     let config = field(request, "generationConfig", "generation_config")
@@ -738,6 +809,65 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("candidateCount"), "{error}");
+    }
+
+    #[test]
+    fn media_and_function_response_parts_round_trip_with_mime_types() {
+        let video = json!({"fileData":{"mimeType":"video/mp4","fileUri":"gs://sample/clip"}});
+        let image = json!({"fileData":{"mimeType":"image/png","fileUri":"gs://sample/picture"}});
+        let inline = json!({"inlineData":{"mimeType":"image/png","data":"AAAA"}});
+        let mut request = json!({"contents":[
+            {"role":"user","parts":[video,image]},
+            {"role":"model","parts":[{"functionCall":{"name":"read","args":{}}}]},
+            {"role":"user","parts":[{"functionResponse":{"name":"read","response":{"output":"ok"},"parts":[inline,image]}}]}
+        ]});
+        let body = gemini_to_responses("m", &request, false).unwrap();
+        let output = &body["input"][2]["output"];
+        assert_eq!(output[0], json!({"type":"input_text","text":"ok"}));
+        assert_eq!(output[1]["image_url"], "data:image/png;base64,AAAA");
+        let result = crate::gemini_bridge::responses_to_gemini_request(body).unwrap();
+        assert_eq!(result["contents"][0]["parts"], json!([video, image]));
+        let response = &result["contents"][2]["parts"][0]["functionResponse"];
+        assert_eq!(response["response"]["output"], "ok");
+        assert_eq!(response["parts"], json!([inline, image]));
+        request["contents"][2]["parts"][0]["functionResponse"]["parts"] = json!([{"unknown":true}]);
+        assert!(gemini_to_responses("m", &request, false).is_err());
+    }
+
+    #[test]
+    fn function_allowlists_survive_responses_chat_and_gemini() {
+        for (mode, expected) in [("ANY", "required"), ("AUTO", "auto"), ("VALIDATED", "auto")] {
+            let request = json!({"contents":[], "tools":[{"functionDeclarations":[
+                {"name":"first"},{"name":"second"},{"name":"other"}
+            ]}], "toolConfig":{"functionCallingConfig":{"mode":mode,"allowedFunctionNames":["first","second"]}}});
+            let body = gemini_to_responses("m", &request, false).unwrap();
+            assert_eq!(body["tool_choice"]["mode"], expected);
+            assert_eq!(body["tool_choice"]["tools"].as_array().unwrap().len(), 2);
+            let chat = crate::protocol_proxy::responses_to_chat_completions(body.clone()).unwrap();
+            assert_eq!(chat["tool_choice"], expected);
+            assert_eq!(chat["tools"].as_array().unwrap().len(), 2);
+            let gemini = crate::gemini_bridge::responses_to_gemini_request(body.clone()).unwrap();
+            let declarations = gemini["tools"][0]["functionDeclarations"]
+                .as_array()
+                .unwrap();
+            assert_eq!(declarations.len(), 2);
+            assert!(declarations.iter().all(|decl| decl["name"] != "other"));
+            let config = &gemini["toolConfig"]["functionCallingConfig"];
+            assert_eq!(
+                config["mode"],
+                if expected == "required" {
+                    "ANY"
+                } else {
+                    "AUTO"
+                }
+            );
+            if mode == "ANY" {
+                assert_eq!(config["allowedFunctionNames"], json!(["first", "second"]));
+            }
+            let mut invalid = body;
+            invalid["parallel_tool_calls"] = json!(false);
+            assert!(crate::gemini_bridge::responses_to_gemini_request(invalid).is_err());
+        }
     }
 
     #[test]

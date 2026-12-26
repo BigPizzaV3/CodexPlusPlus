@@ -166,15 +166,25 @@
     renderFloat();
   }
 
-  function composerRootForContext(snapshot = state.promptContext) {
-    if (snapshot?.paneKey) return rootForContext(snapshot.paneKey, snapshot.sessionId);
-    return chatRoot();
+  function composerRootForContext(snapshot) {
+    // 跟踪活动窗格可以按位置重绑，填写和发送必须能唯一匹配原来的会话。
+    if (!snapshot?.paneKey || !snapshot.sessionId || snapshot.sessionId === snapshot.paneKey
+      || !stepwiseEnabled() || snapshot.epoch !== state.stepwiseEpoch
+      || !contextMatches(snapshot) || !contextMatches(state.promptContext)) return null;
+    const matches = threadRoots().filter(root => rootMatchesContext(root, snapshot.paneKey, snapshot.sessionId));
+    return matches.length === 1 ? matches[0] : null;
   }
 
-  function composerTargetForContext(snapshot = state.promptContext) {
-    const root = composerRootForContext(snapshot);
-    if (!root) return null;
-    return mainComposerCandidate(composerCandidates(root), root);
+  function composerTargetForContext(snapshot, targetRoot = composerRootForContext(snapshot)) {
+    if (!targetRoot) return null;
+    const candidates = composerCandidates(targetRoot);
+    const target = mainComposerCandidate(candidates, targetRoot);
+    const composer = target?.closest?.("[data-codex-composer-root]");
+    const markers = (composer || targetRoot).querySelectorAll?.("[data-above-composer-conversation-id]") || [];
+    for (const marker of markers) {
+      if (marker.getAttribute("data-above-composer-conversation-id") !== snapshot.sessionId) return null;
+    }
+    return target;
   }
 
   function setNativeValue(element, value) {
@@ -190,7 +200,6 @@
   }
 
   function pressEnter(target) {
-    target.focus();
     const base = {
       key: "Enter",
       code: "Enter",
@@ -241,7 +250,7 @@
     }
 
     const form = target.closest("form");
-    if (form && allowFallback) {
+    if (form && allowFallback && threadRootOf(form) === threadRootOf(target)) {
       pushDiagnostic("submit:form-fallback", { rect: rectSummary(form) });
       try {
         form.requestSubmit();
@@ -257,22 +266,28 @@
     return false;
   }
 
-  function submitComposerWhenReady(target, expectedText = "", attempt = 0) {
-    let currentTarget = target;
-    if (!(currentTarget instanceof HTMLElement)) return false;
-    if (!document.contains(currentTarget)) {
-      currentTarget = composerTargetForContext(state.promptContext || state.activeContext);
-      pushDiagnostic("submit:target-detached", {
-        attempt,
-        rebound: Boolean(currentTarget),
-        paneKey: state.promptContext?.paneKey || state.activeContext.paneKey,
-        sessionId: state.promptContext?.sessionId || state.activeContext.sessionId,
-      });
-      if (!currentTarget) {
-        if (attempt >= SUBMIT_RETRY_LIMIT) return false;
-        window.setTimeout(() => submitComposerWhenReady(target, expectedText, attempt + 1), SUBMIT_RETRY_DELAY_MS);
-        return false;
-      }
+  function cancelComposerSubmission() {
+    if (state.promptSubmitTimer) window.clearTimeout(state.promptSubmitTimer);
+    state.promptSubmitTimer = 0;
+  }
+
+  function scheduleComposerSubmission(target, expectedText, snapshot, attempt, delay) {
+    cancelComposerSubmission();
+    const timer = window.setTimeout(() => {
+      if (state.promptSubmitTimer !== timer) return;
+      state.promptSubmitTimer = 0;
+      submitComposerWhenReady(target, expectedText, snapshot, attempt);
+    }, delay);
+    state.promptSubmitTimer = timer;
+  }
+
+  function submitComposerWhenReady(target, expectedText, snapshot, attempt = 0) {
+    const currentTarget = composerTargetForContext(snapshot);
+    if (!(currentTarget instanceof HTMLElement) || !document.contains(currentTarget)) return false;
+    if (currentTarget !== target && document.contains(target)) return false;
+    if (attempt >= SUBMIT_RETRY_LIMIT) {
+      currentTarget.focus();
+      if (composerTargetForContext(snapshot) !== currentTarget) return false;
     }
     if (normalizeText(expectedText) && composerText(currentTarget) !== normalizeText(expectedText)) {
       pushDiagnostic("submit:composer-changed", {
@@ -294,17 +309,15 @@
         pushDiagnostic("submit:blocked-local-stop-timeout", { attempt, targetRect: rectSummary(currentTarget) });
         return false;
       }
-      window.setTimeout(() => submitComposerWhenReady(currentTarget, expectedText, attempt + 1), SUBMIT_RETRY_DELAY_MS);
-      return false;
+    } else if (submitComposer(currentTarget, attempt >= SUBMIT_RETRY_LIMIT)) {
+      return true;
     }
-    if (submitComposer(currentTarget, attempt >= SUBMIT_RETRY_LIMIT)) return true;
     if (attempt >= SUBMIT_RETRY_LIMIT) return false;
-    window.setTimeout(() => submitComposerWhenReady(currentTarget, expectedText, attempt + 1), SUBMIT_RETRY_DELAY_MS);
+    scheduleComposerSubmission(currentTarget, expectedText, snapshot, attempt + 1, SUBMIT_RETRY_DELAY_MS);
     return false;
   }
 
   function setEditableText(target, prompt) {
-    target.focus();
     const selection = window.getSelection?.();
     const range = document.createRange();
     range.selectNodeContents(target);
@@ -321,15 +334,13 @@
   }
 
   function fillComposer(prompt, submit = false) {
-    const context = state.promptContext || state.activeContext;
+    const context = Object.freeze({ ...state.promptContext, epoch: state.stepwiseEpoch });
     const targetRoot = composerRootForContext(context);
-    const candidates = targetRoot ? composerCandidates(targetRoot) : [];
-    const target = targetRoot
-      ? mainComposerCandidate(candidates, targetRoot)
-      : null;
+    if (!targetRoot) return false;
+    cancelComposerSubmission();
+    const target = composerTargetForContext(context, targetRoot);
     pushDiagnostic("fill:start", {
       submit,
-      candidateCount: candidates.length,
       paneKey: context?.paneKey || "",
       sessionId: context?.sessionId || "",
       targetTag: target?.tagName || "",
@@ -340,18 +351,19 @@
       promptLength: normalizeText(prompt).length,
     });
     if (!target) {
-      pushDiagnostic("fill:no-main-composer", { candidateCount: candidates.length });
+      pushDiagnostic("fill:no-main-composer", {});
       window.prompt("复制下一步建议提示词", prompt);
       return false;
     }
 
     target.focus();
+    if (composerTargetForContext(context) !== target) return false;
     if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
       setNativeValue(target, prompt);
       target.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: prompt }));
       target.dispatchEvent(new Event("change", { bubbles: true }));
       pushDiagnostic("fill:text-control", { valueLength: normalizeText(target.value).length });
-      if (submit) submitComposerWhenReady(target, prompt);
+      if (submit) submitComposerWhenReady(target, prompt, context);
       return true;
     }
 
@@ -359,7 +371,9 @@
       setEditableText(target, prompt);
       target.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: prompt }));
       pushDiagnostic("fill:editable", { valueLength: normalizeText(target.textContent).length });
-      if (submit) window.setTimeout(() => submitComposerWhenReady(target, prompt), EDITABLE_SUBMIT_DELAY_MS);
+      if (submit && composerTargetForContext(context) === target) {
+        scheduleComposerSubmission(target, prompt, context, 0, EDITABLE_SUBMIT_DELAY_MS);
+      }
       return true;
     }
 

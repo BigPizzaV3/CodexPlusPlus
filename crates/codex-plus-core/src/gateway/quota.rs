@@ -100,7 +100,10 @@ pub fn record(relay_id: &str, quota: ProviderQuota) {
     }
     let mut cache = cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let key = cache.accounts.get(relay_id).cloned().unwrap_or_else(|| relay_id.to_string());
-    insert_reading(&mut cache, key, quota);
+    if insert_reading(&mut cache, key, quota) {
+        drop(cache);
+        super::key_pool::notify_limits_changed();
+    }
 }
 
 fn insert_reading(cache: &mut QuotaCache, key: String, mut quota: ProviderQuota) -> bool {
@@ -182,6 +185,10 @@ fn credential_health_key(credential: &str, primary_key_id: &str) -> (String, Str
     }
 }
 
+pub(super) fn official_usage_key(relay: &RelayProfile) -> Option<String> {
+    crate::native_auth::account_scope(&relay.auth_contents).map(|scope| format!("chatgpt:{scope}"))
+}
+
 /// Share the vendor's allowance, never rotating OAuth tokens, across aliases and login sessions.
 pub fn record_for_relay(relay: &RelayProfile, quota: ProviderQuota) {
     if quota.windows.is_empty() && !quota.windows_complete {
@@ -195,12 +202,11 @@ pub fn record_for_relay(relay: &RelayProfile, quota: ProviderQuota) {
         record(&credential, quota);
         return;
     }
-    let Some(scope) = crate::native_auth::account_scope(&relay.auth_contents) else {
+    let Some(key) = official_usage_key(relay) else {
         // An incomplete identity cannot safely inherit a previous occupant's reading.
         forget_credential(&credential);
         return;
     };
-    let key = format!("chatgpt:{scope}");
     let keys_to_clear: Vec<(String, String)> = {
         let mut cache = cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         cache.accounts.insert(credential.clone(), key.clone());
@@ -226,6 +232,7 @@ pub fn record_for_relay(relay: &RelayProfile, quota: ProviderQuota) {
     for health_key in keys_to_clear {
         crate::gateway::key_pool::clear_quota_cooldown_before_ms(&health_key, observed_at_ms);
     }
+    super::key_pool::notify_limits_changed();
 }
 
 /// 上游在真实请求（HTTP 或 WS）中明确返回官方订阅额度耗尽时，立即更新该官方账号的额度受限状态，
@@ -235,7 +242,7 @@ pub(crate) fn record_official_limit_reached(relay: &RelayProfile, reset_after: O
     if !crate::official_login::member_uses_official_login_transport(relay) {
         return;
     }
-    let Some(scope) = crate::native_auth::account_scope(&relay.auth_contents) else {
+    let Some(key) = official_usage_key(relay) else {
         return;
     };
     let now = now_ms();
@@ -243,7 +250,6 @@ pub(crate) fn record_official_limit_reached(relay: &RelayProfile, reset_after: O
     let cooldown_ms = cooldown.as_millis().min(u64::MAX as u128) as u64;
     let resets_at_ms = now.saturating_add(cooldown_ms);
     let credential = relay.credential_ref();
-    let key = format!("chatgpt:{scope}");
     let mut cache = cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     cache.accounts.insert(credential.clone(), key.clone());
     cache.readings.remove(&credential);
@@ -258,6 +264,8 @@ pub(crate) fn record_official_limit_reached(relay: &RelayProfile, reset_after: O
             .map_or(resets_at_ms, |prev| prev.max(resets_at_ms)),
     );
     cache.readings.insert(key, entry);
+    drop(cache);
+    super::key_pool::notify_limits_changed();
 }
 
 pub fn quota_for_relay(relay: &RelayProfile) -> Option<ProviderQuota> {
@@ -265,8 +273,7 @@ pub fn quota_for_relay(relay: &RelayProfile) -> Option<ProviderQuota> {
     if !crate::official_login::member_uses_official_login_transport(relay) {
         return get(&credential);
     }
-    let scope = crate::native_auth::account_scope(&relay.auth_contents)?;
-    let key = format!("chatgpt:{scope}");
+    let key = official_usage_key(relay)?;
     let mut cache = cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     cache.accounts.insert(credential, key.clone());
     cache.readings.get(&key).cloned()
@@ -274,7 +281,10 @@ pub fn quota_for_relay(relay: &RelayProfile) -> Option<ProviderQuota> {
 
 /// 这个账号（或供应商）最紧的一个额度窗口用了百分之多少；已过重置时间的窗口不算。查不到返回 None。
 pub fn used_percent_for_relay(relay: &RelayProfile) -> Option<f64> {
-    let quota = quota_for_relay(relay)?;
+    used_percent(&quota_for_relay(relay)?)
+}
+
+fn used_percent(quota: &ProviderQuota) -> Option<f64> {
     let now = now_ms();
     quota
         .windows
@@ -283,6 +293,13 @@ pub fn used_percent_for_relay(relay: &RelayProfile) -> Option<f64> {
         .map(|window| window.used_percent)
         .filter(|used| used.is_finite())
         .reduce(f64::max)
+}
+
+/// Key 池持锁时只按已登记的引用查缓存，避免解析登录引用时重入配置锁。
+pub(super) fn credential_limit_reached(key: &str, cap: u8) -> bool {
+    let cache = cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.readings.get(key).and_then(used_percent)
+        .is_some_and(|used| used >= f64::from(cap.min(100)))
 }
 
 /// 这个账号（或供应商）剩余额度的比例（0–1），口径同 [`remaining`]。查不到返回 None。
@@ -360,17 +377,18 @@ fn reset_priority_rank(
     if uncertain { ResetRank::Unknown } else { rank }
 }
 
-pub(super) fn best_reset_priority_rank(gateway: &GatewaySettings, relay: &RelayProfile) -> ResetRank {
+/// 只用本次 DispatchGate 放行的账号计算重置顺序。
+pub(super) fn best_reset_priority_rank(gateway: &GatewaySettings, keys: &super::key_pool::KeyOrder) -> ResetRank {
     let now = now_ms();
-    relay.credential_views().iter().map(|view| {
-        // 单账号已经通过 DispatchGate；多账号时不能拿未放行账号的重置时间参与排序。
-        if !relay.accounts.is_empty() && dispatch_decision_at(gateway, view, now).is_err() {
-            return ResetRank::Limited;
-        }
-        let quota = quota_for_relay(view);
-        let policy = shared_policy(gateway, view);
-        reset_priority_rank(quota.as_ref(), policy.as_ref(), now)
-    }).min().unwrap_or(ResetRank::Unknown)
+    keys.available.iter()
+        .chain(keys.waiting.iter().map(|item| &item.candidate))
+        .map(|candidate| {
+            let quota = quota_for_relay(&candidate.relay);
+            let policy = shared_policy(gateway, &candidate.relay);
+            reset_priority_rank(quota.as_ref(), policy.as_ref(), now)
+        })
+        .min()
+        .unwrap_or(ResetRank::Unknown)
 }
 
 /// 忘掉一个供应商的额度（删除供应商时用：`login:chatgpt` 的 id 会被新登录的账号复用，
@@ -424,6 +442,71 @@ pub struct DispatchGate {
 }
 
 impl DispatchGate {
+    /// 预判与实际分配共用同一批账号。额度耗尽也会触发冷却，等待中的账号仍须参与
+    /// Stop / NextPermitted 判定；同家另有可用账号时，只让放行的账号参与后续轮换。
+    pub(super) fn check_member_for(
+        &mut self,
+        gateway: &GatewaySettings,
+        relay: &RelayProfile,
+        model: &str,
+        purpose: super::key_pool::RequestPurpose,
+        now: Instant,
+    ) -> Result<super::key_pool::KeyOrder, SubscriptionBlocked> {
+        let defaults = super::store::ProviderCredentials::default();
+        let credentials = gateway.provider(&relay.id).map_or(&defaults, |provider| &provider.credentials);
+        let mut keys = super::key_pool::eligible_credentials(relay, model, credentials, now, purpose);
+        let mut blocked: Option<SubscriptionBlocked> = None;
+        let mut allowed = |candidate: &super::key_pool::KeyCandidate| {
+            if let Err(error) = self.decision_for(gateway, &candidate.relay, purpose) {
+                if blocked.as_ref().is_none_or(|old| action_rank(&error.action) < action_rank(&old.action)) {
+                    blocked = Some(error);
+                }
+                return false;
+            }
+            true
+        };
+        keys.available.retain(&mut allowed);
+        keys.waiting.retain(|item| allowed(&item.candidate));
+        keys.soonest = keys.waiting.iter().map(|item| item.remaining).min();
+        if keys.is_empty() && let Some(error) = blocked {
+            self.allow_fallback(error.action);
+            return Err(error);
+        }
+        Ok(keys)
+    }
+
+    pub(super) fn permits_transport(&self, relay: &RelayProfile) -> bool {
+        !self.subscription_only || crate::official_login::member_uses_official_login_transport(relay)
+    }
+
+    /// 对本次请求立即生效。返回 false 时应把当前失败原样交还客户端。
+    pub(super) fn allow_fallback(&mut self, action: SubscriptionLimitAction) -> bool {
+        if action == SubscriptionLimitAction::NextPermitted {
+            self.subscription_only = true;
+        }
+        action != SubscriptionLimitAction::Stop
+    }
+
+    /// 当前请求自身已明确报额度耗尽，立即遵守回退设置。普通和自动审批的耗尽记录仍各自独立。
+    pub(super) fn after_exhaustion(
+        &mut self,
+        gateway: &GatewaySettings,
+        relay: &RelayProfile,
+    ) -> bool {
+        if !crate::official_login::member_uses_official_login_transport(relay) {
+            return true;
+        }
+        if let Some(policy) = shared_policy(gateway, relay)
+            && !self.allow_fallback(policy.on_limit)
+        {
+            return false;
+        }
+        // 等待响应时用户可能刚收紧回退策略。配置读失败时保留当前上游错误，避免继续计费。
+        GatewayStore::default().load().is_ok_and(|latest| {
+            shared_policy(&latest, relay).is_none_or(|policy| self.allow_fallback(policy.on_limit))
+        })
+    }
+
     pub fn check(
         &mut self,
         gateway: &GatewaySettings,
@@ -438,22 +521,27 @@ impl DispatchGate {
         relay: &RelayProfile,
         purpose: super::key_pool::RequestPurpose,
     ) -> Result<(), SubscriptionBlocked> {
-        if self.subscription_only
-            && !crate::official_login::member_uses_official_login_transport(relay)
-        {
+        let result = self.decision_for(gateway, relay, purpose);
+        if let Err(blocked) = &result {
+            self.allow_fallback(blocked.action);
+        }
+        result
+    }
+
+    fn decision_for(
+        &self,
+        gateway: &GatewaySettings,
+        relay: &RelayProfile,
+        purpose: super::key_pool::RequestPurpose,
+    ) -> Result<(), SubscriptionBlocked> {
+        if !self.permits_transport(relay) {
             return Err(SubscriptionBlocked {
                 action: SubscriptionLimitAction::NextPermitted,
                 status: 403,
                 message: "订阅账号的回退策略仅允许下一个订阅账号，未允许 API 回退".to_string(),
             });
         }
-        let result = dispatch_decision_for(gateway, relay, purpose);
-        if result.as_ref().is_err_and(|blocked| {
-            matches!(&blocked.action, &SubscriptionLimitAction::NextPermitted)
-        }) {
-            self.subscription_only = true;
-        }
-        result
+        dispatch_decision_for(gateway, relay, purpose)
     }
 }
 
@@ -471,14 +559,28 @@ fn shared_policy(gateway: &GatewaySettings, relay: &RelayProfile) -> Option<Subs
         return Some(policy);
     };
     for alias in &gateway.providers {
-        if !alias.enabled || !crate::official_login::member_uses_official_login_transport(&alias.relay)
-            || crate::native_auth::account_scope(&alias.relay.auth_contents).as_ref() != Some(&scope)
-        {
-            continue;
-        }
         let Some(other) = alias.subscription_policy.as_ref() else {
             continue;
         };
+        if !alias.enabled || alias.relay.id == relay.id
+            || !crate::official_login::is_official_login_profile(&alias.relay)
+        {
+            continue;
+        }
+        // 同一登录可能在另一家是附加账号。只比较稳定的用户 + 工作区身份，不比较槽位或 token。
+        let same_account = std::iter::once(("", alias.relay.auth_contents.as_str()))
+            .chain(alias.relay.accounts.iter().map(|account| (account.id.as_str(), account.auth_contents.as_str())))
+            .any(|(slot, auth)| {
+                let id = if slot.is_empty() { super::key_pool::OFFICIAL_KEY_ID } else { slot };
+                !alias.credentials.settings_for(id).is_some_and(|settings| settings.disabled)
+                    && crate::native_auth::account_scope(auth).as_ref() == Some(&scope)
+                    && alias.relay.account_view(slot).is_some_and(|view| {
+                        crate::official_login::member_uses_official_login_transport(&view)
+                    })
+            });
+        if !same_account {
+            continue;
+        }
         policy.max_age_seconds = policy.max_age_seconds.min(other.max_age_seconds);
         if matches!(
             &other.unknown_usage,
@@ -500,10 +602,9 @@ fn shared_policy(gateway: &GatewaySettings, relay: &RelayProfile) -> Option<Subs
             *cap = (*cap).min(other_cap);
         }
         policy.window_used_percent_limits = windows;
-        policy.default_used_percent_limit = Some(
-            policy.default_used_percent_limit.unwrap_or(100)
-                .min(other.default_used_percent_limit.unwrap_or(100)),
-        );
+        // 只有普通请求把未配置的上限解释为 100%，自动审批只认显式上限。
+        policy.default_used_percent_limit = policy.default_used_percent_limit
+            .into_iter().chain(other.default_used_percent_limit).min();
     }
     Some(policy)
 }
@@ -525,6 +626,7 @@ pub(super) fn dispatch_decision_for(
     dispatch_for_at(gateway, relay, now_ms(), purpose)
 }
 
+#[cfg(test)]
 fn dispatch_decision_at(
     gateway: &GatewaySettings,
     relay: &RelayProfile,
@@ -1842,6 +1944,91 @@ mod tests {
                 .status,
             503
         );
+    }
+
+    #[test]
+    fn secondary_logins_share_window_limits_and_fallback_by_account() {
+        let mut first = subscription_relay("quota-secondary", "quota-secondary-owner");
+        let other = subscription_relay("quota-secondary-alias", "quota-secondary-shared");
+        first.accounts.push(crate::settings::RelayAccount {
+            id: "second".into(),
+            name: "Second".into(),
+            auth_contents: other.auth_contents.clone(),
+        });
+        let second = first.account_view("second").unwrap();
+        let mut gateway = GatewaySettings::default();
+        add_subscription(&mut gateway, &first, Some(SubscriptionPolicy {
+            default_used_percent_limit: Some(80),
+            unknown_usage: SubscriptionUnknownUsage::Block,
+            max_age_seconds: 2,
+            ..Default::default()
+        }));
+        add_subscription(&mut gateway, &other, Some(SubscriptionPolicy {
+            default_used_percent_limit: Some(90),
+            window_used_percent_limits: [("300".into(), 95)].into(),
+            on_limit: SubscriptionLimitAction::ApiFallback,
+            ..Default::default()
+        }));
+        record_for_relay(&first, reading(10.0, 1_000, 10_000));
+        record_for_relay(&second, reading(85.0, 1_000, 10_000));
+        for relay in [&other, &second] {
+            let blocked = dispatch_decision_at(&gateway, relay, 1_001).unwrap_err();
+            assert_eq!(blocked.status, 429);
+            assert_eq!(blocked.action, SubscriptionLimitAction::Stop);
+            assert_eq!(dispatch_decision_at(&gateway, relay, 3_001).unwrap_err().status, 503);
+        }
+        assert!(dispatch_decision_at(&gateway, &first, 1_001).is_ok());
+        // 别名的主登录已经失效，也不能忽略其有效附加账号的显式限制。
+        gateway.providers[0].relay.auth_contents.clear();
+        assert_eq!(dispatch_decision_at(&gateway, &other, 1_001).unwrap_err().status, 429);
+        gateway.providers[0].credentials.settings.entry("second".into()).or_default().disabled = true;
+        assert!(dispatch_decision_at(&gateway, &other, 1_001).is_ok());
+    }
+
+    #[test]
+    fn credential_cap_rechecks_shared_readings_without_a_prior_slot_lookup() {
+        use crate::gateway::{key_pool, store::GatewayProvider};
+
+        let mut first = subscription_relay("quota-registered", "quota-registered-primary");
+        let alias = subscription_relay("quota-registered-alias", "quota-registered-second");
+        first.accounts.push(crate::settings::RelayAccount {
+            id: "second".into(),
+            name: "Second".into(),
+            auth_contents: alias.auth_contents.clone(),
+        });
+        let mut provider = GatewayProvider::new(first, "login:chatgpt");
+        key_pool::register_provider(&provider);
+        let keys = key_pool::expand_keys(&provider.relay);
+        // 只有别名读过额度，候选排队后才新增单账号的硬上限。
+        record_for_relay(&alias, reading(85.0, now_ms(), now_ms() + 60_000));
+        provider.credentials.settings.entry("second".into()).or_default().used_percent_limit = Some(80);
+        key_pool::register_provider(&provider);
+        assert_eq!(key_pool::retry_blocked(&keys[0].key, "model", Instant::now()), None);
+        assert_eq!(key_pool::retry_blocked(&keys[1].key, "model", Instant::now()), Some("credential_quota"));
+        key_pool::remove_provider(&provider.relay.id);
+        forget(&alias.id);
+    }
+
+    #[test]
+    fn automatic_review_only_obeys_explicit_percent_limits_including_shared_ones() {
+        use super::super::key_pool::RequestPurpose;
+        let first = subscription_relay("quota-review-first", "quota-review-shared");
+        let other = subscription_relay("quota-review-other", "quota-review-shared");
+        let mut gateway = GatewaySettings::default();
+        add_subscription(&mut gateway, &first, Some(SubscriptionPolicy::default()));
+        add_subscription(&mut gateway, &other, Some(SubscriptionPolicy::default()));
+        record_for_relay(&first, reading(100.0, 1_000, 2_000));
+        let review = |gateway: &GatewaySettings| {
+            dispatch_for_at(gateway, &first, 1_001, RequestPurpose::AutoReview)
+        };
+        assert_eq!(dispatch_decision_at(&gateway, &first, 1_001).unwrap_err().status, 429);
+        assert!(review(&gateway).is_ok());
+        gateway.providers[1].subscription_policy.as_mut().unwrap().default_used_percent_limit = Some(100);
+        assert_eq!(review(&gateway).unwrap_err().status, 429);
+        let policy = gateway.providers[1].subscription_policy.as_mut().unwrap();
+        policy.default_used_percent_limit = None;
+        policy.window_used_percent_limits.insert("300".into(), 80);
+        assert_eq!(review(&gateway).unwrap_err().status, 429);
     }
 
     #[test]

@@ -206,6 +206,10 @@ impl ResponsesSseToGeminiSse {
             }
             "response.completed" | "response.incomplete" => {
                 let response = event.get("response").cloned().unwrap_or(Value::Null);
+                if let Some(message) = super::chat_outbound::response_failure(&response) {
+                    self.fail_into(output, 502, &message);
+                    return;
+                }
                 // 有的上游只在终止事件里给完整 output：补发还没处理过的项。
                 if let Some(items) = response.get("output").and_then(Value::as_array) {
                     for (index, item) in items.iter().enumerate() {
@@ -305,7 +309,7 @@ impl ResponsesSseToGeminiSse {
 
     fn finish_message(&mut self, response: &Value, output: &mut String) {
         let usage = responses_usage(response.get("usage"));
-        self.usage = Some(usage.request_usage());
+        self.usage = Some(usage.request_usage(response));
         // 最后一块不放内容（空 parts 的块 Gemini CLI 只读 finishReason 与 usage，不会当成内容）。
         let chunk = json!({
             "candidates": [{
@@ -374,6 +378,9 @@ pub fn responses_json_to_gemini_with_options(
     model: &str,
     include_thoughts: bool,
 ) -> Value {
+    if let Some(message) = super::chat_outbound::response_failure(response) {
+        return gemini_error_body(502, &message);
+    }
     let mut parts = Vec::new();
     for item in response
         .get("output")

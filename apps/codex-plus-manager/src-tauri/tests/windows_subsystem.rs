@@ -453,10 +453,18 @@ fn relay_context_management_is_global_not_supplier_scoped() {
     assert!(app_tsx.contains("refreshLiveContextEntries"));
     // 保存 / 启停 / 删除都走 apply_context_entry：后端在同一次调用里改公共配置、保存设置、同步 live 配置。
     assert!(app_tsx.contains("\"apply_context_entry\""));
-    assert!(commands_rs.contains("fn apply_context_entry_blocking("));
-    assert!(commands_rs.contains("let synced = sync_live_context_entries_blocking(ContextSettingsRequest {"));
-    // JSON 导入仍是导入后再同步 live 配置。
-    assert!(app_tsx.contains("syncLiveContextEntries(next, true)"));
+    let apply = commands_rs
+        .split_once("fn apply_context_entry_blocking(")
+        .and_then(|(_, body)| body.split_once("\n}"))
+        .map(|(body, _)| body)
+        .expect("apply_context_entry_blocking");
+    let (before_sync, sync) = apply
+        .split_once("sync_live_context_entries_blocking(")
+        .expect("apply_context_entry must sync live settings");
+    assert!(before_sync.contains("save_settings("));
+    assert!(sync.contains("settings: saved.payload.settings.clone()"));
+    // JSON 导入也只能把已经保存成功的快照同步到 live。
+    assert!(app_tsx.contains("syncLiveContextEntries(saved.settings, true)"));
     assert!(app_tsx.contains("function contextEntriesWithLiveEntries"));
     assert!(app_tsx.contains("liveByKind"));
     assert!(app_tsx.contains("mergeLiveContextEntries"));

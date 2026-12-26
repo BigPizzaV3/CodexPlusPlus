@@ -115,6 +115,91 @@ function fixture(config: Record<string, unknown>, responses: Record<string, unkn
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
+function settingsPanel() {
+  const timers = new Map<number, () => void>();
+  let timerId = 0;
+  let toggle!: () => void;
+  const writes: Array<{ enabled: boolean; complete: () => void; fail: () => void }> = [];
+  class Control {
+    className = "";
+    textContent = "";
+    attrs: Record<string, string> = {};
+    style = { setProperty() {} };
+    setAttribute(key: string, value: string) { this.attrs[key] = value; }
+    removeAttribute(key: string) { delete this.attrs[key]; }
+    addEventListener(event: string, fn: () => void) {
+      if (event === "click" && this.attrs["aria-label"] === "按压音效") toggle = fn;
+    }
+    append() {}
+    replaceChildren() {}
+    remove() {}
+  }
+  const nodes: Control[] = [];
+  const context = createContext({
+    window: {},
+    document: { createElement: () => {
+      const node = new Control();
+      nodes.push(node);
+      return node;
+    } },
+    setTimeout: (fn: () => void) => { timers.set(++timerId, fn); return timerId; },
+    clearTimeout: (id: number) => timers.delete(id),
+  });
+  runInContext(settingsSource, context);
+  const dispose = context.createCodexPlusAgentPetSettings({ appendChild() {} }, {
+    config: defaults(), call: () => new Promise(() => {}), asset: () => "",
+    save: (value: PetSettings) => new Promise<void>((resolve, reject) => {
+      writes.push({ enabled: value.soundEnabled, complete: resolve, fail: () => reject(new Error("fixture failure")) });
+    }),
+  });
+  return {
+    writes, dispose, toggle: () => toggle(),
+    status: () => nodes.find((node) => node.className === "cpps-status")!.textContent,
+    runTimers() {
+      for (const [id, fn] of [...timers]) { timers.delete(id); fn(); }
+    },
+  };
+}
+
+for (const close of [false, true]) {
+  test(`桌宠音效在保存期间改回原值，${close ? "关掉面板也" : ""}串行补写`, async () => {
+    const panel = settingsPanel();
+    panel.toggle();
+    panel.runTimers();
+    panel.toggle();
+    panel.runTimers();
+    if (close) panel.dispose();
+    assert.deepEqual(panel.writes.map((write) => write.enabled), [false]);
+    panel.writes[0].complete();
+    await flush();
+    assert.deepEqual(panel.writes.map((write) => write.enabled), [false, true]);
+    assert.notEqual(panel.status(), "已保存");
+    panel.writes[1].complete();
+    await flush();
+    if (!close) {
+      assert.equal(panel.status(), "已保存");
+      panel.dispose();
+    }
+    assert.equal(panel.writes.length, 2);
+  });
+}
+
+test("桌宠保存失败后保留失败提示，后续编辑仍可提交", async () => {
+  const panel = settingsPanel();
+  panel.toggle();
+  panel.runTimers();
+  panel.writes[0].fail();
+  await flush();
+  panel.runTimers();
+  assert.equal(panel.writes.length, 1);
+  assert.match(panel.status(), /没有保存/);
+  panel.toggle();
+  panel.dispose();
+  assert.deepEqual(panel.writes.map((write) => write.enabled), [false, true]);
+  panel.writes[1].complete();
+  await flush();
+});
+
 test("拓展装上后挂载桌宠，节点都带拓展归属标记，图片按拓展配置取", async () => {
   const f = fixture({ ...defaults(), image: "fox", size: 96 });
   f.sync();

@@ -473,6 +473,140 @@ async fn saving_a_model_restriction_wakes_the_queue_and_blocks_the_old_plan() {
 }
 
 #[tokio::test]
+async fn queued_login_rechecks_account_removal_disable_and_usage_before_sending() {
+    use codex_plus_core::gateway::{credentials, quota};
+    use codex_plus_core::gateway::store::{CredentialSettings, GatewayStore};
+    use codex_plus_core::settings::RelayAccount;
+
+    let (base, seen) = mock_upstream().await;
+    let auth = |login: &str| json!({
+        "codex_plus_account": "copilot",
+        "login": login,
+        "github_token": "fixture",
+        "copilot_token": format!("fixture-{login}"),
+        "api_base": base,
+        "expires_at_ms": u64::MAX / 2,
+    }).to_string();
+    for change in ["remove", "disable", "usage", "cap", "cooling"] {
+        let id = format!("kl-copilot-{change}");
+        let temp = tempfile::tempdir().unwrap();
+        let store = GatewayStore::at(temp.path().join("gateway.json"));
+        let mut source = provider(&id, &base, &["a"], limits(None, Some(1)));
+        source.relay.api_key.clear();
+        source.relay.api_keys.clear();
+        source.relay.active_api_key_id.clear();
+        source.relay.auth_contents = auth("alice");
+        source.relay.accounts.push(RelayAccount {
+            id: "second".into(),
+            name: "Bob".into(),
+            auth_contents: auth("bob"),
+        });
+        source.credentials.settings.insert("primary".into(), CredentialSettings {
+            models: vec!["other-model".into()],
+            ..Default::default()
+        });
+        source.credentials.settings.insert("second".into(), CredentialSettings {
+            used_percent_limit: Some(80),
+            ..Default::default()
+        });
+        store.save(&gateway(vec![source])).unwrap();
+        let original = plan(&store.load().unwrap(), None);
+        assert_eq!(original.candidates.len(), 1);
+        let candidate = &original.candidates[0];
+        assert_eq!(candidate.key.key_id, "second");
+        let reading = |used_percent| quota::ProviderQuota {
+            windows: vec![quota::QuotaWindow {
+                window_minutes: Some(300),
+                used_percent,
+                resets_at_ms: None,
+                observed_at_ms: None,
+            }],
+            windows_complete: true,
+            updated_at_ms: 1,
+            ..Default::default()
+        };
+        quota::record_for_relay(&candidate.relay, reading(50.0));
+        let held = key_pool::try_acquire(&candidate.key, candidate.limits, Instant::now()).unwrap();
+        if change == "cooling" {
+            key_pool::record_failure(
+                &candidate.key,
+                &candidate.upstream_model,
+                &key_pool::FailureClass::RateLimited { retry_after: Some(Duration::from_secs(8)) },
+                Instant::now(),
+            );
+        }
+        let waiting = plan(&store.load().unwrap(), None);
+        assert_eq!(waiting.candidates.is_empty(), change == "cooling");
+        let pending = send(&waiting, None, Duration::from_secs(10));
+        tokio::pin!(pending);
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut pending).await.is_err());
+        match change {
+            "remove" => {
+                credentials::remove_account(&store, &id, "second").unwrap();
+            }
+            "disable" | "cap" => {
+                credentials::set_credential_settings(&store, &id, "second", CredentialSettings {
+                    disabled: change == "disable",
+                    used_percent_limit: Some(40),
+                    ..Default::default()
+                }).unwrap();
+            }
+            "usage" | "cooling" => quota::record_for_relay(&candidate.relay, reading(95.0)),
+            _ => unreachable!(),
+        }
+        assert!(plan(&store.load().unwrap(), None).candidates.is_empty());
+        let result = tokio::time::timeout(Duration::from_secs(1), pending)
+            .await.expect("账号状态或用量变化应主动唤醒队列");
+        drop(held);
+        let error = result.err().expect("旧候选恢复时必须再次验证");
+        if matches!(change, "usage" | "cap" | "cooling") {
+            assert!(error.is::<LocalRateLimited>());
+            assert!(error.to_string().contains("额度上限"));
+        }
+        assert!(seen.lock().unwrap().is_empty(), "{change} 后仍然向上游发出了请求");
+    }
+}
+
+#[tokio::test]
+async fn queued_request_uses_new_concurrency_and_wakes_when_limits_relax() {
+    use codex_plus_core::gateway::{apply::set_provider_limits, store::GatewayStore};
+
+    let (base, seen) = mock_upstream().await;
+    for (index, (initial, relaxed)) in [
+        (limits(None, Some(2)), limits(None, Some(2))),
+        (limits(None, Some(1)), limits(None, Some(2))),
+        (limits(Some(1), None), limits(Some(2), None)),
+        (limits(Some(1), Some(1)), limits(None, None)),
+    ].into_iter().enumerate() {
+        let id = format!("kl-live-limits-{index}");
+        let temp = tempfile::tempdir().unwrap();
+        let store = GatewayStore::at(temp.path().join("gateway.json"));
+        let mut source = provider(&id, &base, &["a"], initial);
+        source.relay.upstream_base_url = base.clone();
+        store.save(&gateway(vec![source])).unwrap();
+        let original = plan(&store.load().unwrap(), None);
+        let key = &original.candidates[0].key;
+        let first = key_pool::try_acquire(key, initial, Instant::now()).unwrap();
+        let second = key_pool::try_acquire(key, initial, Instant::now());
+        let pending = send(&original, None, Duration::from_secs(10));
+        tokio::pin!(pending);
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut pending).await.is_err());
+        if let Some(second) = second {
+            set_provider_limits(&store, &id, None, Some(1)).unwrap();
+            drop(second);
+            assert!(tokio::time::timeout(Duration::from_millis(50), &mut pending).await.is_err());
+        }
+        assert_eq!(seen.lock().unwrap().len(), index);
+        set_provider_limits(&store, &id, relaxed.rpm, relaxed.concurrency).unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(2), pending)
+            .await.expect("放宽限额应主动唤醒队列").unwrap();
+        assert!(queued(&outcome));
+        assert_eq!(seen.lock().unwrap().len(), index + 1);
+        drop(first);
+    }
+}
+
+#[tokio::test]
 async fn a_breaker_opened_after_planning_blocks_the_queued_request() {
     let (base, seen) = mock_upstream().await;
     let id = "kl-new-breaker";

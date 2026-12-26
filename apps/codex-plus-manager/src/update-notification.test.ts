@@ -100,6 +100,9 @@ test("跳过 Beta 只隐藏该版本及更早版本，后续 Beta、RC 和同号
   for (const version of ["2.9.13-beta.3.1", "2.9.13-beta.10", "2.9.13-rc.1", "2.9.13", "2.9.13+build-1"]) {
     assert.equal(isVersionSkipped(version, skipped), false, version);
   }
+  assert.equal(isVersionSkipped("2.10.0-beta-2", "2.10.0-beta-1"), false);
+  assert.equal(isVersionSkipped("2.10.0-rc.9", "2.10.0-rc.x"), true);
+  assert.equal(isVersionSkipped("2.10.0-rc.100000000000000000000", "2.10.0-rc.99999999999999999999"), false);
 });
 
 test("侧栏卡片提醒：跳过此版本、今日不再提示会藏起来；关闭弹窗只关弹窗，卡片还在", () => {

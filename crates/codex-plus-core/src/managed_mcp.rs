@@ -345,7 +345,7 @@ pub fn disabled_in_context(spec: &ManagedMcp, contents: &str) -> bool {
         == Some(false)
 }
 
-fn set_value_preserving_decor(
+pub(crate) fn set_value_preserving_decor(
     table: &mut dyn toml_edit::TableLike,
     key: &str,
     mut replacement: Value,

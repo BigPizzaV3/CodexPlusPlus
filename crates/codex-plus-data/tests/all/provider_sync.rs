@@ -1118,7 +1118,7 @@ fn provider_sync_journal_records_before_and_after_byte_lengths() {
         .unwrap()
         .replace(r#""model_provider":"openai""#, r#""model_provider":"target""#)
         .len() as u64;
-    let db = home.join("sqlite/state.db");
+    let db = home.join("sqlite/state_5.sqlite");
     create_state_db_with_providers(&db, &[("thread-1", "openai", 0)]);
     Connection::open(&db)
         .unwrap()
@@ -1169,8 +1169,8 @@ fn cross_database_failure_reports_backup_and_complete_or_conditional_partial_rec
         write_provider_config(&home, "target");
         let rollout = home.join("sessions/rollout-thread-1.jsonl");
         write_rollout(&rollout, "openai", "thread-1", "C:/workspace");
-        let a = home.join("sqlite/a.db");
-        let b = home.join("sqlite/b.db");
+        let a = home.join("sqlite/state_5.sqlite");
+        let b = home.join("state_5.sqlite");
         create_state_db_with_providers(&a, &[("thread-1", "openai", 0)]);
         create_state_db_with_providers(&b, &[("thread-1", "openai", 0)]);
         Connection::open(&b).unwrap().execute_batch("CREATE TRIGGER fixture_abort BEFORE UPDATE ON threads BEGIN SELECT RAISE(ABORT,'fixture failure'); END;").unwrap();
@@ -3566,7 +3566,7 @@ fn provider_sync_catalog_equal_timestamp_exclusions_are_order_independent() {
         fs::create_dir_all(&sqlite_dir).unwrap();
         write_provider_config(&home, "custom");
         for (path, kind) in [
-            sqlite_dir.join("a.db"), sqlite_dir.join("b.db"), home.join("state_5.sqlite"),
+            sqlite_dir.join("state_5.sqlite"), sqlite_dir.join("codex-dev.db"), home.join("state_5.sqlite"),
         ].iter().zip(order) {
             create_catalog_storage_copy_db(path, kind == 0, &["shared"]);
             if kind == 2 {
@@ -5225,4 +5225,293 @@ fn session_index_cleanup_write_failure_reports_backup_and_preserves_original() {
         fs::read_to_string(home.join("session_index.jsonl")).unwrap(),
         original
     );
+}
+
+#[test]
+fn sync_rebuild_uses_real_archived_file_and_ignores_other_hosts_and_independent_databases() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path();
+    fs::create_dir(home.join("sqlite")).unwrap();
+    write_provider_config(home, "target");
+    let db = home.join("state_5.sqlite");
+    let catalog = home.join("sqlite/codex-dev.db");
+    let copy = home.join("sqlite/independent-backup.sqlite");
+    let a = "019e1f2a-aaaa-7bbb-8ccc-0123456789ab";
+    let b = "019e1f2a-dddd-7eee-8fff-0123456789ab";
+    let own = home.join(format!("sessions/rollout-{a}.jsonl"));
+    let archived = home.join(format!("archived_sessions/rollout-{b}.jsonl"));
+    write_rollout(&own, "old", a, "/a");
+    write_rollout(&archived, "old", b, "/b");
+    write_rollout(
+        &home.join("sessions/rollout-ssh.jsonl"),
+        "old",
+        "ssh-only",
+        "/ssh",
+    );
+    create_remote_control_state_db(&db, &[(a, "old", 0, &own)]);
+    create_state_db_with_providers(&copy, &[(a, "independent", 0)]);
+    create_local_thread_catalog_db(&catalog, &[(b, "old"), ("ssh-only", "remote")]);
+    let cat = Connection::open(&catalog).unwrap();
+    cat.execute(
+        "UPDATE local_thread_catalog SET source_detail=?1",
+        [own.to_str().unwrap()],
+    )
+    .unwrap();
+    cat.execute_batch(
+        "INSERT INTO local_thread_catalog_hosts VALUES('ssh','ssh');
+        UPDATE local_thread_catalog SET host_id='ssh' WHERE thread_id='ssh-only';",
+    )
+    .unwrap();
+    let result = run_provider_sync(Some(home));
+    assert_eq!(result.status, ProviderSyncStatus::Synced, "{result:?}");
+    let state = Connection::open(&db).unwrap();
+    let row = state
+        .query_row(
+            "SELECT rollout_path, archived FROM threads WHERE id=?1",
+            [b],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .unwrap();
+    assert_eq!(row, (archived.to_string_lossy().into_owned(), 1));
+    assert_eq!(
+        state
+            .query_row(
+                "SELECT count(*) FROM threads WHERE id='ssh-only'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        cat.query_row(
+            "SELECT model_provider FROM local_thread_catalog WHERE host_id='ssh'",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        "remote"
+    );
+    assert_eq!(
+        Connection::open(&copy)
+            .unwrap()
+            .query_row("SELECT model_provider FROM threads", [], |row| row
+                .get::<_, String>(0))
+            .unwrap(),
+        "independent"
+    );
+    let deleted = codex_plus_data::delete_local_from_paths(
+        [db.clone()],
+        codex_plus_data::BackupStore::new(home.join("backups")),
+        &codex_plus_core::models::SessionRef::new(b, "B").unwrap(),
+        Some(home),
+    );
+    assert_eq!(
+        deleted.status,
+        codex_plus_core::models::DeleteStatus::LocalDeleted,
+        "{}",
+        deleted.message
+    );
+    assert!(own.exists());
+    assert!(!archived.exists());
+}
+
+#[test]
+fn changed_file_or_database_removes_thread_from_every_bulk_update() {
+    for (edit_file, edit_db) in [(true, true), (false, true), (true, false)] {
+        let home = tempdir().unwrap();
+        let root = home.path();
+        fs::create_dir(root.join("sqlite")).unwrap();
+        write_provider_config(root, "target");
+        let path = root.join("sessions/rollout-t.jsonl");
+        write_rollout(&path, "old", "t", "/scan");
+        let db_path = root.join("state_5.sqlite");
+        create_remote_control_state_db(&db_path, &[("t", "old", 0, &path)]);
+        let db = Connection::open(&db_path).unwrap();
+        db.execute("UPDATE threads SET cwd='/db', has_user_event=0", [])
+            .unwrap();
+        let catalog = root.join("sqlite/codex-dev.db");
+        create_local_thread_catalog_db(&catalog, &[("t", "old")]);
+        let result = run_provider_sync_with_target_and_progress(Some(root), None, |event| {
+            if event.phase == ProviderSyncProgressPhase::Planning {
+                if edit_file {
+                    write_rollout(&path, "newer", "t", "/newer");
+                }
+                if edit_db {
+                    db.execute(
+                        "UPDATE threads SET cwd='/newer', model_provider='newer'",
+                        [],
+                    )
+                    .unwrap();
+                }
+            }
+        });
+        assert_eq!(result.status, ProviderSyncStatus::Synced, "{result:?}");
+        assert_eq!(result.skipped_locked_rollout_files, vec![path.clone()]);
+        let row = db
+            .query_row(
+                "SELECT model_provider,cwd,has_user_event FROM threads",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .unwrap();
+        let expected = if edit_db {
+            ("newer", "/newer")
+        } else {
+            ("old", "/db")
+        };
+        assert_eq!(row, (expected.0.into(), expected.1.into(), 0));
+        assert_eq!(
+            Connection::open(catalog)
+                .unwrap()
+                .query_row(
+                    "SELECT model_provider FROM local_thread_catalog",
+                    [],
+                    |row| row.get::<_, String>(0)
+                )
+                .unwrap(),
+            "old"
+        );
+        assert!(fs::read_to_string(&path).unwrap().contains(if edit_file {
+            "newer"
+        } else {
+            "old"
+        }));
+    }
+}
+
+#[test]
+fn compressed_rollout_and_native_history_protect_index_and_bulk_sync_keeps_metadata_consistent() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path();
+    write_provider_config(home, "target");
+    let dir = home.join("sessions");
+    let raw = dir.join("rollout-compressed.jsonl");
+    write_rollout(&raw, "old", "compressed", "/old");
+    let compressed = raw.with_extension("jsonl.zst");
+    fs::write(
+        &compressed,
+        zstd::encode_all(&fs::read(&raw).unwrap()[..], 1).unwrap(),
+    )
+    .unwrap();
+    fs::remove_file(raw).unwrap();
+    let unusual = dir.join(format!("rollout-测{}.jsonl", "a".repeat(34)));
+    write_rollout(&unusual, "target", "unusual", "/old");
+    let legacy = json!({"type":"session_meta","payload":{"session_id":"local:legacy"}});
+    fs::write(
+        dir.join("older.jsonl.zst"),
+        zstd::encode_all(legacy.to_string().as_bytes(), 1).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("other.jsonl"),
+        json!({"type":"session_meta","id":"top"}).to_string(),
+    )
+    .unwrap();
+    let history = Connection::open(home.join("thread_history_1.sqlite")).unwrap();
+    history
+        .execute_batch(
+            "CREATE TABLE thread_turns(thread_id TEXT); CREATE TABLE thread_items(thread_id TEXT);
+        INSERT INTO thread_turns VALUES('turn'); INSERT INTO thread_items VALUES('item');",
+        )
+        .unwrap();
+    let index = ["compressed", "turn", "item", "unusual", "legacy", "top"]
+        .iter()
+        .map(|id| {
+            format!(
+                "{}\n",
+                json!({"id":id,"thread_name":"keep","updated_at":"2026-10-17T00:00:00Z"})
+            )
+        })
+        .collect::<String>();
+    fs::write(home.join("session_index.jsonl"), index).unwrap();
+    assert!(
+        preview_session_index_cleanup(Some(home))
+            .unwrap()
+            .candidates
+            .is_empty()
+    );
+    let db = home.join("state_5.sqlite");
+    create_state_db_with_providers(&db, &[("compressed", "old", 0)]);
+    let result = run_provider_sync(Some(home));
+    assert_eq!(result.status, ProviderSyncStatus::Synced, "{result:?}");
+    assert_eq!(result.changed_session_files, 1);
+    let decoded =
+        String::from_utf8(zstd::decode_all(fs::File::open(&compressed).unwrap()).unwrap()).unwrap();
+    assert!(decoded.contains(r#""model_provider":"target""#));
+    assert_eq!(
+        Connection::open(db)
+            .unwrap()
+            .query_row("SELECT model_provider FROM threads", [], |row| row
+                .get::<_, String>(0))
+            .unwrap(),
+        "target"
+    );
+}
+
+#[test]
+fn source_already_on_target_is_rechecked_before_writing_provider_indexes() {
+    let home = tempdir().unwrap();
+    let root = home.path();
+    write_provider_config(root, "target");
+    let path = root.join("sessions/rollout-t.jsonl");
+    write_rollout(&path, "target", "t", "/original");
+    let db_path = root.join("state_5.sqlite");
+    create_remote_control_state_db(&db_path, &[("t", "old", 0, &path)]);
+    let db = Connection::open(&db_path).unwrap();
+    db.execute("UPDATE threads SET cwd='/db', has_user_event=0", [])
+        .unwrap();
+    let result = run_provider_sync_with_target_and_progress(Some(root), None, |event| {
+        if event.phase == ProviderSyncProgressPhase::UpdatingIndexes {
+            write_rollout(&path, "newer", "t", "/changed-during-sync");
+        }
+    });
+    assert_eq!(result.status, ProviderSyncStatus::Synced, "{result:?}");
+    assert_eq!(result.skipped_locked_rollout_files, [path]);
+    let unchanged = db
+        .query_row(
+            "SELECT model_provider='old' AND cwd='/db' AND has_user_event=0 FROM threads",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap();
+    assert!(unchanged);
+}
+
+#[test]
+fn compressed_rollout_sync_failure_restores_decoded_content_and_leaves_no_pending_changes() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path();
+    write_provider_config(home, "target");
+    let raw = home.join("sessions/rollout-t.jsonl");
+    write_rollout(&raw, "old", "t", "/old");
+    let original = fs::read(&raw).unwrap();
+    let path = raw.with_extension("jsonl.zst");
+    fs::write(&path, zstd::encode_all(original.as_slice(), 3).unwrap()).unwrap();
+    fs::remove_file(raw).unwrap();
+    let db_path = home.join("state_5.sqlite");
+    create_remote_control_state_db(&db_path, &[("t", "old", 0, &path)]);
+    let db = Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_sync BEFORE UPDATE ON threads
+        BEGIN SELECT RAISE(ABORT,'blocked'); END",
+    )
+    .unwrap();
+    let failed = run_provider_sync(Some(home));
+    assert_eq!(failed.status, ProviderSyncStatus::Failed, "{failed:?}");
+    assert!(failed.recovery_errors.is_empty(), "{failed:?}");
+    assert_eq!(
+        zstd::decode_all(fs::File::open(&path).unwrap()).unwrap(),
+        original
+    );
+    db.execute_batch("DROP TRIGGER reject_sync").unwrap();
+    let retry = run_provider_sync(Some(home));
+    assert_eq!(retry.status, ProviderSyncStatus::Synced, "{retry:?}");
+    assert_eq!(retry.changed_session_files, 1);
 }

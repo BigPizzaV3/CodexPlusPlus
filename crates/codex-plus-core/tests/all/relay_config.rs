@@ -5529,6 +5529,29 @@ fn chatgpt_login(subject: &str, account: &str, generation: &str, last_refresh: &
     .to_string()
 }
 
+#[test]
+fn clearing_injection_and_legacy_official_profiles_keep_the_newer_login() {
+    let temp = tempfile::tempdir().unwrap();
+    let auth_path = temp.path().join("auth.json");
+    let live = chatgpt_login("user", "workspace", "new", "2026-10-02T00:00:00Z");
+    let saved = chatgpt_login("user", "workspace", "old", "2026-10-01T00:00:00Z");
+    std::fs::write(&auth_path, live).unwrap();
+    clear_relay_config_to_home_with_auth(temp.path(), Some(&saved)).unwrap();
+    let read = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&auth_path).unwrap()).unwrap();
+    assert_eq!(read()["tokens"]["refresh_token"], "refresh-new");
+    let profile = RelayProfile {
+        relay_mode: RelayMode::Official,
+        official_mix_api_key: false,
+        auth_contents: saved,
+        ..RelayProfile::default()
+    };
+    apply_relay_profile_to_home_with_switch_rules(temp.path(), &profile, "").unwrap();
+    assert_eq!(read()["tokens"]["refresh_token"], "refresh-new");
+    let other = chatgpt_login("user", "other", "other", "2026-10-01T00:00:00Z");
+    clear_relay_config_to_home_with_auth(temp.path(), Some(&other)).unwrap();
+    assert_eq!(read()["tokens"]["account_id"], "other");
+}
+
 /// 回归（#3129）：几个供应商各存着同一账号的旧登录快照。切过去时不能把快照里已经轮换掉的
 /// refresh token 写回 live，否则 Codex 重开就要求重新登录。
 #[test]

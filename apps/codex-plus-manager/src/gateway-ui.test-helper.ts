@@ -10,10 +10,21 @@ const bundle = buildSync({
   stdin: { resolveDir: import.meta.dirname, contents: `
     export { ProvidersView, ProviderAdder, useAccountLogin } from './GatewayProviders';
     export { ProviderRowReadings, providerRowSubtitle } from './ProviderRowReadings';
+    export { ProviderCredentialsHost } from './ProviderCredentialsHost';
+    export { ProviderCredentialsDialog } from './ProviderCredentialsDialog';
+    export { hasCredentialSettings } from './ProviderCredentials';
     export { ModelPicker } from './ProviderFormDialog';
+    export { ProviderModelsDialog } from './ProviderModelsDialog';
+    export { DynamicRoutingPanel } from './DynamicRoutingPanel';
     export { CodexModelGroupsSection, CodexProviderList } from './CodexConnectionMode';
     export { PoolProviderEditHost } from './CodexPoolEditHost';
-    export { DirectProxyField } from './RelayEditor';
+    export { DirectProxyField, RelayProfileDetail } from './RelayEditor';
+    export { useSettingsActions } from './use-settings-actions';
+    export { useContextEntries } from './use-context-entries';
+    export { useRelayActions } from './use-relay-actions';
+    export { useSessionSync } from './use-session-sync';
+    export { useAutoTakeover } from './use-auto-takeover';
+    export { useUpdates } from './use-updates';
     export { ProviderGatewayProxyFields } from './ProviderExtrasDialog';
     export { onOpenRequestLog } from './UsageTabs';
     export { RequestLogScreen } from './RequestLogScreen';
@@ -24,7 +35,7 @@ const bundle = buildSync({
     export { HubOverview } from './HubOverview';
     export { GatewayPage } from './GatewayPage';
     export { AppDialogHost } from './app-dialog';
-    export { healthItems, defaultSettings, CODEX_GATEWAY_RELAY_ID } from './app-shared';
+    export { healthItems, defaultSettings, normalizeSettings, CODEX_GATEWAY_RELAY_ID } from './app-shared';
     export { removeRelayProfile, relayProfileDeleteIssue, duplicateRelayProfile, reorderRelayProfiles, createRelayProfile } from './relay-profile-editing';
     export { SortableRows } from './SortableRows';
     export { MaintenanceScreen, GlobalSettingsScreen, AgentSettingsScreen, SharedServiceSettings } from './SettingsScreens';
@@ -84,6 +95,7 @@ export function gatewayUI(
     },
     "react-dom": { ...require("react-dom"), createPortal: (child: unknown) => child },
     "@tauri-apps/api/core": { invoke },
+    "@tauri-apps/api/event": { listen: async () => () => {} },
     "@tauri-apps/plugin-dialog": { open: options.pickDirectory ?? (() => { throw Error("unexpected dialog"); }) },
     "@dnd-kit/core": { ...require("@dnd-kit/core"), useSensor: (sensor: unknown) => sensor, useSensors: (...sensors: unknown[]) => sensors },
     "@dnd-kit/sortable": { ...require("@dnd-kit/sortable"), useSortable: options.sortable ?? (() => ({})) },

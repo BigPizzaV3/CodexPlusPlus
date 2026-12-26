@@ -148,6 +148,8 @@ test("all full saves require their own revision and conflicts preserve the calle
   const context = vm.createContext({
     invoke: async (_command: string, args: unknown) => { request = args; return { message: "settings_revision_conflict: newer settings exist", status: "failed" }; },
     retrySaveSettingsAfterConflict: async () => null,
+    settingsRequestSeqRef: { current: 0 },
+    isSuccessStatus: (status: string) => status === "ok",
   });
   vm.runInContext(ts.transpileModule(`const call = ${initializer}; globalThis.callTest = call;`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, context);
   const draft = { revision: "old", model: "draft-model" };
@@ -156,4 +158,24 @@ test("all full saves require their own revision and conflicts preserve the calle
   assert.deepEqual(draft, { revision: "old", model: "draft-model" });
   await assert.rejects(context.callTest("save_settings", { settings: { model: "unversioned" } }));
   assert.equal(request.expectedRevision, "");
+  const templateConflict = await context.callTest("save_settings", { settings: draft, expectedRevision: "old" });
+  assert.equal(templateConflict.status, "failed");
+  assert.equal(request.expectedRevision, "old");
+
+  // 慢回执对应的写入先完成。期间另一条独立命令提交了新版本，不能按回执顺序更新表单。
+  let release!: (value: unknown) => void;
+  const delayed = new Promise(resolve => { release = resolve; });
+  const latest = { status: "ok", settings: { revision: "new", authContents: "rotated" } };
+  const requests: string[] = [];
+  context.invoke = async (command: string) => {
+    requests.push(command);
+    return command === "save_settings" ? delayed : latest;
+  };
+  const first = context.callTest("save_settings", { settings: draft });
+  await context.callTest("skip_update_version", { version: "9" });
+  release({ status: "ok", settings: { revision: "old", authContents: "previous" }, message: "saved" });
+  const receipt = await first;
+  assert.equal(receipt.message, "saved");
+  assert.equal(receipt.settings, latest.settings);
+  assert.deepEqual(requests, ["save_settings", "skip_update_version", "load_settings"]);
 });

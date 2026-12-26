@@ -203,6 +203,7 @@ pub(crate) fn adapted_json(
         let value: Value = serde_json::from_slice(bytes)?;
         anyhow::ensure!(
             value.get("status").and_then(Value::as_str) == Some("completed")
+                && crate::gateway::chat_outbound::response_failure(&value).is_none()
                 && value.get("output").is_some_and(Value::is_array),
             "adapted response is not complete"
         );
@@ -313,7 +314,11 @@ mod tests {
 
     #[test]
     fn invalid_json_produces_no_executable_output() {
-        for bytes in [b"{}".as_slice(), b"not JSON".as_slice()] {
+        for bytes in [
+            b"{}".as_slice(),
+            b"not JSON".as_slice(),
+            br#"{"status":"completed","error":{"message":"denied"},"output":[]}"#.as_slice(),
+        ] {
             let (output, valid) =
                 adapted_json(bytes, &crate::responses_exec::ToolAdaptation::exec());
             assert!(!valid);

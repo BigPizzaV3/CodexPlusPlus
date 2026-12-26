@@ -133,6 +133,163 @@ test("optimistic backend writes apply to the page before their response arrives"
   assert.equal(context.codexPlusBackendSettings.codexAppMarkdownExport, false);
 });
 
+function settingsWriter() {
+  const source = fragment("40-backend-settings.js");
+  const events: Array<{ key: string; value: unknown; persisted: boolean }> = [];
+  const requests: Array<(response: unknown) => void> = [];
+  const errors: string[] = [];
+  const timers = new Set<() => void>();
+  const context = vm.createContext({
+    window: {},
+    setTimeout: (fn: () => void) => { timers.add(fn); return fn; },
+    clearTimeout: (fn: () => void) => timers.delete(fn),
+    document: { querySelector: () => null, querySelectorAll: () => [], activeElement: null },
+    codexPlusBackendSettingsSeq: 0, codexPlusBackendSettingsLoaded: true,
+    codexPlusBackendSettings: { a: false, b: false, dictation: { baseUrl: "initial", model: "original" } },
+    postJson: () => new Promise((resolve) => { requests.push(resolve); }),
+    refreshCodexPlusBackendToggles: () => {},
+    emitCodexPlusSettingsChanged: (key: string, value: unknown, persisted: boolean) => events.push({ key, value, persisted }),
+    showToast: (error: string) => errors.push(error),
+  });
+  vm.runInContext(source.slice(source.indexOf("  async function setBackendSetting("),
+    source.indexOf("  function syncCodexPlusBackendToggleButtons(")), context);
+  vm.runInContext(fragment("46-service-settings.js"), context);
+  const flush = () => {
+    for (const fn of [...timers]) {
+      timers.delete(fn);
+      fn();
+    }
+  };
+  return { context, events, requests, errors, flush };
+}
+
+test("业务错误仅恢复失败项，拒绝合并错误对象或广播成功", async () => {
+  const { context, requests, events, errors } = settingsWriter();
+  const a = context.setBackendSetting("a", true);
+  const b = context.setBackendSetting("b", true);
+  requests[1]({ a: false, b: true });
+  assert.equal(await b, true);
+  assert.equal(context.codexPlusBackendSettings.a, true, "其他字段的回执不能抹掉在途修改");
+  requests[0]({ status: "failed", message: "拒绝写入", a: true });
+  assert.equal(await a, false);
+  assert.equal(context.codexPlusBackendSettings.a, false);
+  assert.equal(context.codexPlusBackendSettings.b, true);
+  assert.equal("status" in context.codexPlusBackendSettings, false);
+  assert.deepEqual(events.filter((event) => event.persisted).map((event) => event.key), ["b"]);
+  assert.deepEqual(events.at(-1), { key: "a", value: false, persisted: false });
+  assert.equal(errors.length, 1);
+});
+
+test("不同开关乱序成功都通知，同一开关串行失败回到最后一次确认值", async () => {
+  const { context, requests, events } = settingsWriter();
+  const a = context.setBackendSetting("a", true);
+  const b = context.setBackendSetting("b", true);
+  requests[1]({ a: true, b: true });
+  requests[0]({ a: true, b: false });
+  await Promise.all([a, b]);
+  assert.deepEqual(events.filter((event) => event.persisted).map((event) => event.key).sort(), ["a", "b"]);
+  assert.equal(context.codexPlusBackendSettings.b, true);
+  const first = context.setBackendSetting("a", false);
+  const later = context.setBackendSetting("a", true);
+  assert.equal(requests.length, 3);
+  requests[2]({ a: false });
+  await first;
+  assert.equal(context.codexPlusBackendSettings.a, true);
+  requests[3]({ status: "failed" });
+  await later;
+  assert.equal(context.codexPlusBackendSettings.a, false);
+});
+
+test("用量设置与开关并发保存时，旧快照不能覆盖用量，失败回执不能触发成功事件", async () => {
+  const { context, requests, events, errors } = settingsWriter();
+  const source = fragment("40-backend-settings.js");
+  const start = source.indexOf('      const policy = target?.closest("[data-codex-plus-usage-policy]")');
+  const end = source.indexOf('      if (typeof handleCodexPlusExtensionConfigChange', start);
+  context.syncCodexPlusBackendToggleButtons = () => {};
+  context.usagePolicyDisplay = (value: number) => String(value);
+  vm.runInContext(`function changePolicy(target) {\n${source.slice(start, end)}\n}`, context);
+  const policy = {
+    name: "usageHistoryPreciseDays", dataset: { usageScale: "1" }, value: "30", valueAsNumber: 30,
+    closest() { return this; }, reportValidity: () => true,
+  };
+  context.codexPlusBackendSettings.usageHistoryPreciseDays = 60;
+  const toggle = context.setBackendSetting("a", true);
+  context.changePolicy(policy);
+  requests[1]({ a: true, usageHistoryPreciseDays: 30 });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  requests[0]({ a: true, usageHistoryPreciseDays: 60 });
+  await toggle;
+  assert.equal(context.codexPlusBackendSettings.usageHistoryPreciseDays, 30);
+  policy.value = "15";
+  policy.valueAsNumber = 15;
+  context.changePolicy(policy);
+  requests[2]({ status: "failed", usageHistoryPreciseDays: 15 });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(policy.value, "30");
+  assert.equal(context.codexPlusBackendSettings.usageHistoryPreciseDays, 30);
+  assert.deepEqual(events.filter(event => event.key === policy.name), [{ key: policy.name, value: 30, persisted: true }]);
+  assert.equal(errors.length, 1);
+});
+
+test("听写服务保存失败后重放下一条局部修改，保留成功事件与密码投影", async () => {
+  const { context, requests, events } = settingsWriter();
+  const url = context.setCodexPlusDictationFields({ baseUrl: "rejected" }, true);
+  const model = context.setCodexPlusDictationFields({ model: "later" }, true);
+  requests[0]({ status: "failed" });
+  assert.equal(await url, false);
+  assert.equal(context.codexPlusBackendSettings.dictation.baseUrl, "initial");
+  assert.equal(context.codexPlusBackendSettings.dictation.model, "later");
+  assert.equal(events.length, 0);
+  requests[1]({ dictation: { baseUrl: "initial", model: "later" } });
+  await model;
+  const secret = context.setCodexPlusDictationFields({ apiKey: "fixture" }, true);
+  assert.equal("apiKey" in context.codexPlusBackendSettings.dictation, false);
+  requests[2]({ dictation: { baseUrl: "initial", model: "later", apiKeyConfigured: true } });
+  await secret;
+  assert.deepEqual(events.map((event) => event.key), ["dictation", "dictation"]);
+  assert.equal(JSON.stringify(events).includes("fixture"), false);
+});
+
+test("异步回执等待当前字段失焦再重绘，不打断输入、选区和原生 change", async () => {
+  const { context, requests, flush } = settingsWriter();
+  let deferred: (() => void) | undefined;
+  const active = {
+    value: "later", selectionStart: 1, selectionEnd: 4,
+    matches: (selector: string) => selector === ".codex-plus-service-input",
+    addEventListener: (name: string, fn: () => void) => {
+      assert.equal(name, "focusout");
+      assert.equal(deferred, undefined);
+      deferred = fn;
+    },
+  };
+  let redraws = 0;
+  const section = {
+    contains: (node: unknown) => node === active, isConnected: true,
+    insertAdjacentHTML: () => { redraws++; }, remove: () => {},
+  };
+  context.document.querySelectorAll = () => [section];
+  context.renderCodexPlusDictationServiceSection = () => "";
+  const url = context.setCodexPlusDictationFields({ baseUrl: "saved" }, true);
+  assert.equal(redraws, 0, "从地址移到模型的 change 事件期间不能替换输入框");
+  context.document.activeElement = active;
+  flush();
+  requests[0]({ dictation: { baseUrl: "saved", model: "original" } });
+  await url;
+  flush();
+  context.refreshCodexPlusServiceSection("dictation");
+  assert.equal(redraws, 0);
+  assert.deepEqual([active.value, active.selectionStart, active.selectionEnd], ["later", 1, 4]);
+  const model = context.setCodexPlusDictationFields({ model: active.value }, true);
+  context.document.activeElement = null;
+  deferred!();
+  assert.equal(redraws, 0);
+  flush();
+  assert.equal(redraws, 1);
+  requests[1]({ dictation: { baseUrl: "saved", model: "later" } });
+  await model;
+  assert.equal(context.codexPlusBackendSettings.dictation.model, "later");
+});
+
 test("heartbeat reports changed keys and relay events for settings changed outside the page", async () => {
   const source = fragment("40-backend-settings.js");
   const events: Array<[string, any]> = [];

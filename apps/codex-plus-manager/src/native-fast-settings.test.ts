@@ -74,7 +74,7 @@ test("backend loads and saves publish only native Fast policy flags and tolerate
     });
     vm.runInContext([
       extractAsync(serviceTier, "loadBackendSettingsState"),
-      extractAsync(settingsPage, "setBackendSetting"),
+      settingsPage.slice(settingsPage.indexOf("  async function setBackendSetting("), settingsPage.indexOf("  function syncCodexPlusBackendToggleButtons(")),
     ].join("\n"), context);
     assert.equal(await context.loadBackendSettingsState(), true);
     if (surface === "absent-window") delete context.window;

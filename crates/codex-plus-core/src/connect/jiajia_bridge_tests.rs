@@ -1184,6 +1184,81 @@ async fn backfill_skips_cards_that_were_handled_meanwhile() {
 
 // ---------- 接进真实的消息循环 ----------
 
+#[tokio::test]
+async fn interrupted_batch_replays_only_the_unfinished_messages_before_advancing_cursor() {
+    use crate::connect::{WeixinConnectConfig, run_weixin_connect_with_jiajia, session_store::ConnectSessionStore};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConnectSessionStore::new(dir.path().join("state.json"));
+    let mut state = store.load().unwrap();
+    state.get_updates_buf = "before".into();
+    store.save(&state).unwrap();
+    let server = MockServer::start().await;
+    let stop = Arc::new(AtomicBool::new(false));
+    let polls = Arc::new(Mutex::new(Vec::new()));
+    let replies = Arc::new(Mutex::new(Vec::new()));
+    let messages: Vec<_> = (1..=3).map(|id| json!({
+        "message_id": id, "from_user_id": "me", "message_type": 1, "message_state": 2,
+        "item_list": [{"type": 1, "text_item": {"text": "/help"}}],
+        "context_token": format!("fixture-{id}")
+    })).collect();
+    let keys: Vec<_> = messages.iter().map(|message| {
+        serde_json::from_value::<WeixinMessage>(message.clone()).unwrap().dedup_key()
+    }).collect();
+    let (requested, finish) = (polls.clone(), stop.clone());
+    Mock::given(path("/ilink/bot/getupdates"))
+        .respond_with(move |request: &Request| {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let cursor = body["get_updates_buf"].as_str().unwrap();
+            requested.lock().unwrap().push(cursor.to_owned());
+            let batch = if cursor == "before" {
+                messages.clone()
+            } else {
+                finish.store(true, Ordering::SeqCst);
+                vec![]
+            };
+            ResponseTemplate::new(200).set_body_json(json!({"ret": 0, "msgs": batch, "get_updates_buf": "after"}))
+        })
+        .mount(&server)
+        .await;
+    let (sent, interrupt) = (replies.clone(), stop.clone());
+    Mock::given(path("/ilink/bot/sendmessage"))
+        .respond_with(move |request: &Request| {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let mut sent = sent.lock().unwrap();
+            sent.push(body["msg"]["context_token"].as_str().unwrap().to_owned());
+            if sent.len() == 2 {
+                interrupt.store(true, Ordering::SeqCst);
+            }
+            ResponseTemplate::new(200).set_body_json(json!({"ret": 0}))
+        })
+        .mount(&server)
+        .await;
+    let run = || run_weixin_connect_with_jiajia(
+        WeixinConnectConfig {
+            base_url: server.uri(), token: "fixture".into(), account_id: "batch-test".into(),
+            linked_user_id: "me".into(), work_dir: dir.path().display().to_string(),
+            ..Default::default()
+        },
+        stop.clone(), Default::default(), WeixinCodexPath::new(""),
+        crate::connect::outbound::OutboundPolicy::new(false, "", ""),
+        store.clone(), MockJiajia::new(), Arc::new(|_, _| {}),
+    );
+    tokio::time::timeout(Duration::from_secs(8), run()).await.unwrap().unwrap();
+    let interrupted = store.load().unwrap();
+    assert_eq!(interrupted.get_updates_buf, "before");
+    assert!(interrupted.is_processed(&keys[0]) && interrupted.is_processed(&keys[1]));
+    assert!(!interrupted.is_processed(&keys[2]));
+
+    stop.store(false, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(8), run()).await.unwrap().unwrap();
+    let completed = store.load().unwrap();
+    assert_eq!(completed.get_updates_buf, "after");
+    assert!(keys.iter().all(|key| completed.is_processed(key)));
+    assert_eq!(*polls.lock().unwrap(), ["before", "before", "after"]);
+    assert_eq!(*replies.lock().unwrap(), ["fixture-1", "fixture-2", "fixture-3"]);
+}
+
 /// 用假微信网关驱动真实的连接循环：本人的消息交给加加（不起 Codex），加加的回复由后台任务发回微信。
 #[tokio::test]
 async fn connect_loop_routes_owner_messages_to_jiajia_and_forwards_replies() {

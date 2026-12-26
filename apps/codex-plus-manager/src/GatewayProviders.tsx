@@ -81,7 +81,7 @@ import { ProviderExtrasDialog, ProviderLimitsDialog, ProviderNewApiAccessDialog,
 import { ProviderWindowsDialog, windowSummary, withUnlistedWindows, type WindowSyncPick } from "./ProviderWindowsDialog";
 import { withUnlistedAutoCompact } from "./gateway-auto-compact-model";
 import { ProviderReasoningDialog, reasoningSummary, type ReasoningSyncPick } from "./ProviderReasoningDialog";
-import { ProviderModelsDialog, type ModelSyncPicks } from "./ProviderModelsDialog";
+import { ProviderModelsDialog, type ModelEditContext } from "./ProviderModelsDialog";
 import { ProviderKeyList } from "./ProviderKeyList";
 import { providerRowSubtitle, ProviderRowReadings } from "./ProviderRowReadings";
 import { ProviderTestDialog } from "./ProviderTestDialog";
@@ -878,6 +878,7 @@ export function ProviderAdder({
           agentPicks={agentPicks}
           busy={busy}
           defaultProtocol={defaultProtocol}
+          codexDirect={effectiveScope === "codex" && directOnly}
           form={form}
           onCancel={() => {
             setForm(null);
@@ -982,10 +983,8 @@ function PoolRow({
     setWindowsOpen(null);
   };
   const newModels = entry.upstreamNew?.length ?? 0;
-  const saveModels = async (models: string[], defaultModel: string, sync: ModelSyncPicks | null) => {
-    // 同步勾选的改动先按同步写（被删模型的价格、窗口、思考等级一并清掉），再写最终列表和默认模型。
-    if (sync && !(await run(`sync-models:${entry.id}`, "apply_gateway_provider_models_sync", { id: entry.id, remove: sync.remove, add: sync.add }, t("从上游同步"), true))) return;
-    if (await run(`models:${entry.id}`, "save_gateway_provider_models", { id: entry.id, models, defaultModel }, t("保存模型列表"))) setModelsOpen(null);
+  const saveModels = async (models: string[], defaultModel: string, edit: ModelEditContext) => {
+    if (await run(`models:${entry.id}`, "save_gateway_provider_models", { id: entry.id, models, defaultModel, edit }, t("保存模型列表"))) setModelsOpen(null);
   };
   const price = priceSummary(entry);
   // 订阅账号和 OpenCode Go、Command Code 等 API Key 套餐能查额度（#3084）；后端给标志，首次查询前就显示这一行。
@@ -1332,10 +1331,11 @@ function PoolRow({
       {testKey !== undefined ? <ProviderTestDialog entry={entry} keyId={testKey} onEditSubscription={() => onEdit()} onClose={() => setTestKey(undefined)} /> : null}
       {modelsOpen ? (
         <ProviderModelsDialog
+          key={entry.id}
           busy={busy !== null}
           entry={entry}
           onCancel={() => setModelsOpen(null)}
-          onSave={(models, defaultModel, sync) => void saveModels(models, defaultModel, sync)}
+          onSave={saveModels}
           syncOnOpen={modelsOpen === "sync"}
         />
       ) : null}

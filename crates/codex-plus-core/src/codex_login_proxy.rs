@@ -71,7 +71,7 @@ fn load_config(dir: &Path) -> Option<ProxyConfig> {
 
 fn save_config(dir: &Path, config: &ProxyConfig) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir)?;
-    crate::settings::atomic_write(&dir.join(CONFIG_FILE), &serde_json::to_vec_pretty(config)?)
+    crate::settings::atomic_write_secret(&dir.join(CONFIG_FILE), &serde_json::to_vec_pretty(config)?)
 }
 
 /// 内存登录是否开着（下次由 Codex++ 启动 Codex 时生效）。

@@ -1,3 +1,4 @@
+use crate::rollout;
 use crate::storage::{has_table, json_to_sql_value, select_dicts};
 pub use crate::sync_journal::ProviderSyncDatabaseOutcome;
 use crate::sync_journal::{Snapshot as SqliteSnapshot, SyncJournal};
@@ -477,6 +478,8 @@ struct BulkSessionRewritePlan {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct BulkSessionScan {
+    source_threads: HashMap<PathBuf, String>,
+    source_stamps: HashMap<PathBuf, (u64, Option<SystemTime>)>,
     rewrite_plans: Vec<BulkSessionRewritePlan>,
     skipped_locked_rollout_files: Vec<PathBuf>,
     encrypted_content_counts: HashMap<String, usize>,
@@ -543,6 +546,7 @@ struct CatalogRepairThread {
     cwd: String,
     source_kind: String,
     source_detail: String,
+    archived: bool,
     model_provider: String,
     git_branch: Option<String>,
     thread_source: Option<String>,
@@ -690,7 +694,7 @@ pub fn prepare_thread_provider(
             && let Some(host) = local_catalog_host_id(&db)?
         {
             let count: i64 = db.query_row(
-                "SELECT COUNT(*) FROM local_thread_catalog WHERE host_id = ?1 AND thread_id = ?2",
+                "SELECT COUNT(*) FROM local_thread_catalog WHERE host_id COLLATE BINARY = ?1 AND thread_id = ?2",
                 (&host, thread_id), |row| row.get(0),
             )?;
             if count != 0 {
@@ -721,7 +725,7 @@ pub fn prepare_thread_provider(
         && let Some(host) = local_catalog_host_id(&tx)?
     {
         let provider: Option<String> = tx.query_row(
-            "SELECT model_provider FROM local_thread_catalog WHERE host_id = ?1 AND thread_id = ?2",
+            "SELECT model_provider FROM local_thread_catalog WHERE host_id COLLATE BINARY = ?1 AND thread_id = ?2",
             (&host, thread_id), |row| row.get(0),
         ).optional()?;
         if let Some(provider) = provider {
@@ -782,7 +786,7 @@ pub fn prepare_thread_provider(
         anyhow::ensure!(rows == 1, "Canonical thread provider CAS conflict");
         if catalog_needs_update && let Some(host) = &catalog_host {
             let changed = tx.execute(
-                "UPDATE local_thread_catalog SET model_provider = ?1 WHERE host_id = ?2 AND thread_id = ?3 AND model_provider = ?4",
+                "UPDATE local_thread_catalog SET model_provider = ?1 WHERE host_id COLLATE BINARY = ?2 AND thread_id = ?3 AND model_provider = ?4",
                 (target_provider, host, thread_id, source_provider),
             )?;
             anyhow::ensure!(changed == 1, "Local catalog provider CAS conflict");
@@ -1304,6 +1308,12 @@ where
     let mut failure_result: Option<ProviderSyncResult> = None;
     let sync_result = (|| -> anyhow::Result<ProviderSyncResult> {
         let sqlite_paths = provider_sync_db_paths(&home);
+        let mut databases = HashMap::new();
+        for path in &sqlite_paths {
+            if path.try_exists()? {
+                databases.insert(path.clone(), SqliteSnapshot::capture(&open_sqlite_read_only(path)?)?);
+            }
+        }
         let thread_kinds = sqlite_provider_sync_thread_kinds(&sqlite_paths)?;
         let repair_audit = match audit_provider_sync_state(&home, &sqlite_paths) {
             Ok(audit) => audit,
@@ -1328,6 +1338,8 @@ where
             &mut report_progress,
         )?;
         let BulkSessionScan {
+            source_threads,
+            source_stamps,
             rewrite_plans,
             skipped_locked_rollout_files: mut scanned_skipped_rollout_files,
             encrypted_content_counts,
@@ -1436,9 +1448,50 @@ where
         ));
         let mut journal = SyncJournal::new(&backup_dir)?;
         failure_result.as_mut().unwrap().recovery_journal_path = Some(journal.path().to_path_buf());
+        // 变动线程整轮排除，包括同一逻辑会话的其他分片、侧栏修复和主表补建。
+        let mut skipped_threads = HashSet::new();
+        let locked = scanned_skipped_rollout_files.iter().collect::<HashSet<_>>();
+        let original_paths = databases.keys().cloned().collect::<HashSet<_>>();
+        for (path, original) in databases {
+            let current = SqliteSnapshot::capture(&open_sqlite_read_only(&path)?)?;
+            skipped_threads.extend(original.changed_threads(&current));
+            if !locked.is_empty() {
+                // 被占用的续接文件无法读头。物理 UUID 不一定是需要跳过的逻辑 ID。
+                for (id, raw) in current.registered_rollouts() {
+                    if rollout_path_candidates(&home, raw).iter().any(|path| {
+                        locked.contains(path) || locked.contains(&path.with_extension("jsonl.zst"))
+                    }) {
+                        skipped_threads.insert(id.to_owned());
+                    }
+                }
+            }
+            journal.expect_database(path, current);
+        }
+        let source_changed = |path: &Path| {
+            source_stamps.get(path) != fs::metadata(path).ok()
+                .map(|meta| (meta.len(), meta.modified().ok())).as_ref()
+        };
+        for (path, id) in &source_threads {
+            if source_changed(path) {
+                skipped_threads.insert(id.clone());
+            }
+        }
+        for path in &scanned_skipped_rollout_files {
+            if let Some(id) = source_threads.get(path) {
+                skipped_threads.insert(id.clone());
+            }
+        }
+        for (path, id) in &source_threads {
+            if skipped_threads.contains(id) {
+                scanned_skipped_rollout_files.push(path.clone());
+            }
+        }
         let mut rollout_journal = Vec::new();
         let mut eligible_rewrite_plans = Vec::new();
         for plan in &rewrite_plans {
+            if source_threads.get(&plan.path).is_some_and(|id| skipped_threads.contains(id)) {
+                continue;
+            }
             let mut writer = HashingWriter::new(std::io::sink());
             // 规划之后才被独占打开的 rollout（Windows 共享冲突）与重写阶段一样跳过，
             // 不能让一个被锁的文件把整次同步打成失败。
@@ -1472,6 +1525,19 @@ where
                 scanned_skipped_rollout_files.push(plan.path.clone());
             }
         }
+        for path in &scanned_skipped_rollout_files {
+            if let Some(id) = source_threads.get(path) {
+                skipped_threads.insert(id.clone());
+            }
+        }
+        eligible_rewrite_plans.retain(|plan| {
+            !source_threads.get(&plan.path).is_some_and(|id| skipped_threads.contains(id))
+        });
+        rollout_journal.retain(|entry| {
+            !source_threads.get(&entry.path).is_some_and(|id| skipped_threads.contains(id))
+        });
+        scanned_skipped_rollout_files.sort();
+        scanned_skipped_rollout_files.dedup();
         journal.prepare_rollouts(rollout_journal)?;
         let applied = match apply_bulk_session_rewrite_plans(
             &eligible_rewrite_plans,
@@ -1518,6 +1584,28 @@ where
                     .map(|change| change.plan.path.clone())
                     .collect::<Vec<_>>(),
             )?;
+            for path in &applied.skipped_locked_rollout_files {
+                if let Some(id) = source_threads.get(path) {
+                    skipped_threads.insert(id.clone());
+                }
+            }
+            let current_paths = provider_sync_db_paths(&home).into_iter()
+                .filter(|path| path.is_file()).collect::<HashSet<_>>();
+            anyhow::ensure!(current_paths == original_paths, "SQLite databases changed during sync");
+            let rewritten = applied.changes.iter().map(|change| &change.plan.path).collect::<HashSet<_>>();
+            for (path, id) in &source_threads {
+                if !rewritten.contains(path) && source_changed(path) {
+                    skipped_threads.insert(id.clone());
+                    scanned_skipped_rollout_files.push(path.clone());
+                }
+            }
+            for change in &applied.changes {
+                anyhow::ensure!(
+                    rollout_hash(&change.plan.path)? == change.rewritten_sha256,
+                    "rollout changed before updating indexes"
+                );
+            }
+            subagent_thread_ids.extend(skipped_threads.iter().cloned());
             let sqlite_updates = apply_sqlite_update_for_paths(
                 &sqlite_paths,
                 &target_provider,
@@ -1531,6 +1619,7 @@ where
                 &home,
                 &sqlite_paths,
                 &target_provider,
+                &skipped_threads,
                 Some(&mut journal),
             )?;
             sqlite_updates.catalog_insert_rows = catalog_repairs.inserted_rows;
@@ -1544,6 +1633,7 @@ where
                 &home,
                 &sqlite_paths,
                 &target_provider,
+                &skipped_threads,
                 Some(&mut journal),
             )?;
             let updated_workspace_roots =
@@ -1684,10 +1774,14 @@ fn rebuild_missing_canonical_thread_rows(
     home: &Path,
     sqlite_paths: &[PathBuf],
     target_provider: &str,
+    skipped: &HashSet<String>,
     mut journal: Option<&mut SyncJournal>,
 ) -> anyhow::Result<usize> {
     let mut rebuilt = 0usize;
     for thread in collect_rebuildable_canonical_threads(home, sqlite_paths, target_provider)? {
+        if skipped.contains(&thread.id) {
+            continue;
+        }
         for path in sqlite_paths {
             if !path.exists() {
                 continue;
@@ -1753,32 +1847,61 @@ fn collect_rebuildable_canonical_threads(
     for path in sqlite_paths {
         canonical_thread_ids.extend(sqlite_table_ids(path, "threads", "id")?);
     }
-    let current_rollout_ids = rollout_files(home)?
-        .into_iter()
-        .filter_map(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .and_then(rollout_thread_id_from_filename)
-        })
-        .collect::<HashSet<_>>();
-
-    // issue #2199：这是「删了又回来」的另一条重建入口——catalog 里还有行、canonical
-    // `threads` 里没有、rollout 文件还在，就会被补回列表。已被删除的会话要排除在外。
-    let thread_tombstones = load_thread_tombstones(home);
-    let mut rebuildable = Vec::new();
+    let tombstones = load_thread_tombstones(home);
+    let mut candidates = HashMap::new();
     for path in sqlite_paths {
         for thread in catalog_only_threads_for_path(path, &canonical_thread_ids)? {
-            if thread_tombstones.contains(&thread.id) {
-                continue;
-            }
-            if current_rollout_ids.contains(&thread.id) {
-                rebuildable.push(CatalogRepairThread {
-                    model_provider: target_provider.to_string(),
-                    ..thread
-                });
+            if !tombstones.contains(&thread.id) {
+                candidates.entry(thread.id.clone()).or_insert(thread);
             }
         }
     }
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let owners = rollout::recorded_owners_in(
+        home,
+        codex_plus_core::codex_sqlite::codex_session_db_paths_from_home(home),
+    )?;
+    // 文件名是物理分片 ID，目录的 source_detail 可能为空、过期，甚至误指其他会话。
+    let mut segments = HashMap::<String, Vec<(PathBuf, Option<String>)>>::new();
+    for path in rollout_files(home)? {
+        let Ok(Some(meta)) = rollout::header(&path) else {
+            continue;
+        };
+        if candidates.contains_key(&meta.id) {
+            segments
+                .entry(meta.id)
+                .or_default()
+                .push((path, meta.history_base));
+        }
+    }
+    let mut rebuildable = Vec::new();
+    for (id, mut thread) in candidates {
+        let Some(files) = segments.get(&id) else {
+            continue;
+        };
+        let parents = files
+            .iter()
+            .filter_map(|(_, parent)| parent.as_deref())
+            .collect::<HashSet<_>>();
+        let mut leaves = files.iter().filter(|(path, _)| {
+            rollout::physical_id(path)
+                .is_none_or(|uuid| !parents.contains(uuid.to_string().as_str()))
+        });
+        let Some((path, _)) = leaves.next() else {
+            continue;
+        };
+        if leaves.next().is_some() || owners.contains_key(&fs::canonicalize(path)?) {
+            continue;
+        }
+        let Some(raw) = path.to_str() else { continue };
+        thread.source_detail = raw.to_owned();
+        thread.archived = path.starts_with(home.join("archived_sessions"));
+        thread.model_provider = target_provider.to_owned();
+        rebuildable.push(thread);
+    }
+    rebuildable.sort_by(|left, right| left.id.cmp(&right.id));
     Ok(rebuildable)
 }
 
@@ -1803,10 +1926,11 @@ fn catalog_only_threads_for_path(
     let git_branch = text_expr(&columns, "git_branch", "NULL");
     let created_at = text_expr(&columns, "source_created_at", "0");
     let updated_at = text_expr(&columns, "source_updated_at", "0");
+    let scope = local_catalog_scope(&db, &columns)?;
     let sql = format!(
         "SELECT thread_id, {display_title}, {created_at}, {updated_at}, {cwd}, \
          {source_kind}, {source_detail}, {git_branch}, {thread_source} \
-         FROM local_thread_catalog WHERE COALESCE(thread_id, '') <> ''"
+         FROM local_thread_catalog WHERE COALESCE(thread_id, '') <> ''{scope}"
     );
     let mut stmt = db.prepare(&sql)?;
     let rows = stmt.query_map([], |row| {
@@ -1852,6 +1976,7 @@ fn catalog_only_threads_for_path(
             cwd,
             source_kind,
             source_detail,
+            archived: false,
             model_provider: String::new(),
             git_branch,
             thread_source,
@@ -1887,8 +2012,7 @@ fn canonical_thread_insert_values(columns: &[&str], thread: &CatalogRepairThread
         .map(|column| match *column {
             "id" => SqlValue::Text(thread.id.clone()),
             "model_provider" => SqlValue::Text(thread.model_provider.clone()),
-            // archived 一定是 0：只补「能出现在列表里」的会话。
-            "archived" => SqlValue::Integer(0),
+            "archived" => SqlValue::Integer(i64::from(thread.archived)),
             "has_user_event" => SqlValue::Integer(1),
             "cwd" => SqlValue::Text(thread.cwd.clone()),
             "title" => SqlValue::Text(thread.display_title.clone()),
@@ -1971,8 +2095,8 @@ fn provider_sync_message_with_audit(message: &str, audit: &ProviderSyncAudit) ->
 }
 
 fn provider_sync_db_paths(home: &Path) -> Vec<PathBuf> {
-    let mut paths = codex_plus_core::codex_sqlite::codex_session_db_paths_from_home(home);
-    for path in codex_plus_core::codex_sqlite::codex_thread_reference_db_paths_from_home(home) {
+    let mut paths = codex_plus_core::codex_sqlite::writable_session_db_paths_from_home(home);
+    for path in codex_plus_core::codex_sqlite::writable_thread_reference_db_paths_from_home(home) {
         if !paths.iter().any(|candidate| candidate == &path) {
             paths.push(path);
         }
@@ -2002,14 +2126,6 @@ fn audit_provider_sync_state(
         .collect::<Vec<_>>();
     let rollout_paths = rollout_files(home)?;
     let scanned_rollout_files = rollout_paths.len();
-    let current_rollout_ids = rollout_paths
-        .iter()
-        .filter_map(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .and_then(rollout_thread_id_from_filename)
-        })
-        .collect::<HashSet<_>>();
     let mut audit = ProviderSyncAudit {
         scanned_rollout_files,
         rollout_files_already_on_target: 0,
@@ -2027,6 +2143,9 @@ fn audit_provider_sync_state(
         return Ok(audit);
     }
 
+    let current_rollout_ids = rollout_paths.iter()
+        .filter_map(|path| rollout::header(path).ok().flatten().map(|meta| meta.id))
+        .collect::<HashSet<_>>();
     let backup_database_ids = backup_database_thread_ids(home)?;
     let with_current_rollout = catalog_only
         .iter()
@@ -2704,10 +2823,7 @@ fn scan_bulk_rollout(
             .original_session_meta_lines
             .push(record_line.to_string());
         if facts.thread_id.is_none() {
-            facts.thread_id = payload
-                .get("id")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
+            facts.thread_id = rollout::session_meta_id(&record).map(str::to_owned);
         }
         if facts.cwd.is_none() {
             facts.cwd = payload
@@ -2779,6 +2895,9 @@ fn scan_bulk_session_rewrites_with_parser(
         let file = match File::open(path) {
             Ok(file) => file,
             Err(error) if is_locked_io_error(&error) => {
+                if let Some(id) = rollout::physical_id(path) {
+                    scan.source_threads.insert(path.clone(), id.to_string());
+                }
                 scan.skipped_locked_rollout_files.push(path.clone());
                 report_scan_progress(
                     report_progress,
@@ -2791,31 +2910,33 @@ fn scan_bulk_session_rewrites_with_parser(
             Err(error) => return Err(error.into()),
         };
 
-        let mut reader = BufReader::with_capacity(64 * 1024, file);
-        let (facts, mut original_sha256) = scan_bulk_rollout(
-            &mut reader,
-            target_provider,
-            &parse_record,
-            hash_all_sources,
-        )?;
-        let is_explicit_user = facts
-            .thread_id
-            .as_ref()
-            .is_some_and(|id| explicit_user_thread_ids.contains(id));
-        let excluded = facts.rollout_marks_non_root_agent
-            || (!is_explicit_user
-                && facts
-                    .thread_id
-                    .as_ref()
-                    .is_some_and(|id| excluded_thread_ids.contains(id)));
-        if facts.rewrite_needed && !excluded && original_sha256.is_none() {
-            original_sha256 = Some(hash_bulk_rollout_plan(
-                &mut reader,
-                target_provider,
-                &parse_record,
-                &facts,
-            )?);
+        let metadata = file.metadata()?;
+        scan.source_stamps.insert(path.clone(), (metadata.len(), metadata.modified().ok()));
+        let (facts, original_sha256) = if rollout::compressed(path) {
+            let mut reader = BufReader::new(zstd::stream::read::Decoder::new(file)?);
+            scan_bulk_rollout(&mut reader, target_provider, &parse_record, true)?
+        } else {
+            let mut reader = BufReader::with_capacity(64 * 1024, file);
+            let (facts, mut original_sha256) = scan_bulk_rollout(
+                &mut reader, target_provider, &parse_record, hash_all_sources,
+            )?;
+            if facts.rewrite_needed && original_sha256.is_none()
+                && !facts.rollout_marks_non_root_agent
+                && facts.thread_id.as_ref().is_none_or(|id| {
+                    explicit_user_thread_ids.contains(id) || !excluded_thread_ids.contains(id)
+                })
+            {
+                original_sha256 = Some(hash_bulk_rollout_plan(
+                    &mut reader, target_provider, &parse_record, &facts,
+                )?);
+            }
+            (facts, original_sha256)
+        };
+        if let Some(id) = &facts.thread_id {
+            scan.source_threads.insert(path.clone(), id.clone());
         }
+        let is_explicit_user = facts.thread_id.as_ref()
+            .is_some_and(|id| explicit_user_thread_ids.contains(id));
         let BulkRolloutFacts {
             session_meta_count,
             thread_id,
@@ -3194,14 +3315,9 @@ fn rewrite_rollout_session_meta_providers_for_threads(
 }
 
 fn rollout_files(home: &Path) -> anyhow::Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    for dirname in SESSION_DIRS {
-        let root = home.join(dirname);
-        if root.exists() {
-            collect_rollout_files(&root, &mut files)?;
-        }
-    }
-    files.sort();
+    let mut files = rollout::files(home)?;
+    files.retain(|path| path.file_name().and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("rollout-")));
     Ok(files)
 }
 
@@ -3210,7 +3326,7 @@ fn collect_live_thread_ids(
     sqlite_paths: &[PathBuf],
 ) -> anyhow::Result<HashSet<String>> {
     let mut ids = HashSet::new();
-    for path in rollout_files(home)? {
+    for path in rollout::files(home)? {
         if let Some(id) = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -3218,12 +3334,7 @@ fn collect_live_thread_ids(
         {
             ids.insert(id);
         }
-        let file = match File::open(&path) {
-            Ok(file) => file,
-            Err(error) if is_locked_io_error(&error) => continue,
-            Err(error) => return Err(error.into()),
-        };
-        let mut reader = BufReader::new(file);
+        let mut reader = rollout::reader(&path)?;
         let mut line = String::new();
         loop {
             line.clear();
@@ -3234,16 +3345,7 @@ fn collect_live_thread_ids(
             let Ok(record) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
-            if record.get("type").and_then(Value::as_str) != Some("session_meta") {
-                continue;
-            }
-            if let Some(id) = record
-                .get("payload")
-                .and_then(Value::as_object)
-                .and_then(|payload| payload.get("id"))
-                .and_then(Value::as_str)
-                .filter(|id| !id.trim().is_empty())
-            {
+            if let Some(id) = rollout::session_meta_id(&record) {
                 ids.insert(id.to_string());
             }
         }
@@ -3251,16 +3353,15 @@ fn collect_live_thread_ids(
     for path in sqlite_paths {
         ids.extend(sqlite_thread_ids(path)?);
     }
+    let history = codex_plus_core::codex_sqlite::codex_thread_history_db_path_from_home(home);
+    ids.extend(sqlite_thread_ids(&history)?);
     Ok(ids)
 }
 
 fn rollout_thread_id_from_filename(name: &str) -> Option<String> {
+    let name = name.strip_suffix(".zst").unwrap_or(name);
     let stem = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
-    let bytes = stem.as_bytes();
-    if bytes.len() < 36 {
-        return None;
-    }
-    let candidate = &stem[stem.len() - 36..];
+    let candidate = stem.get(stem.len().checked_sub(36)?..)?;
     let valid = candidate
         .chars()
         .enumerate()
@@ -3272,13 +3373,15 @@ fn rollout_thread_id_from_filename(name: &str) -> Option<String> {
 }
 
 fn sqlite_thread_ids(path: &Path) -> anyhow::Result<HashSet<String>> {
-    if !path.exists() {
+    if !path.try_exists()? {
         return Ok(HashSet::new());
     }
     let db = open_sqlite_read_only(path)?;
     let mut ids = HashSet::new();
     for (table, column) in [
         ("threads", "id"),
+        ("thread_turns", "thread_id"),
+        ("thread_items", "thread_id"),
         ("local_thread_catalog", "thread_id"),
         ("automation_runs", "thread_id"),
         ("inbox_items", "thread_id"),
@@ -3331,8 +3434,9 @@ fn sqlite_user_thread_ids(path: &Path) -> anyhow::Result<HashSet<String>> {
     }
     let source_kind = text_expr(&columns, "source_kind", "''");
     let thread_source = text_expr(&columns, "thread_source", "NULL");
+    let scope = local_catalog_scope(&db, &columns)?;
     let sql = format!(
-        "SELECT thread_id, {source_kind}, {thread_source} FROM local_thread_catalog WHERE COALESCE(thread_id, '') <> ''"
+        "SELECT thread_id, {source_kind}, {thread_source} FROM local_thread_catalog WHERE COALESCE(thread_id, '') <> ''{scope}"
     );
     let mut ids = HashSet::new();
     for row in db.prepare(&sql)?.query_map([], |row| {
@@ -3580,12 +3684,37 @@ pub fn session_index_lines_for_thread(
 /// Best-effort: returns `Ok(0)` without writing when the file is missing or
 /// changed since it was read, so a delete flow never clobbers fresh entries.
 pub fn remove_session_index_entry(codex_home: &Path, thread_id: &str) -> anyhow::Result<usize> {
+    remove_session_index_entries(codex_home, thread_id, None)
+}
+
+pub(crate) fn remove_backed_up_index_entries(
+    home: &Path,
+    thread_id: &str,
+    expected: Option<&Value>,
+) -> anyhow::Result<()> {
+    let lines = expected.and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let removed = remove_session_index_entries(home, thread_id, Some(lines))?;
+    anyhow::ensure!(removed == lines.len(), "session_index.jsonl changed before cleanup");
+    Ok(())
+}
+
+fn remove_session_index_entries(
+    codex_home: &Path,
+    thread_id: &str,
+    expected: Option<&[Value]>,
+) -> anyhow::Result<usize> {
     let path = codex_home.join("session_index.jsonl");
     if !path.exists() {
         return Ok(0);
     }
     let original_bytes = fs::read(&path)?;
     let original_text = String::from_utf8(original_bytes.clone())?;
+    if let Some(expected) = expected {
+        let actual = original_text.split_inclusive('\n').map(|segment| split_line_ending(segment).0)
+            .filter(|line| known_session_index_candidate(line).is_some_and(|row| row.id == thread_id));
+        anyhow::ensure!(actual.eq(expected.iter().filter_map(Value::as_str)),
+            "session_index.jsonl changed before cleanup");
+    }
     let plan = SessionIndexPlan {
         path,
         original_bytes,
@@ -3675,6 +3804,50 @@ pub(crate) fn retention_sidebar_paths(home: &Path) -> anyhow::Result<Vec<PathBuf
     Ok(paths.into_iter().collect())
 }
 
+/// 新目录按已登记的本机 host 限定写入范围。无 host 表的旧版只认字面量 local。
+pub(crate) fn local_catalog_scope(
+    db: &Connection,
+    columns: &HashSet<String>,
+) -> anyhow::Result<&'static str> {
+    if !columns.contains("host_id") {
+        return Ok("");
+    }
+    let hosts = table_columns(db, "local_thread_catalog_hosts")?;
+    if hosts.is_empty() {
+        return Ok(" AND host_id COLLATE BINARY = 'local'");
+    }
+    if !hosts.contains("host_id") {
+        return Ok(" AND 0");
+    }
+    if hosts.contains("host_kind") {
+        Ok(
+            " AND host_id COLLATE BINARY IN (SELECT host_id FROM local_thread_catalog_hosts
+            WHERE trim(host_id) <> '' GROUP BY host_id COLLATE BINARY
+            HAVING count(*) = 1 AND lower(host_kind) = 'local')",
+        )
+    } else {
+        Ok(" AND host_id COLLATE BINARY = 'local' AND
+            (SELECT count(*) FROM local_thread_catalog_hosts WHERE host_id COLLATE BINARY = 'local') = 1")
+    }
+}
+
+fn manual_catalog_rows(
+    db: &Connection,
+    table: &str,
+    thread_id: &str,
+) -> anyhow::Result<Vec<Value>> {
+    let columns = table_columns(db, table)?;
+    if !columns.contains("thread_id") {
+        return Ok(Vec::new());
+    }
+    let scope = local_catalog_scope(db, &columns)?;
+    select_dicts(
+        db,
+        &format!("SELECT * FROM {table} WHERE thread_id = ?1{scope}"),
+        &[&thread_id],
+    )
+}
+
 fn verified_sidebar_host(db: &Connection, host_id: &str) -> anyhow::Result<bool> {
     let columns = table_columns(db, "local_thread_catalog_hosts")?;
     if host_id.trim().is_empty() || !columns.contains("host_id") {
@@ -3689,7 +3862,7 @@ fn verified_sidebar_host(db: &Connection, host_id: &str) -> anyhow::Result<bool>
     };
     let count: bool = db.query_row(
         &format!("SELECT count(*) = 1 AND sum(CASE WHEN 1 = 1{scope} THEN 1 ELSE 0 END) = 1
-                  FROM local_thread_catalog_hosts WHERE host_id = ?1"),
+                  FROM local_thread_catalog_hosts WHERE host_id COLLATE BINARY = ?1"),
         [host_id],
         |row| row.get(0),
     )?;
@@ -3810,7 +3983,7 @@ pub(crate) fn remove_local_retention_sidebar(
             }
             for (host, count) in hosts {
                 let affected = tx.execute(
-                    &format!("DELETE FROM {table} WHERE thread_id = ?1 AND host_id = ?2"),
+                    &format!("DELETE FROM {table} WHERE thread_id = ?1 AND host_id COLLATE BINARY = ?2"),
                     [thread_id, host],
                 )?;
                 anyhow::ensure!(affected == count, "sidebar catalog delete conflict");
@@ -3823,7 +3996,7 @@ pub(crate) fn remove_local_retention_sidebar(
         update_local_catalog_metadata(&tx, &metadata_columns, removed)?;
         tx.commit()?;
     }
-    remove_thread_from_global_state(home, thread_id)?;
+    remove_thread_from_global_state(home, thread_id, &expected["global_state"])?;
     crate::retention_state::checked_entry(&thread_tombstone_path(home), false)?;
     record_thread_tombstone(home, thread_id)?;
     Ok(())
@@ -3838,8 +4011,8 @@ fn snapshot_catalog_paths(home: &Path, snapshot: &Value) -> anyhow::Result<HashS
     }
 }
 
-/// Restore a previously captured sidebar snapshot. Existing values are kept so
-/// an undo cannot overwrite changes made after deletion.
+/// Restore a previously captured sidebar snapshot. Reject conflicting values
+/// before replacing any thread-specific data.
 pub fn restore_thread_sidebar_references(
     codex_home: &Path,
     snapshot: &Value,
@@ -3849,7 +4022,7 @@ pub fn restore_thread_sidebar_references(
         .get("thread_id")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let mut restored = restore_thread_to_global_state(codex_home, thread_id, snapshot)?;
+    let mut restored = restore_thread_to_global_state(codex_home, thread_id, snapshot, false)?;
     restored += restore_thread_to_catalog_dbs(codex_home, thread_id, snapshot)?;
     // issue #2199：撤销删除要连墓碑一起撤，否则恢复的会话在下次修复时又被跳过。
     // 放在恢复之后：恢复本身可能失败，但用户的「恢复」意图已经明确表达。
@@ -3871,6 +4044,9 @@ pub fn validate_thread_sidebar_snapshot(codex_home: &Path, snapshot: &Value) -> 
         .and_then(Value::as_str)
         .filter(|id| !id.trim().is_empty())
         .ok_or_else(|| anyhow::anyhow!("sidebar snapshot is missing thread_id"))?;
+    if snapshot["local_only"] != true {
+        restore_thread_to_global_state(codex_home, thread_id, snapshot, true)?;
+    }
     if let Some(catalog) = snapshot.get("catalog") {
         let entries = catalog
             .as_array()
@@ -3897,18 +4073,12 @@ pub fn validate_thread_sidebar_snapshot(codex_home: &Path, snapshot: &Value) -> 
                 .get("rows")
                 .and_then(Value::as_array)
                 .ok_or_else(|| anyhow::anyhow!("sidebar catalog entry rows must be an array"))?;
-            let strict_db = if snapshot["local_only"] == true {
-                let db = Connection::open_with_flags(
-                    &canonical,
-                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                        | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW
-                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                )?;
-                db.busy_timeout(std::time::Duration::from_millis(500))?;
-                Some(db)
-            } else {
-                None
-            };
+            let db = open_sqlite_read_only(&canonical)?;
+            let columns = table_columns(&db, table)?;
+            anyhow::ensure!(
+                columns.contains("thread_id"),
+                "sidebar table missing thread_id"
+            );
             for row in rows {
                 let row_id = row
                     .get("thread_id")
@@ -3917,17 +4087,40 @@ pub fn validate_thread_sidebar_snapshot(codex_home: &Path, snapshot: &Value) -> 
                 if row_id != thread_id {
                     anyhow::bail!("sidebar catalog row thread_id does not match snapshot");
                 }
-                if let Some(db) = &strict_db {
-                    let host = row["host_id"].as_str().ok_or_else(|| anyhow::anyhow!("sidebar_host_unverified"))?;
-                    let columns = table_columns(db, table)?;
-                    anyhow::ensure!(
-                        columns.contains("host_id") && columns.contains("thread_id") && verified_sidebar_host(db, host)?
-                            && row.as_object().is_some_and(|row| row.keys().all(|key| columns.contains(key))),
-                        "sidebar restore scope is no longer verified"
-                    );
-                }
+                verify_sidebar_row(&db, &columns, row, snapshot["local_only"] == true)?;
+            }
+            if snapshot["local_only"] != true {
+                let present = manual_catalog_rows(&db, table, thread_id)?;
+                anyhow::ensure!(
+                    crate::storage::session_retention::missing_rows(rows, &present).is_some(),
+                    "sidebar restore conflict"
+                );
             }
         }
+    }
+    Ok(())
+}
+
+fn verify_sidebar_row(
+    db: &Connection,
+    columns: &HashSet<String>,
+    row: &Value,
+    strict: bool,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        row.as_object()
+            .is_some_and(|values| values.keys().all(|key| columns.contains(key))),
+        "sidebar restore schema changed"
+    );
+    if strict || columns.contains("host_id") {
+        let host = row["host_id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("sidebar_host_unverified"))?;
+        let legacy = !strict && !has_table(db, "local_thread_catalog_hosts")? && host == "local";
+        anyhow::ensure!(
+            columns.contains("host_id") && (legacy || verified_sidebar_host(db, host)?),
+            "sidebar restore scope is no longer verified"
+        );
     }
     Ok(())
 }
@@ -3944,14 +4137,25 @@ fn snapshot_thread_from_global_state(codex_home: &Path, thread_id: &str) -> anyh
         return Ok(json!({}));
     }
     let value: Value = serde_json::from_slice(&fs::read(path)?)?;
+    Ok(thread_global_entries(&value, thread_id))
+}
+
+fn thread_global_entries(value: &Value, thread_id: &str) -> Value {
     let Some(root) = value.as_object() else {
-        return Ok(json!({}));
+        return json!({});
     };
+    // 有显式远端归属时，裸 ID 表示远端投影，本机只认带 local: 前缀的条目。
+    let bare_local = root
+        .get("thread-project-membership-host-ids")
+        .and_then(|hosts| hosts.get(thread_id))
+        .is_none_or(|host| host == "local");
     let mut snapshot = Map::new();
     if let Some(ids) = root.get("projectless-thread-ids").and_then(Value::as_array) {
         let values = ids
             .iter()
-            .filter(|value| thread_value_matches(value, thread_id))
+            .filter(|value| {
+                thread_value_matches(value, thread_id) && (bare_local || *value != thread_id)
+            })
             .cloned()
             .collect::<Vec<_>>();
         if !values.is_empty() {
@@ -3967,7 +4171,9 @@ fn snapshot_thread_from_global_state(codex_home: &Path, thread_id: &str) -> anyh
         if let Some(map) = root.get(key).and_then(Value::as_object) {
             let entries = map
                 .iter()
-                .filter(|(key, _)| thread_key_matches(key, thread_id))
+                .filter(|(key, _)| {
+                    thread_key_matches(key, thread_id) && (bare_local || key.as_str() != thread_id)
+                })
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect::<Map<_, _>>();
             if !entries.is_empty() {
@@ -3984,34 +4190,29 @@ fn snapshot_thread_from_global_state(codex_home: &Path, thread_id: &str) -> anyh
     {
         let entries = atom
             .iter()
-            .filter(|(key, _)| sidebar_atom_key_matches(key, thread_id))
+            .filter(|(key, _)| {
+                sidebar_atom_key_matches(key, thread_id)
+                    && (bare_local || !key.ends_with(&format!(":{thread_id}")))
+            })
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect::<Map<_, _>>();
         if !entries.is_empty() {
             snapshot.insert("atom_entries".to_string(), Value::Object(entries));
         }
     }
-    Ok(Value::Object(snapshot))
+    Value::Object(snapshot)
 }
 
 fn snapshot_thread_from_catalog_dbs(codex_home: &Path, thread_id: &str) -> anyhow::Result<Value> {
     let mut entries = Vec::new();
-    for path in codex_plus_core::codex_sqlite::codex_thread_reference_db_paths_from_home(codex_home)
+    for path in codex_plus_core::codex_sqlite::writable_thread_reference_db_paths_from_home(codex_home)
     {
         if !path.exists() {
             continue;
         }
         let db = open_sqlite_read_only(&path)?;
         for table in SIDEBAR_CATALOG_TABLES {
-            let columns = table_columns(&db, table)?;
-            if !columns.contains("thread_id") {
-                continue;
-            }
-            let rows = select_dicts(
-                &db,
-                &format!("SELECT * FROM {table} WHERE thread_id = ?1"),
-                &[&thread_id],
-            )?;
+            let rows = manual_catalog_rows(&db, table, thread_id)?;
             if !rows.is_empty() {
                 entries.push(json!({
                     "db_path": path.to_string_lossy(),
@@ -4026,27 +4227,25 @@ fn snapshot_thread_from_catalog_dbs(codex_home: &Path, thread_id: &str) -> anyho
 
 fn restore_thread_to_global_state(
     codex_home: &Path,
-    _thread_id: &str,
+    thread_id: &str,
     snapshot: &Value,
+    preflight: bool,
 ) -> anyhow::Result<usize> {
     let global = snapshot.get("global_state").unwrap_or(&Value::Null);
-    if !global.is_object() {
+    if global.as_object().is_none_or(Map::is_empty) {
         return Ok(0);
     }
     let path = codex_home.join(".codex-global-state.json");
-    let original_bytes = if path.exists() {
-        fs::read(&path)?
-    } else {
-        Vec::new()
-    };
-    let mut state = if original_bytes.is_empty() {
-        json!({})
-    } else {
-        serde_json::from_slice::<Value>(&original_bytes)?
-    };
-    let Some(root) = state.as_object_mut() else {
-        return Ok(0);
-    };
+    let original = read_sidebar_snapshot_bytes(&path)?;
+    let mut state = original
+        .as_deref()
+        .map(serde_json::from_slice::<Value>)
+        .transpose()?
+        .unwrap_or_else(|| json!({}));
+    let before = thread_global_entries(&state, thread_id);
+    let root = state
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("invalid global sidebar state"))?;
     let mut restored = 0usize;
     if let Some(values) = global
         .get("projectless-thread-ids")
@@ -4055,35 +4254,38 @@ fn restore_thread_to_global_state(
         let ids = root
             .entry("projectless-thread-ids")
             .or_insert_with(|| Value::Array(Vec::new()));
-        if let Some(ids) = ids.as_array_mut() {
-            for value in values {
-                if !ids.iter().any(|existing| existing == value) {
-                    ids.push(value.clone());
-                    restored += 1;
-                }
-            }
-        }
+        let ids = ids
+            .as_array_mut()
+            .ok_or_else(|| anyhow::anyhow!("invalid projectless thread list"))?;
+        let present = before["projectless-thread-ids"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let missing = crate::storage::session_retention::missing_rows(values, present)
+            .ok_or_else(|| anyhow::anyhow!("sidebar restore conflict"))?;
+        restored += missing.len();
+        ids.extend(missing);
     }
     if let Some(maps) = global.get("thread_maps").and_then(Value::as_object) {
-        restored += restore_missing_map_entries(root, maps);
-    }
-    if let Some(entries) = global.get("atom_entries").and_then(Value::as_object) {
-        let atom = root
-            .entry("electron-persisted-atom-state")
-            .or_insert_with(|| Value::Object(Map::new()));
-        if let Some(atom) = atom.as_object_mut() {
-            for (key, value) in entries {
-                if !atom.contains_key(key) {
-                    atom.insert(key.clone(), value.clone());
-                    restored += 1;
-                }
-            }
+        for (key, entries) in maps {
+            let entries = entries
+                .as_object()
+                .ok_or_else(|| anyhow::anyhow!("invalid sidebar entries"))?;
+            restored += restore_missing_map_entries(root, key, entries)?;
         }
     }
-    if restored == 0 {
+    if let Some(entries) = global.get("atom_entries").and_then(Value::as_object) {
+        restored += restore_missing_map_entries(root, "electron-persisted-atom-state", entries)?;
+    }
+    if snapshot["local_only"] != true {
+        anyhow::ensure!(
+            &thread_global_entries(&state, thread_id) == global,
+            "sidebar restore conflict"
+        );
+    }
+    if restored == 0 || preflight {
         return Ok(0);
     }
-    if path.exists() && fs::read(&path)? != original_bytes {
+    if read_sidebar_snapshot_bytes(&path)? != original {
         anyhow::bail!(".codex-global-state.json changed while restoring sidebar state");
     }
     codex_plus_core::settings::atomic_write(
@@ -4093,27 +4295,31 @@ fn restore_thread_to_global_state(
     Ok(restored)
 }
 
-fn restore_missing_map_entries(root: &mut Map<String, Value>, maps: &Map<String, Value>) -> usize {
+fn restore_missing_map_entries(
+    root: &mut Map<String, Value>,
+    key: &str,
+    entries: &Map<String, Value>,
+) -> anyhow::Result<usize> {
     let mut restored = 0usize;
-    for (key, entries) in maps {
-        let value = root
-            .entry(key.clone())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if let (Some(target), Some(entries)) = (value.as_object_mut(), entries.as_object()) {
-            for (entry_key, entry_value) in entries {
-                if !target.contains_key(entry_key) {
-                    target.insert(entry_key.clone(), entry_value.clone());
-                    restored += 1;
-                }
-            }
+    let target = root
+        .entry(key)
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("invalid sidebar map"))?;
+    for (entry_key, value) in entries {
+        if let Some(current) = target.get(entry_key) {
+            anyhow::ensure!(current == value, "sidebar restore conflict");
+        } else {
+            target.insert(entry_key.clone(), value.clone());
+            restored += 1;
         }
     }
-    restored
+    Ok(restored)
 }
 
 fn restore_thread_to_catalog_dbs(
     codex_home: &Path,
-    _thread_id: &str,
+    thread_id: &str,
     snapshot: &Value,
 ) -> anyhow::Result<usize> {
     let Some(entries) = snapshot.get("catalog").and_then(Value::as_array) else {
@@ -4131,26 +4337,29 @@ fn restore_thread_to_catalog_dbs(
         let rows = entry["rows"].as_array().cloned().unwrap_or_default();
         let mut db = open_sqlite_read_write(&path)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if !has_table(&tx, table)? {
-            tx.commit()?;
-            continue;
-        }
         let columns = table_columns(&tx, table)?;
-        if !columns.contains("thread_id") {
-            tx.commit()?;
-            continue;
-        }
+        let strict = snapshot["local_only"] == true;
+        let present = if strict {
+            Vec::new()
+        } else {
+            manual_catalog_rows(&tx, table, thread_id)?
+        };
+        let missing = crate::storage::session_retention::missing_rows(&rows, &present)
+            .ok_or_else(|| anyhow::anyhow!("sidebar restore conflict"))?;
         let mut restored = 0usize;
-        for row in rows {
-            if let Some(row) = row.as_object() {
-                if snapshot["local_only"] == true {
-                    let host = row.get("host_id").and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("sidebar_host_unverified"))?;
-                    anyhow::ensure!(verified_sidebar_host(&tx, host)?, "sidebar_host_unverified");
-                }
-                let inserted = insert_row_ignore(&tx, table, row)?;
-                anyhow::ensure!(snapshot["local_only"] != true || inserted == 1, "sidebar restore conflict");
-                restored += inserted;
-            }
+        for row in &missing {
+            verify_sidebar_row(&tx, &columns, row, strict)?;
+            let inserted = insert_row_ignore(&tx, table, row.as_object().unwrap())?;
+            anyhow::ensure!(inserted == 1, "sidebar restore conflict");
+            restored += inserted;
+        }
+        if !strict {
+            let actual = manual_catalog_rows(&tx, table, thread_id)?;
+            anyhow::ensure!(
+                actual.len() == rows.len()
+                    && crate::storage::session_retention::missing_rows(&rows, &actual).is_some(),
+                "sidebar restore failed verification"
+            );
         }
         if restored > 0 {
             let metadata_columns = table_columns(&tx, "local_thread_catalog_metadata")?;
@@ -4196,7 +4405,7 @@ fn insert_row_ignore(
 
 fn sidebar_catalog_db_paths(codex_home: &Path) -> anyhow::Result<HashSet<PathBuf>> {
     Ok(
-        codex_plus_core::codex_sqlite::codex_thread_reference_db_paths_from_home(codex_home)
+        codex_plus_core::codex_sqlite::writable_thread_reference_db_paths_from_home(codex_home)
             .into_iter()
             .filter_map(|path| fs::canonicalize(path).ok())
             .collect(),
@@ -4234,7 +4443,7 @@ fn thread_tombstone_path(codex_home: &Path) -> PathBuf {
 /// 墓碑只是「修复时跳过」的抑制信息，不是用户数据：文件缺失、读不动、内容坏了都
 /// 一律按「没有墓碑」处理——最坏结果是退回旧行为（可能复活），绝不因为墓碑本身
 /// 让同步或删除失败。见 issue #2199。
-fn load_thread_tombstones(codex_home: &Path) -> HashSet<String> {
+pub(crate) fn load_thread_tombstones(codex_home: &Path) -> HashSet<String> {
     let path = thread_tombstone_path(codex_home);
     let Ok(bytes) = fs::read(&path) else {
         return HashSet::new();
@@ -4290,6 +4499,17 @@ pub fn remove_thread_sidebar_references(
     thread_id: &str,
 ) -> anyhow::Result<ThreadSidebarCleanupResult> {
     let thread_id = thread_id.strip_prefix("local:").unwrap_or(thread_id);
+    let snapshot = snapshot_thread_sidebar_references(codex_home, thread_id)?;
+    remove_backed_up_sidebar_references(codex_home, thread_id, &snapshot)
+}
+
+pub(crate) fn remove_backed_up_sidebar_references(
+    codex_home: &Path,
+    thread_id: &str,
+    snapshot: &Value,
+) -> anyhow::Result<ThreadSidebarCleanupResult> {
+    anyhow::ensure!(&snapshot_thread_sidebar_references(codex_home, thread_id)? == snapshot,
+        "sidebar changed before cleanup");
     // issue #2199：删除侧只有「清理」，重建侧却只看资格判定（rollout 还在就补回来），
     // 于是删掉的会话切个页面又出现，而归档（archived=1）反而真的消失。
     // 这里在清理之前先记墓碑：后面两个清理步骤可能失败，但「用户删过这条」这件事
@@ -4301,12 +4521,12 @@ pub fn remove_thread_sidebar_references(
         );
     }
     let (global_state_entries_removed, global_error) =
-        match remove_thread_from_global_state(codex_home, thread_id) {
+        match remove_thread_from_global_state(codex_home, thread_id, &snapshot["global_state"]) {
             Ok(count) => (count, None),
             Err(error) => (0, Some(error)),
         };
     let (catalog_rows_removed, catalog_error) =
-        match remove_thread_from_catalog_dbs(codex_home, thread_id) {
+        match remove_thread_from_catalog_dbs(codex_home, thread_id, snapshot) {
             Ok(count) => (count, None),
             Err(error) => (0, Some(error)),
         };
@@ -4322,60 +4542,51 @@ pub fn remove_thread_sidebar_references(
     })
 }
 
-fn remove_thread_from_global_state(codex_home: &Path, thread_id: &str) -> anyhow::Result<usize> {
+fn remove_thread_from_global_state(
+    codex_home: &Path,
+    thread_id: &str,
+    expected: &Value,
+) -> anyhow::Result<usize> {
     let path = codex_home.join(".codex-global-state.json");
-    if !path.exists() {
+    let Some(original_bytes) = read_sidebar_snapshot_bytes(&path)? else {
+        anyhow::ensure!(expected == &json!({}), "sidebar changed before cleanup");
         return Ok(0);
-    }
-    let original_bytes = fs::read(&path)?;
+    };
     let mut state: Value = serde_json::from_slice(&original_bytes)?;
+    anyhow::ensure!(
+        &thread_global_entries(&state, thread_id) == expected,
+        "sidebar changed before cleanup"
+    );
     let Some(root) = state.as_object_mut() else {
         return Ok(0);
     };
     let mut removed = 0usize;
-    if let Some(ids) = root
-        .get_mut("projectless-thread-ids")
-        .and_then(Value::as_array_mut)
+    // 删除与备份使用同一份、已核实主机归属的键集合。
+    if let Some(entries) = expected["projectless-thread-ids"].as_array()
+        && let Some(ids) = root
+            .get_mut("projectless-thread-ids")
+            .and_then(Value::as_array_mut)
     {
         let before = ids.len();
-        ids.retain(|value| !thread_value_matches(value, thread_id));
-        removed += before.saturating_sub(ids.len());
+        ids.retain(|value| !entries.contains(value));
+        removed += before - ids.len();
     }
-    for key in [
-        "thread-projectless-output-directories",
-        "thread-workspace-root-hints",
-        "thread-writable-roots",
-    ] {
-        if let Some(map) = root.get_mut(key).and_then(Value::as_object_mut) {
-            for candidate in [thread_id, &format!("local:{thread_id}")] {
-                if map.remove(candidate).is_some() {
-                    removed += 1;
-                }
+    let maps = expected["thread_maps"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(name, entries)| (name.as_str(), entries))
+        .chain(std::iter::once((
+            "electron-persisted-atom-state",
+            &expected["atom_entries"],
+        )));
+    for (name, entries) in maps {
+        if let Some(keys) = entries.as_object()
+            && let Some(target) = root.get_mut(name).and_then(Value::as_object_mut)
+        {
+            for key in keys.keys() {
+                removed += usize::from(target.remove(key).is_some());
             }
-        }
-    }
-    if let Some(atom) = root
-        .get_mut("electron-persisted-atom-state")
-        .and_then(Value::as_object_mut)
-    {
-        let encoded_local = format!("local%3A{thread_id}");
-        let client_id = format!("thread-client-id-v1:{thread_id}");
-        let client_id_encoded = format!("thread-client-id-v1:{encoded_local}");
-        let reference_capability = format!("thread-reference-capability:{thread_id}");
-        let reference_capability_encoded = format!("thread-reference-capability:{encoded_local}");
-        let keys = atom
-            .keys()
-            .filter(|key| {
-                *key == &client_id
-                    || *key == &client_id_encoded
-                    || *key == &reference_capability
-                    || *key == &reference_capability_encoded
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        for key in keys {
-            atom.remove(&key);
-            removed += 1;
         }
     }
     if removed == 0 {
@@ -4391,38 +4602,56 @@ fn remove_thread_from_global_state(codex_home: &Path, thread_id: &str) -> anyhow
     Ok(removed)
 }
 
-fn remove_thread_from_catalog_dbs(codex_home: &Path, thread_id: &str) -> anyhow::Result<usize> {
+fn remove_thread_from_catalog_dbs(
+    codex_home: &Path,
+    thread_id: &str,
+    snapshot: &Value,
+) -> anyhow::Result<usize> {
     let mut removed_total = 0usize;
-    for path in codex_plus_core::codex_sqlite::codex_thread_reference_db_paths_from_home(codex_home)
+    for path in
+        codex_plus_core::codex_sqlite::writable_thread_reference_db_paths_from_home(codex_home)
     {
-        if !path.exists() {
+        let entries = snapshot["catalog"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| {
+                entry["db_path"]
+                    .as_str()
+                    .is_some_and(|p| Path::new(p) == path)
+            })
+            .collect::<Vec<_>>();
+        if entries.is_empty() {
             continue;
         }
         let mut db = open_sqlite_read_write(&path)?;
+        db.pragma_update(None, "foreign_keys", "ON")?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let before: usize = tx.query_row("SELECT total_changes()", [], |row| row.get(0))?;
         let mut removed = 0usize;
-        for table in [
-            "local_thread_catalog",
-            "thread_timeline_ledger",
-            "local_thread_catalog_scan_entries",
-        ] {
-            let columns = table_columns(&tx, table)?;
-            if !columns.contains("thread_id") {
-                continue;
-            }
-            removed += tx.execute(
-                &format!("DELETE FROM {table} WHERE thread_id = ?1"),
+        for entry in entries {
+            let table = entry["table"].as_str().unwrap();
+            let rows = manual_catalog_rows(&tx, table, thread_id)?;
+            anyhow::ensure!(
+                entry["rows"] == json!(rows),
+                "sidebar catalog changed before cleanup"
+            );
+            let scope = local_catalog_scope(&tx, &table_columns(&tx, table)?)?;
+            let affected = tx.execute(
+                &format!("DELETE FROM {table} WHERE thread_id = ?1{scope}"),
                 [thread_id],
             )?;
+            anyhow::ensure!(affected == rows.len(), "sidebar catalog delete conflict");
+            removed += affected;
         }
+        let after: usize = tx.query_row("SELECT total_changes()", [], |row| row.get(0))?;
+        anyhow::ensure!(
+            after - before == removed,
+            "unexpected sidebar catalog delete side effects"
+        );
         if removed > 0 {
             let metadata_columns = table_columns(&tx, "local_thread_catalog_metadata")?;
-            if metadata_columns.contains("catalog_revision") {
-                tx.execute(
-                    "UPDATE local_thread_catalog_metadata SET catalog_revision = catalog_revision + ?1",
-                    [removed as i64],
-                )?;
-            }
+            update_local_catalog_metadata(&tx, &metadata_columns, removed)?;
         }
         tx.commit()?;
         removed_total += removed;
@@ -4434,10 +4663,24 @@ fn remove_thread_from_catalog_dbs(codex_home: &Path, thread_id: &str) -> anyhow:
 /// Lines whose `id` already exists are skipped. Returns the number of
 /// appended lines. A changed file is reported as a conflict.
 pub fn restore_session_index_entries(codex_home: &Path, lines: &[String]) -> anyhow::Result<usize> {
-    let Some(plan) = plan_session_index_restore(codex_home, lines)? else {
+    restore_saved_session_index(codex_home, lines, None, false)
+}
+
+/// 手动撤销只能抵扣与备份完全一致的索引。预检和实际发布都以各自读到的文件快照为准。
+pub(crate) fn restore_saved_session_index(
+    codex_home: &Path,
+    lines: &[String],
+    thread_id: Option<&str>,
+    preflight: bool,
+) -> anyhow::Result<usize> {
+    let Some(plan) = plan_session_index_restore(codex_home, lines, thread_id)? else {
         return Ok(0);
     };
     let staged = stage_session_index_restore(&plan)?;
+    if preflight {
+        fs::remove_file(staged)?;
+        return Ok(0);
+    }
     let result = publish_session_index_restore(&plan, &staged);
     let _ = fs::remove_file(&staged);
     result?;
@@ -4450,10 +4693,7 @@ pub(crate) fn preflight_restore_session_index_entries(
     codex_home: &Path,
     lines: &[String],
 ) -> anyhow::Result<()> {
-    if let Some(plan) = plan_session_index_restore(codex_home, lines)? {
-        let staged = stage_session_index_restore(&plan)?;
-        fs::remove_file(staged)?;
-    }
+    restore_saved_session_index(codex_home, lines, None, true)?;
     Ok(())
 }
 
@@ -4465,12 +4705,12 @@ struct SessionIndexRestorePlan {
     restored_ids: HashSet<String>,
 }
 
-fn read_session_index_snapshot(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+fn read_sidebar_snapshot_bytes(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
         Ok(metadata) if !metadata.is_file() => {
-            anyhow::bail!("session_index.jsonl is not a regular file")
+            anyhow::bail!("{} is not a regular file", path.display())
         }
         Ok(_) => Ok(Some(fs::read(path)?)),
     }
@@ -4479,18 +4719,44 @@ fn read_session_index_snapshot(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
 fn plan_session_index_restore(
     codex_home: &Path,
     lines: &[String],
+    thread_id: Option<&str>,
 ) -> anyhow::Result<Option<SessionIndexRestorePlan>> {
     if lines.is_empty() {
         return Ok(None);
     }
     let path = codex_home.join("session_index.jsonl");
-    let original = read_session_index_snapshot(&path)?;
+    let original = read_sidebar_snapshot_bytes(&path)?;
     let original_text = String::from_utf8(original.clone().unwrap_or_default())?;
     let mut existing_ids = HashSet::new();
+    let mut previous = Vec::new();
+    // 旧清单的行可能缺少 updated_at，仍按其 JSON id 核验，避免重试时重复追加。
+    let for_thread = |line: &str, id: &str| {
+        serde_json::from_str::<Value>(line).is_ok_and(|row| thread_value_matches(&row["id"], id))
+    };
     for segment in original_text.split_inclusive('\n') {
         let (line, _) = split_line_ending(segment);
-        if let Some(candidate) = known_session_index_candidate(line) {
+        if let Some(id) = thread_id {
+            if for_thread(line, id) {
+                previous.push(line);
+            }
+        } else if let Some(candidate) = known_session_index_candidate(line) {
             existing_ids.insert(candidate.id);
+        }
+    }
+    if let Some(id) = thread_id {
+        anyhow::ensure!(
+            lines.iter().all(|line| for_thread(line, id)),
+            "invalid session index backup"
+        );
+        if !previous.is_empty() {
+            anyhow::ensure!(
+                previous
+                    .iter()
+                    .copied()
+                    .eq(lines.iter().map(String::as_str)),
+                "restore conflict: session index entries changed"
+            );
+            return Ok(None);
         }
     }
     let mut next_text = original_text;
@@ -4506,8 +4772,8 @@ fn plan_session_index_restore(
             if existing_ids.contains(&candidate.id) {
                 continue;
             }
-            restored_ids.insert(candidate.id.clone());
-            existing_ids.insert(candidate.id);
+            // 只跳过恢复开始时已有的 ID。备份里的同名追加行必须按原顺序恢复。
+            restored_ids.insert(candidate.id);
         }
         next_text.push_str(line);
         next_text.push('\n');
@@ -4551,7 +4817,7 @@ fn publish_session_index_restore(
     plan: &SessionIndexRestorePlan,
     staged: &Path,
 ) -> anyhow::Result<()> {
-    if read_session_index_snapshot(&plan.path)? != plan.original {
+    if read_sidebar_snapshot_bytes(&plan.path)? != plan.original {
         anyhow::bail!("session_index.jsonl changed while restoring deleted entries");
     }
     if plan.original.is_none() {
@@ -4572,7 +4838,7 @@ mod session_index_restore_safety_tests {
     fn concurrent_index_creation_is_preserved_and_reported_as_a_conflict() {
         let temp = tempfile::tempdir().unwrap();
         let lines = vec![r#"{"id":"restored","thread_name":"fixture"}"#.to_string()];
-        let plan = plan_session_index_restore(temp.path(), &lines)
+        let plan = plan_session_index_restore(temp.path(), &lines, None)
             .unwrap()
             .unwrap();
         let staged = stage_session_index_restore(&plan).unwrap();
@@ -4587,7 +4853,7 @@ mod session_index_restore_safety_tests {
         let path = temp.path().join("session_index.jsonl");
         fs::write(&path, b"original index\n").unwrap();
         let lines = vec![r#"{"id":"restored","thread_name":"fixture"}"#.to_string()];
-        let plan = plan_session_index_restore(temp.path(), &lines)
+        let plan = plan_session_index_restore(temp.path(), &lines, None)
             .unwrap()
             .unwrap();
         let staged = stage_session_index_restore(&plan).unwrap();
@@ -4631,12 +4897,11 @@ fn cleanup_apply_error(
 fn rollout_provider_ids(home: &Path) -> anyhow::Result<Vec<String>> {
     let mut ids = HashSet::new();
     for path in rollout_files(home)? {
-        let file = match File::open(&path) {
+        let mut reader = match rollout::reader(&path) {
             Ok(file) => file,
             Err(error) if is_locked_io_error(&error) => continue,
             Err(error) => return Err(error.into()),
         };
-        let mut reader = BufReader::new(file);
         let mut line = String::new();
         loop {
             line.clear();
@@ -4664,22 +4929,6 @@ fn rollout_provider_ids(home: &Path) -> anyhow::Result<Vec<String>> {
         }
     }
     Ok(sorted_provider_ids(ids))
-}
-
-fn collect_rollout_files(root: &Path, files: &mut Vec<PathBuf>) -> anyhow::Result<()> {
-    for entry in fs::read_dir(root)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            collect_rollout_files(&path, files)?;
-        } else if path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
-        {
-            files.push(path);
-        }
-    }
-    Ok(())
 }
 
 fn split_line_ending(segment: &str) -> (&str, &str) {
@@ -5080,28 +5329,49 @@ fn report_bulk_rewrite_progress(
     }
 }
 
+/// 日志的长度和哈希对应解压后的原文，压缩级别变化不会误判为会话内容冲突。
+fn rollout_hash(path: &Path) -> std::io::Result<String> {
+    sha256_reader(rollout::reader(path)?)
+}
+
+pub(crate) fn write_rollout_stream<T>(
+    path: &Path,
+    file: &mut File,
+    write: impl FnOnce(&mut dyn Write) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    if rollout::compressed(path) {
+        let mut encoder = zstd::stream::write::Encoder::new(file, 0)?;
+        let value = write(&mut encoder)?;
+        encoder.finish()?;
+        Ok(value)
+    } else {
+        write(file)
+    }
+}
+
 fn rewrite_bulk_session_plan(
     plan: &BulkSessionRewritePlan,
     target_provider: &str,
 ) -> anyhow::Result<Option<String>> {
-    if sha256_file(&plan.path)? != plan.original_sha256 {
+    if rollout_hash(&plan.path)? != plan.original_sha256 {
         return Ok(None);
     }
 
     let mut rewritten_sha256 = None;
     let write_result = codex_plus_core::settings::atomic_write_with(&plan.path, |file| {
-        let mut writer = HashingWriter::new(BufWriter::new(file));
-        let source_sha256 = stream_rewrite_rollout_session_meta_providers(
-            &plan.path,
-            target_provider,
-            &mut writer,
-        )?;
-        writer.flush()?;
-        if source_sha256 != plan.original_sha256 || sha256_file(&plan.path)? != plan.original_sha256
+        let (source_sha256, digest) = write_rollout_stream(&plan.path, file, |output| {
+            let mut writer = HashingWriter::new(BufWriter::new(output));
+            let source = stream_rewrite_rollout_session_meta_providers(
+                &plan.path, target_provider, &mut writer,
+            )?;
+            writer.flush()?;
+            Ok((source, writer.sha256_hex()))
+        })?;
+        if source_sha256 != plan.original_sha256 || rollout_hash(&plan.path)? != plan.original_sha256
         {
             return Err(std::io::Error::other(BULK_SESSION_SOURCE_CHANGED_ERROR));
         }
-        rewritten_sha256 = Some(writer.sha256_hex());
+        rewritten_sha256 = Some(digest);
         Ok(())
     });
     match write_result {
@@ -5125,8 +5395,7 @@ fn stream_rewrite_rollout_session_meta_providers_with_len<W: Write>(
     target_provider: &str,
     writer: &mut W,
 ) -> std::io::Result<(String, u64)> {
-    let file = File::open(path)?;
-    let mut reader = BufReader::new(file);
+    let mut reader = rollout::reader(path)?;
     let mut line = String::new();
     let mut hasher = Sha256::new();
     let mut total_bytes = 0u64;
@@ -5175,7 +5444,7 @@ fn restore_bulk_session_rewrites(changes: &[AppliedBulkSessionRewrite]) -> anyho
 }
 
 fn restore_bulk_session_rewrite(change: &AppliedBulkSessionRewrite) -> anyhow::Result<()> {
-    if sha256_file(&change.plan.path)? != change.rewritten_sha256 {
+    if rollout_hash(&change.plan.path)? != change.rewritten_sha256 {
         return Err(anyhow::anyhow!(
             "rollout changed before rollback: {}",
             change.plan.path.display()
@@ -5183,19 +5452,20 @@ fn restore_bulk_session_rewrite(change: &AppliedBulkSessionRewrite) -> anyhow::R
     }
 
     codex_plus_core::settings::atomic_write_with(&change.plan.path, |file| {
-        let mut writer = HashingWriter::new(BufWriter::new(file));
-        let source_sha256 = stream_restore_rollout_session_meta_lines(
-            BufReader::new(File::open(&change.plan.path)?),
-            &change.plan.original_session_meta_lines,
-            &mut writer,
-        )?;
-        writer.flush()?;
+        let (source_sha256, digest) = write_rollout_stream(&change.plan.path, file, |output| {
+            let mut writer = HashingWriter::new(BufWriter::new(output));
+            let source = stream_restore_rollout_session_meta_lines(
+                rollout::reader(&change.plan.path)?, &change.plan.original_session_meta_lines, &mut writer,
+            )?;
+            writer.flush()?;
+            Ok((source, writer.sha256_hex()))
+        })?;
         if source_sha256 != change.rewritten_sha256
-            || sha256_file(&change.plan.path)? != change.rewritten_sha256
+            || rollout_hash(&change.plan.path)? != change.rewritten_sha256
         {
             return Err(std::io::Error::other(BULK_SESSION_SOURCE_CHANGED_ERROR));
         }
-        if writer.sha256_hex() != change.plan.original_sha256 {
+        if digest != change.plan.original_sha256 {
             return Err(std::io::Error::other("rollout rollback hash mismatch"));
         }
         Ok(())
@@ -5600,7 +5870,7 @@ where
             before_commit_check()?;
             if source != expected_current_sha256
                 || decoded_hash()? != expected_current_sha256
-                || change.path.try_exists()?
+                || (change.path != path && change.path.try_exists()?)
                 || !fs::symlink_metadata(&path)?.is_file()
             {
                 return Err(std::io::Error::other(BULK_SESSION_SOURCE_CHANGED_ERROR));
@@ -5993,7 +6263,10 @@ fn open_sqlite_read_only(path: &Path) -> anyhow::Result<Connection> {
 }
 
 fn open_sqlite_read_write(path: &Path) -> anyhow::Result<Connection> {
-    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let db = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
     db.busy_timeout(std::time::Duration::from_secs(2))?;
     Ok(db)
 }
@@ -6026,8 +6299,9 @@ fn sqlite_provider_ids(path: &Path) -> anyhow::Result<Vec<String>> {
         } else {
             String::new()
         };
+        let scope = if table == "local_thread_catalog" { local_catalog_scope(&db, &columns)? } else { "" };
         let mut stmt = db.prepare(&format!(
-            "SELECT DISTINCT COALESCE(model_provider, '') FROM {table} WHERE COALESCE(model_provider, '') <> ''{subagent_filter}"
+            "SELECT DISTINCT COALESCE(model_provider, '') FROM {table} WHERE COALESCE(model_provider, '') <> ''{subagent_filter}{scope}"
         ))?;
         for item in stmt.query_map([], |row| row.get::<_, String>(0))? {
             let id = item?;
@@ -6072,8 +6346,9 @@ fn sqlite_provider_sync_thread_kinds(paths: &[PathBuf]) -> anyhow::Result<Provid
             }
             let source = text_expr(&columns, source_column, "''");
             let thread_source = text_expr(&columns, "thread_source", "NULL");
+            let scope = if table == "local_thread_catalog" { local_catalog_scope(&db, &columns)? } else { "" };
             let sql = format!(
-                "SELECT {id_column}, {source}, {thread_source} FROM {table} WHERE COALESCE({id_column}, '') <> ''"
+                "SELECT {id_column}, {source}, {thread_source} FROM {table} WHERE COALESCE({id_column}, '') <> ''{scope}"
             );
             let mut stmt = db.prepare(&sql)?;
             let rows = stmt.query_map([], |row| {
@@ -6171,7 +6446,7 @@ fn remote_control_catalog_recovery_thread_ids(
             "0"
         };
         let host_filter = if catalog_columns.contains("host_id") {
-            " AND host_id = ?1"
+            " AND host_id COLLATE BINARY = ?1"
         } else {
             " AND ?1 = ?1"
         };
@@ -6241,8 +6516,9 @@ fn provider_update_thread_ids(
     target_provider: &str,
     excluded_thread_ids: &HashSet<String>,
 ) -> anyhow::Result<Vec<String>> {
+    let scope = if table == "local_thread_catalog" { local_catalog_scope(db, &table_columns(db, table)?)? } else { "" };
     let sql = format!(
-        "SELECT {id_column} FROM {table} WHERE COALESCE({id_column}, '') <> '' AND COALESCE(model_provider, '') <> ?1"
+        "SELECT DISTINCT {id_column} FROM {table} WHERE COALESCE({id_column}, '') <> '' AND COALESCE(model_provider, '') <> ?1{scope}"
     );
     let mut stmt = db.prepare(&sql)?;
     let mut thread_ids = Vec::new();
@@ -6366,6 +6642,7 @@ fn apply_sqlite_update(
         }
     }
     if catalog_columns.contains("thread_id") && catalog_columns.contains("model_provider") {
+        let scope = local_catalog_scope(&tx, &catalog_columns)?;
         for thread_id in provider_update_thread_ids(
             &tx,
             "local_thread_catalog",
@@ -6374,7 +6651,7 @@ fn apply_sqlite_update(
             excluded_thread_ids,
         )? {
             counts.provider_rows += tx.execute(
-                "UPDATE local_thread_catalog SET model_provider = ?1 WHERE thread_id = ?2 AND COALESCE(model_provider, '') <> ?1",
+                &format!("UPDATE local_thread_catalog SET model_provider = ?1 WHERE thread_id = ?2 AND COALESCE(model_provider, '') <> ?1{scope}"),
                 (target_provider, thread_id),
             )?;
         }
@@ -6464,7 +6741,7 @@ fn apply_remote_control_recovery_sqlite_updates(
         {
             let host_id = local_host_id.as_deref().unwrap_or("local");
             let host_filter = if catalog_columns.contains("host_id") {
-                " AND host_id = ?3"
+                " AND host_id COLLATE BINARY = ?3"
             } else {
                 " AND ?3 = ?3"
             };
@@ -6480,7 +6757,7 @@ fn apply_remote_control_recovery_sqlite_updates(
                     let sql = format!(
                         "UPDATE local_thread_catalog SET missing_candidate = 0 WHERE thread_id = ?1{} AND COALESCE(missing_candidate, 0) <> 0",
                         if catalog_columns.contains("host_id") {
-                            " AND host_id = ?2"
+                            " AND host_id COLLATE BINARY = ?2"
                         } else {
                             " AND ?2 = ?2"
                         }
@@ -6513,7 +6790,7 @@ fn apply_remote_control_catalog_updates(
             continue;
         };
         let host_filter = if columns.contains("host_id") {
-            " AND host_id = ?3"
+            " AND host_id COLLATE BINARY = ?3"
         } else {
             " AND ?3 = ?3"
         };
@@ -6533,7 +6810,7 @@ fn apply_remote_control_catalog_updates(
                 let sql = format!(
                     "UPDATE local_thread_catalog SET missing_candidate = 0 WHERE thread_id = ?1{} AND COALESCE(missing_candidate, 0) <> 0",
                     if columns.contains("host_id") {
-                        " AND host_id = ?2"
+                        " AND host_id COLLATE BINARY = ?2"
                     } else {
                         " AND ?2 = ?2"
                     }
@@ -6586,6 +6863,7 @@ fn repair_missing_local_thread_catalog_rows(
     home: &Path,
     paths: &[PathBuf],
     target_provider: &str,
+    skipped: &HashSet<String>,
     journal: Option<&mut SyncJournal>,
 ) -> anyhow::Result<CatalogRepairCounts> {
     repair_missing_local_thread_catalog_rows_filtered(
@@ -6593,6 +6871,7 @@ fn repair_missing_local_thread_catalog_rows(
         paths,
         target_provider,
         None,
+        skipped,
         true,
         journal,
     )
@@ -6609,6 +6888,7 @@ fn repair_missing_local_thread_catalog_rows_for_threads(
         paths,
         target_provider,
         Some(thread_ids),
+        &HashSet::new(),
         false,
         None,
     )
@@ -6619,6 +6899,7 @@ fn repair_missing_local_thread_catalog_rows_filtered(
     paths: &[PathBuf],
     target_provider: &str,
     thread_ids: Option<&HashSet<String>>,
+    skipped: &HashSet<String>,
     update_full_sync_state: bool,
     mut journal: Option<&mut SyncJournal>,
 ) -> anyhow::Result<CatalogRepairCounts> {
@@ -6663,9 +6944,12 @@ fn repair_missing_local_thread_catalog_rows_filtered(
             let mut non_root_thread_ids = cleanup_thread_ids.iter().collect::<Vec<_>>();
             non_root_thread_ids.sort();
             let mut delete = tx.prepare(
-                "DELETE FROM local_thread_catalog WHERE host_id = ?1 AND thread_id = ?2",
+                "DELETE FROM local_thread_catalog WHERE host_id COLLATE BINARY = ?1 AND thread_id = ?2",
             )?;
             for thread_id in non_root_thread_ids {
+                if skipped.contains(thread_id) {
+                    continue;
+                }
                 removed += delete.execute((&host_id, thread_id))?;
             }
             drop(delete);
@@ -6675,6 +6959,9 @@ fn repair_missing_local_thread_catalog_rows_filtered(
         let mut threads = plan.threads.values().collect::<Vec<_>>();
         threads.sort_by(|left, right| left.id.cmp(&right.id));
         for thread in threads {
+            if skipped.contains(&thread.id) {
+                continue;
+            }
             let next_observation_sequence = observation_sequence + 1;
             let values = local_catalog_insert_values(
                 &insert_columns,
@@ -6776,6 +7063,7 @@ fn collect_catalog_repair_plan(
                         .get::<_, String>(5)
                         .unwrap_or_else(|_| "cli".to_string()),
                     source_detail: row.get::<_, String>(6).unwrap_or_default(),
+                    archived: row.get::<_, i64>(9).unwrap_or_default() != 0,
                     model_provider: target_provider.to_string(),
                     git_branch: row.get::<_, Option<String>>(7).unwrap_or(None),
                     thread_source: row.get::<_, Option<String>>(8).unwrap_or(None),
@@ -6885,7 +7173,10 @@ fn catalog_rollout_path_exists(home: &Path, rollout_path: &str) -> bool {
     // 都试一次。这个函数只影响「会话是否算可修复候选」，放宽只会多保留记录、不删数据。
     rollout_path_candidates(home, rollout_path)
         .iter()
-        .any(|path| path.is_file())
+        .any(|path| {
+            path.is_file()
+                || rollout::alternate_compression_path(path).is_some_and(|other| other.is_file())
+        })
 }
 
 fn collect_spawned_child_thread_ids(paths: &[PathBuf]) -> anyhow::Result<HashSet<String>> {
@@ -6930,7 +7221,7 @@ fn collect_catalog_marked_non_root_thread_ids(
         let source_kind = text_expr(&columns, "source_kind", "''");
         let thread_source = text_expr(&columns, "thread_source", "NULL");
         let sql = format!(
-            "SELECT thread_id, {source_kind}, {thread_source} FROM local_thread_catalog WHERE host_id = ?1 AND COALESCE(thread_id, '') <> ''"
+            "SELECT thread_id, {source_kind}, {thread_source} FROM local_thread_catalog WHERE host_id COLLATE BINARY = ?1 AND COALESCE(thread_id, '') <> ''"
         );
         let mut stmt = db.prepare(&sql)?;
         let rows = stmt.query_map([host_id], |row| {
@@ -7058,19 +7349,18 @@ fn catalog_supports_repair(columns: &HashSet<String>) -> bool {
 
 fn local_catalog_host_id(db: &Connection) -> anyhow::Result<Option<String>> {
     let columns = table_columns(db, "local_thread_catalog_hosts")?;
-    if !columns.contains("host_id") {
+    if columns.is_empty() {
         return Ok(Some("local".to_string()));
     }
-    let query = if columns.contains("host_kind") {
-        "SELECT host_id FROM local_thread_catalog_hosts WHERE LOWER(COALESCE(host_kind, '')) = 'local' ORDER BY host_id LIMIT 1"
-    } else {
-        "SELECT host_id FROM local_thread_catalog_hosts WHERE host_id = 'local' LIMIT 1"
-    };
-    match db.query_row(query, [], |row| row.get::<_, String>(0)) {
-        Ok(host_id) if !host_id.trim().is_empty() => Ok(Some(host_id)),
-        Ok(_) | Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-        Err(error) => Err(error.into()),
+    if !columns.contains("host_id") {
+        return Ok(None);
     }
+    let scope = local_catalog_scope(db, &columns)?;
+    let query = format!(
+        "SELECT CASE WHEN COUNT(*) = 1 THEN MIN(host_id) END
+         FROM local_thread_catalog_hosts WHERE 1 = 1{scope}"
+    );
+    Ok(db.query_row(&query, [], |row| row.get(0))?)
 }
 
 fn local_catalog_max_observation_sequence(db: &Connection, host_id: &str) -> anyhow::Result<i64> {
@@ -7080,7 +7370,7 @@ fn local_catalog_max_observation_sequence(db: &Connection, host_id: &str) -> any
     }
     if columns.contains("host_id") {
         Ok(db.query_row(
-            "SELECT COALESCE(MAX(observation_sequence), 0) FROM local_thread_catalog WHERE host_id = ?1",
+            "SELECT COALESCE(MAX(observation_sequence), 0) FROM local_thread_catalog WHERE host_id COLLATE BINARY = ?1",
             [host_id],
             |row| row.get::<_, i64>(0),
         )?)
@@ -7100,7 +7390,7 @@ fn local_catalog_contains_thread(
 ) -> anyhow::Result<bool> {
     Ok(db
         .query_row(
-            "SELECT 1 FROM local_thread_catalog WHERE host_id = ?1 AND thread_id = ?2 LIMIT 1",
+            "SELECT 1 FROM local_thread_catalog WHERE host_id COLLATE BINARY = ?1 AND thread_id = ?2 LIMIT 1",
             (host_id, thread_id),
             |_| Ok(()),
         )
@@ -7220,7 +7510,7 @@ fn update_local_catalog_sync_state(
         return Ok(());
     }
     let update_sql = format!(
-        "UPDATE local_thread_catalog_sync_state SET {} WHERE host_id = ?",
+        "UPDATE local_thread_catalog_sync_state SET {} WHERE host_id COLLATE BINARY = ?",
         assignments.join(", ")
     );
     let mut update_values = values.clone();

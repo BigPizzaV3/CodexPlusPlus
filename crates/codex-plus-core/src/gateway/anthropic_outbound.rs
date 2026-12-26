@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use serde_json::{Value, json};
 
 use crate::gateway::anthropic_inbound::encode_signature;
+use crate::protocol_proxy::sse_framing::{append_utf8_safe, take_sse_block};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockKind {
@@ -56,8 +57,8 @@ pub struct ResponsesSseToAnthropicSse {
     open: Option<OpenBlock>,
     /// 没能实时转发、等完成时补发的工具调用（键是 Responses item 标识）。
     pending_tools: HashMap<String, PendingTool>,
-    /// 已经整块发出过的 item，防止重复。
-    completed_items: Vec<String>,
+    /// 已经整块发出过的项。工具保留解析后的参数，用于核对后续完成快照。
+    completed_items: HashMap<String, Option<Value>>,
     /// 已经开过 tool_use 块的 item，同一个工具调用绝不再开第二块。
     opened_tools: HashSet<String>,
     /// 工具块实时转发期间暂存的其它项事件，工具块关闭后按原顺序重放。
@@ -82,7 +83,7 @@ impl ResponsesSseToAnthropicSse {
             next_index: 0,
             open: None,
             pending_tools: HashMap::new(),
-            completed_items: Vec::new(),
+            completed_items: HashMap::new(),
             opened_tools: HashSet::new(),
             deferred: VecDeque::new(),
             emitted_tool_use: false,
@@ -108,20 +109,7 @@ impl ResponsesSseToAnthropicSse {
     }
 
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<u8> {
-        let mut data = std::mem::take(&mut self.utf8_remainder);
-        data.extend_from_slice(bytes);
-        let text = match std::str::from_utf8(&data) {
-            Ok(text) => text.to_string(),
-            // 只有结尾那个字符还没收完（error_len 为 None）才留到下一块；中间夹着坏字节时按替换字符处理，
-            // 不然之后每一块都在第 0 个字节解码失败，整个流就卡住不再输出。
-            Err(error) if error.error_len().is_none() => {
-                let valid = error.valid_up_to();
-                self.utf8_remainder = data[valid..].to_vec();
-                String::from_utf8_lossy(&data[..valid]).to_string()
-            }
-            Err(_) => String::from_utf8_lossy(&data).to_string(),
-        };
-        self.buffer.push_str(&text);
+        append_utf8_safe(&mut self.buffer, &mut self.utf8_remainder, bytes);
         let mut output = String::new();
         while let Some(block) = take_sse_block(&mut self.buffer) {
             self.handle_block(&block, &mut output);
@@ -199,6 +187,7 @@ impl ResponsesSseToAnthropicSse {
                 | "response.reasoning_text.delta"
                 | "response.output_item.added"
                 | "response.function_call_arguments.delta"
+                | "response.function_call_arguments.done"
                 | "response.output_item.done"
         ) && item_key(event) != open_key
     }
@@ -241,7 +230,7 @@ impl ResponsesSseToAnthropicSse {
 
     /// 流已结束：还开着的工具块用终止事件里的完整 output 收尾，再把暂存的事件全部重放。
     fn drain_deferred(&mut self, response: &Value, output: &mut String) {
-        loop {
+        while !self.finished {
             if let Some(key) = self.open_tool_key() {
                 let item = response
                     .get("output")
@@ -254,8 +243,24 @@ impl ResponsesSseToAnthropicSse {
                     })
                     .map(|(_, item)| item.clone());
                 match item {
-                    Some(item) => self.item_done(&key, &item, output),
-                    None => self.close_open(output),
+                    Some(item) if item["type"] == "function_call" => {
+                        self.item_done(&key, &item, output);
+                    }
+                    Some(_) => {
+                        self.fail_into(output, "api_error", INVALID_TOOL_INPUT);
+                        return;
+                    }
+                    None => {
+                        let valid = self
+                            .open
+                            .as_ref()
+                            .is_some_and(|open| parse_tool_input(&open.sent_arguments).is_some());
+                        if !valid {
+                            self.fail_into(output, "api_error", INVALID_TOOL_INPUT);
+                            return;
+                        }
+                        self.close_open(output);
+                    }
                 }
             }
             if self.deferred.is_empty() {
@@ -376,41 +381,71 @@ impl ResponsesSseToAnthropicSse {
                         .push_str(delta);
                 }
             }
+            "response.function_call_arguments.done" => {
+                let key = item_key(&event);
+                // 有些上游只在参数终帧补齐末尾，不再发送完整的 output_item.done。
+                if self.opened_tools.contains(&key)
+                    || self
+                        .pending_tools
+                        .get(&key)
+                        .is_some_and(|tool| !tool.name.is_empty())
+                {
+                    let item = json!({"type":"function_call","arguments":event["arguments"]});
+                    self.item_done(&key, &item, output);
+                }
+            }
             "response.output_item.done" => {
                 let item = event.get("item").cloned().unwrap_or(Value::Null);
                 let key = item_key(&event);
                 self.item_done(&key, &item, output);
             }
             "response.completed" | "response.incomplete" => {
-                let response = event.get("response").cloned().unwrap_or(Value::Null);
+                let mut response = event
+                    .get("response")
+                    .filter(|response| response.is_object())
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                if let Some(message) = super::chat_outbound::response_failure(&response) {
+                    self.fail_into(output, "api_error", &message);
+                    return;
+                }
+                if kind == "response.incomplete" {
+                    response["status"] = json!("incomplete");
+                }
+                let incomplete = incomplete_tool_response(&response);
+                if incomplete && (self.emitted_tool_use || !self.pending_tools.is_empty()) {
+                    self.fail_into(output, "api_error", INVALID_TOOL_INPUT);
+                    return;
+                }
                 self.drain_deferred(&response, output);
+                if self.finished {
+                    return;
+                }
                 // 有的上游只在终止事件里给完整 output：补发还没见过的项。
                 if let Some(items) = response.get("output").and_then(Value::as_array) {
                     for (index, item) in items.iter().enumerate() {
                         let key = output_item_key(item, index);
-                        if !self.completed_items.contains(&key) && !self.has_seen(&key) {
+                        let tool = item["type"] == "function_call";
+                        if tool && incomplete {
+                            continue;
+                        }
+                        if tool || !self.has_seen(&key) {
                             self.item_done(&key, item, output);
+                            if self.finished {
+                                return;
+                            }
                         }
                     }
+                }
+                if !self.pending_tools.is_empty() {
+                    self.fail_into(output, "api_error", INVALID_TOOL_INPUT);
+                    return;
                 }
                 self.close_open(output);
                 self.finish_message(&response, output);
             }
             "response.failed" | "error" => {
-                let message = event
-                    .pointer("/response/error/message")
-                    .or_else(|| event.pointer("/error/message"))
-                    .or_else(|| event.get("message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("上游返回失败")
-                    .to_string();
-                let code = event
-                    .pointer("/response/error/code")
-                    .or_else(|| event.pointer("/response/error/type"))
-                    .or_else(|| event.pointer("/error/code"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
+                let (message, code) = super::chat_outbound::upstream_failure(&event);
                 let error_type = if code.contains("overload") || code.contains("capacity") {
                     "overloaded_error"
                 } else if code.contains("rate_limit") {
@@ -431,9 +466,18 @@ impl ResponsesSseToAnthropicSse {
     }
 
     fn item_done(&mut self, key: &str, item: &Value, output: &mut String) {
-        if self.completed_items.iter().any(|done| done == key) {
+        if let Some(previous) = self.completed_items.get(key) {
+            // 参数终帧、工具终帧和响应终帧可能都带快照，已发出的参数不能再被后续快照修正。
+            if tool_unfinished(item)
+                || (item["type"] == "function_call"
+                    && item.get("arguments").is_some()
+                    && parse_tool_input(&tool_arguments(item)).as_ref() != previous.as_ref())
+            {
+                self.fail_into(output, "api_error", INVALID_TOOL_INPUT);
+            }
             return;
         }
+        let mut completed_input = None;
         match item.get("type").and_then(Value::as_str) {
             Some("reasoning") => {
                 let encrypted = item
@@ -448,7 +492,7 @@ impl ResponsesSseToAnthropicSse {
                     // 没有流式增量（或已经被别的块打断）：有内容才整块补发。
                     let text = reasoning_text(item);
                     if text.is_empty() && encrypted.is_none() {
-                        self.completed_items.push(key.to_string());
+                        self.completed_items.insert(key.to_string(), None);
                         return;
                     }
                     self.open_block(BlockKind::Thinking, key, None, output);
@@ -503,11 +547,11 @@ impl ResponsesSseToAnthropicSse {
                 }
             }
             Some("function_call") => {
-                let arguments = item
-                    .get("arguments")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
+                if tool_unfinished(item) {
+                    self.fail_into(output, "api_error", INVALID_TOOL_INPUT);
+                    return;
+                }
+                let arguments = tool_arguments(item);
                 let is_open = self
                     .open
                     .as_ref()
@@ -515,13 +559,26 @@ impl ResponsesSseToAnthropicSse {
                 if is_open {
                     let open = self.open.as_ref().expect("open block");
                     // 实时转发过的工具只收尾：完整参数比已发出的多出一截时补发后缀。
-                    let remainder = if open.sent_arguments.is_empty() {
-                        arguments.as_str()
+                    let full = if item.get("arguments").is_none() {
+                        &open.sent_arguments
                     } else {
-                        arguments
-                            .strip_prefix(open.sent_arguments.as_str())
-                            .unwrap_or_default()
+                        &arguments
                     };
+                    let Some(input) = parse_tool_input(full) else {
+                        self.fail_into(output, "api_error", INVALID_TOOL_INPUT);
+                        return;
+                    };
+                    let remainder = match full.strip_prefix(open.sent_arguments.as_str()) {
+                        Some(remainder) => remainder,
+                        None if parse_tool_input(&open.sent_arguments).as_ref() == Some(&input) => {
+                            ""
+                        }
+                        None => {
+                            self.fail_into(output, "api_error", INVALID_TOOL_INPUT);
+                            return;
+                        }
+                    };
+                    completed_input = Some(input);
                     if !remainder.is_empty() {
                         let index = open.index;
                         push_event(
@@ -550,8 +607,13 @@ impl ResponsesSseToAnthropicSse {
                             .unwrap_or_default()
                             .to_string();
                     }
-                    if !arguments.is_empty() {
+                    if item.get("arguments").is_some() {
                         tool.arguments = arguments;
+                    }
+                    completed_input = parse_tool_input(&tool.arguments);
+                    if completed_input.is_none() {
+                        self.fail_into(output, "api_error", INVALID_TOOL_INPUT);
+                        return;
                     }
                     self.close_open(output);
                     self.start_tool_block(key, &tool, output);
@@ -572,7 +634,8 @@ impl ResponsesSseToAnthropicSse {
             }
             _ => {}
         }
-        self.completed_items.push(key.to_string());
+        self.completed_items
+            .insert(key.to_string(), completed_input);
     }
 
     fn ensure_started(&mut self, output: &mut String) {
@@ -670,21 +733,10 @@ impl ResponsesSseToAnthropicSse {
     }
 
     fn finish_message(&mut self, response: &Value, output: &mut String) {
+        self.usage = Some(
+            super::chat_outbound::responses_usage(response.get("usage")).request_usage(response),
+        );
         let usage = anthropic_usage(response.get("usage"));
-        self.usage = Some(crate::request_log::RequestUsage {
-            input_tokens: usage.input_tokens + usage.cache_read_input_tokens,
-            output_tokens: usage.output_tokens,
-            cached_tokens: usage.cache_read_input_tokens,
-            cached_tokens_known: response
-                .pointer("/usage/input_tokens_details/cached_tokens")
-                .and_then(Value::as_u64)
-                .is_some(),
-            reasoning_tokens: usage.reasoning_tokens,
-            service_tier: response
-                .get("service_tier")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-        });
         let stop_reason = stop_reason(response, self.emitted_tool_use);
         push_event(
             output,
@@ -694,7 +746,7 @@ impl ResponsesSseToAnthropicSse {
                 "delta": { "stop_reason": stop_reason, "stop_sequence": null },
                 "usage": {
                     "input_tokens": usage.input_tokens,
-                    "cache_creation_input_tokens": 0,
+                    "cache_creation_input_tokens": usage.cache_creation_input_tokens,
                     "cache_read_input_tokens": usage.cache_read_input_tokens,
                     "output_tokens": usage.output_tokens
                 }
@@ -723,32 +775,60 @@ impl ResponsesSseToAnthropicSse {
 struct AnthropicUsage {
     input_tokens: u64,
     cache_read_input_tokens: u64,
+    cache_creation_input_tokens: u64,
     output_tokens: u64,
-    reasoning_tokens: u64,
 }
 
 /// Responses usage → Anthropic usage：Anthropic 的 `input_tokens` 不含缓存命中部分。
 fn anthropic_usage(usage: Option<&Value>) -> AnthropicUsage {
     let usage = super::chat_outbound::responses_usage(usage);
     AnthropicUsage {
-        input_tokens: usage.input_tokens.saturating_sub(usage.cached_tokens),
+        input_tokens: usage
+            .input_tokens
+            .saturating_sub(usage.cached_tokens)
+            .saturating_sub(usage.cache_creation_tokens),
         cache_read_input_tokens: usage.cached_tokens,
+        cache_creation_input_tokens: usage.cache_creation_tokens,
         output_tokens: usage.output_tokens,
-        reasoning_tokens: usage.reasoning_tokens,
     }
 }
 
+const INVALID_TOOL_INPUT: &str = "上游工具调用未完成或参数不是完整的 JSON 对象";
+
+fn tool_unfinished(item: &Value) -> bool {
+    item["type"] == "function_call"
+        && item["status"]
+            .as_str()
+            .is_some_and(|status| status != "completed")
+}
+
+fn incomplete_tool_response(response: &Value) -> bool {
+    response["status"] == "incomplete"
+        || response["output"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(tool_unfinished))
+}
+
+fn tool_arguments(item: &Value) -> String {
+    match &item["arguments"] {
+        Value::String(text) => text.clone(),
+        value @ Value::Object(_) => value.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn parse_tool_input(arguments: &str) -> Option<Value> {
+    serde_json::from_str::<Value>(arguments)
+        .ok()
+        .filter(Value::is_object)
+}
+
 fn stop_reason(response: &Value, has_tool_use: bool) -> &'static str {
+    if incomplete_tool_response(response) {
+        return "max_tokens";
+    }
     if has_tool_use {
         return "tool_use";
-    }
-    let incomplete_reason = response
-        .pointer("/incomplete_details/reason")
-        .and_then(Value::as_str);
-    if response.get("status").and_then(Value::as_str) == Some("incomplete")
-        && incomplete_reason.is_none_or(|reason| reason == "max_output_tokens")
-    {
-        return "max_tokens";
     }
     "end_turn"
 }
@@ -854,6 +934,10 @@ fn message_text(item: &Value) -> String {
 
 /// 非流式：Responses JSON → Anthropic message JSON。
 pub fn responses_json_to_anthropic(response: &Value, model: &str) -> Value {
+    if let Some(message) = super::chat_outbound::response_failure(response) {
+        return anthropic_error_body(502, &message);
+    }
+    let incomplete = incomplete_tool_response(response);
     let mut content = Vec::new();
     let mut has_tool_use = false;
     for item in response
@@ -885,15 +969,13 @@ pub fn responses_json_to_anthropic(response: &Value, model: &str) -> Value {
                 }
             }
             Some("function_call") => {
+                if incomplete {
+                    continue;
+                }
+                let Some(input) = parse_tool_input(&tool_arguments(item)) else {
+                    return anthropic_error_body(502, INVALID_TOOL_INPUT);
+                };
                 has_tool_use = true;
-                let arguments = item
-                    .get("arguments")
-                    .and_then(Value::as_str)
-                    .unwrap_or("{}");
-                let input = serde_json::from_str::<Value>(arguments)
-                    .ok()
-                    .filter(Value::is_object)
-                    .unwrap_or_else(|| json!({}));
                 content.push(json!({
                     "type": "tool_use",
                     "id": tool_call_id(item),
@@ -915,7 +997,7 @@ pub fn responses_json_to_anthropic(response: &Value, model: &str) -> Value {
         "stop_sequence": null,
         "usage": {
             "input_tokens": usage.input_tokens,
-            "cache_creation_input_tokens": 0,
+            "cache_creation_input_tokens": usage.cache_creation_input_tokens,
             "cache_read_input_tokens": usage.cache_read_input_tokens,
             "output_tokens": usage.output_tokens
         }
@@ -1026,25 +1108,6 @@ fn push_event(output: &mut String, event: &str, data: Value) {
     output.push_str("\ndata: ");
     output.push_str(&data.to_string());
     output.push_str("\n\n");
-}
-
-fn take_sse_block(buffer: &mut String) -> Option<String> {
-    let lf = buffer.find("\n\n").map(|index| (index, 2));
-    let crlf = buffer.find("\r\n\r\n").map(|index| (index, 4));
-    let (index, delimiter) = match (lf, crlf) {
-        (Some(left), Some(right)) => {
-            if left.0 <= right.0 {
-                left
-            } else {
-                right
-            }
-        }
-        (Some(value), None) | (None, Some(value)) => value,
-        (None, None) => return None,
-    };
-    let block = buffer[..index].to_string();
-    buffer.drain(..index + delimiter);
-    Some(block)
 }
 
 #[cfg(test)]
@@ -1432,6 +1495,125 @@ mod tests {
         );
         let events = parse(&truncated.finish());
         assert_eq!(events.last().unwrap()["type"], "error");
+    }
+
+    #[test]
+    fn incomplete_or_invalid_tool_input_never_requests_execution() {
+        let tool = json!({
+            "id":"fc", "type":"function_call", "name":"read", "call_id":"call",
+            "status":"completed", "arguments":"{\"file\":"
+        });
+        for (status, item_status) in [("incomplete", "completed"), ("completed", "incomplete")] {
+            let mut response = json!({"status":status, "output":[tool]});
+            response["output"][0]["status"] = json!(item_status);
+            let message = responses_json_to_anthropic(&response, "m");
+            assert_eq!(message["stop_reason"], "max_tokens");
+            assert_eq!(message["content"], json!([]));
+
+            let stream = sse(&[json!({"type":"response.completed", "response":response})]);
+            let mut converter = ResponsesSseToAnthropicSse::new("m", 0);
+            let events = parse(&converter.push_bytes(stream.as_bytes()));
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e["delta"]["stop_reason"] == "max_tokens")
+            );
+            assert!(
+                events
+                    .iter()
+                    .all(|e| e["content_block"]["type"] != "tool_use")
+            );
+        }
+
+        for arguments in [json!("{\"file\":"), json!("[]"), json!("null"), Value::Null] {
+            let mut response = json!({"status":"completed", "output":[tool]});
+            response["output"][0]["arguments"] = arguments;
+            let message = responses_json_to_anthropic(&response, "m");
+            assert_eq!(message["type"], "error");
+            let stream = sse(&[json!({"type":"response.completed", "response":response})]);
+            let mut converter = ResponsesSseToAnthropicSse::new("m", 0);
+            let events = parse(&converter.push_bytes(stream.as_bytes()));
+            assert_eq!(events.last().unwrap()["type"], "error");
+            assert!(converter.has_failed());
+        }
+    }
+
+    #[test]
+    fn streamed_partial_arguments_require_a_valid_completion() {
+        for end in [
+            json!({"type":"response.incomplete","response":{}}),
+            json!({"type":"response.output_item.done","item":{
+                "id":"fc","type":"function_call","status":"incomplete","arguments":"{}"
+            }}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+            json!({"type":"response.completed","response":{"output":[
+                {"id":"fc","type":"function_call","arguments":"{\"other\":true}"}
+            ]}}),
+        ] {
+            let stream = sse(&[
+                json!({"type":"response.output_item.added","item":{
+                    "id":"fc","type":"function_call","name":"read","call_id":"call"
+                }}),
+                json!({"type":"response.function_call_arguments.delta","item_id":"fc","delta":"{\"file\":"}),
+                end,
+                json!({"type":"response.completed","response":{"status":"completed"}}),
+            ]);
+            let mut converter = ResponsesSseToAnthropicSse::new("m", 0);
+            let events = parse(&converter.push_bytes(stream.as_bytes()));
+            assert!(converter.has_failed());
+            assert_eq!(events.last().unwrap()["type"], "error");
+            assert!(
+                events
+                    .iter()
+                    .all(|e| e["delta"]["stop_reason"] != "tool_use")
+            );
+        }
+        let mut tool = json!({
+            "type":"function_call","id":"fc","name":"read","call_id":"c","arguments":"{}"
+        });
+        let done = json!({"type":"response.output_item.done","item":tool});
+        tool["arguments"] = json!("{\"file\":");
+        let terminal = json!({"type":"response.completed","response":{"output":[tool]}});
+        let mut converter = ResponsesSseToAnthropicSse::new("m", 0);
+        let events = parse(&converter.push_bytes(sse(&[done, terminal]).as_bytes()));
+        assert_eq!(events.last().unwrap()["type"], "error");
+    }
+
+    #[test]
+    fn argument_done_completes_the_prefix_and_later_snapshots_must_agree() {
+        let added = json!({"type":"response.output_item.added","item":{
+            "id":"fc","type":"function_call","name":"read","call_id":"call"
+        }});
+        let delta = json!({"type":"response.function_call_arguments.delta",
+            "item_id":"fc","delta":"{\"file\":"});
+        let args_done = json!({"type":"response.function_call_arguments.done",
+            "item_id":"fc","arguments":"{\"file\":\"a\"}"});
+        for (snapshot, success) in [
+            (None, true),
+            (Some(json!({"arguments":"{ \"file\": \"a\" }"})), true),
+            (Some(json!({"arguments":"{\"file\":\"b\"}"})), false),
+            (Some(json!({"status":"incomplete"})), false),
+        ] {
+            let mut frames = vec![added.clone(), delta.clone(), args_done.clone()];
+            if let Some(mut item) = snapshot {
+                item["id"] = json!("fc");
+                item["type"] = json!("function_call");
+                frames.push(json!({"type":"response.output_item.done","item":item}));
+            }
+            frames.push(json!({"type":"response.completed","response":{"status":"completed"}}));
+            let mut converter = ResponsesSseToAnthropicSse::new("m", 0);
+            let events = parse(&converter.push_bytes(sse(&frames).as_bytes()));
+            assert_eq!(converter.has_failed(), !success);
+            let blocks = collect_blocks(&events);
+            assert_eq!(blocks.len(), 1);
+            assert_eq!(blocks[0].2, "{\"file\":\"a\"}");
+            assert_eq!(
+                events
+                    .iter()
+                    .any(|event| event["delta"]["stop_reason"] == "tool_use"),
+                success
+            );
+        }
     }
 
     #[test]

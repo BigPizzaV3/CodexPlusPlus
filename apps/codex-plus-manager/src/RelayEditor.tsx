@@ -16,6 +16,7 @@ import {
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { invoke } from "@tauri-apps/api/core";
+import { mergeRelayProfileEdits } from "./settings-rebase";
 import {
   Check,
   CheckCircle2,
@@ -398,6 +399,7 @@ export function RelayProfileDetail({
   const [savedProxy, setSavedProxy] = useState<{ url: string; configured: boolean }>({ url: "", configured: false });
   const [promptPrefix, setPromptPrefix] = useState(false);
   const [savedPromptPrefix, setSavedPromptPrefix] = useState(false);
+  const [extrasLoadError, setExtrasLoadError] = useState("");
   const extrasTouchedRef = useRef({ proxy: false, prefix: false });
   // 网关池侧的价格、限速与本地服务代理：和本弹窗合在一起，随「保存供应商」统一保存。
   const [priceRows, setPriceRows] = useState<Record<string, PriceRow>>(() => (poolEntry ? initialPriceRows(poolEntry) : {}));
@@ -514,10 +516,15 @@ export function RelayProfileDetail({
     setSavedProxy({ url: "", configured: false });
     setPromptPrefix(false);
     setSavedPromptPrefix(false);
-    setIndependentProxyConfigured(profile.id, false);
-    void invoke<{ status: string; proxyUrl?: string; configured?: boolean }>("load_relay_proxy", { profileId: profile.id })
+    setExtrasLoadError("");
+    if (isAggregateRelayProfile(profile)) return;
+    const reportFailure = (error: unknown) => {
+      if (!cancelled) setExtrasLoadError(errorText(error));
+    };
+    void invoke<{ status: string; message: string; proxyUrl?: string; configured?: boolean }>("load_relay_proxy", { profileId: profile.id })
       .then((result) => {
-        if (cancelled || result.status !== "ok") return;
+        if (cancelled) return;
+        if (result.status !== "ok") return reportFailure(result.message);
         const url = result.proxyUrl || "";
         const configured = result.configured ?? Boolean(url.trim());
         setIndependentProxyConfigured(profile.id, configured);
@@ -525,15 +532,16 @@ export function RelayProfileDetail({
         // 读回来之前已经开始改了：不覆盖用户的输入。
         if (!extrasTouchedRef.current.proxy) setProxyUrl(url);
       })
-      .catch(() => {});
-    void invoke<{ stabilizePromptPrefix?: boolean }>("load_relay_feature", { profileId: profile.id })
+      .catch(reportFailure);
+    void invoke<{ status: string; message: string; stabilizePromptPrefix?: boolean }>("load_relay_feature", { profileId: profile.id })
       .then((result) => {
         if (cancelled) return;
+        if (result.status !== "ok") return reportFailure(result.message);
         const enabled = result.stabilizePromptPrefix === true;
         setSavedPromptPrefix(enabled);
         if (!extrasTouchedRef.current.prefix) setPromptPrefix(enabled);
       })
-      .catch(() => {});
+      .catch(reportFailure);
     return () => { cancelled = true; };
   }, [profile.id]);
   const changeProxyUrl = (value: string) => {
@@ -571,22 +579,8 @@ export function RelayProfileDetail({
   });
   const isActive = !isNew && profile.id === form.activeRelayId;
   const profileUsesLiveFiles = relayProfileUsesLiveFiles(profile);
-  // 只有当前供应商才从 live 文件回填；非当前供应商时不能把 relayFiles 当依赖——
-  // live 文件一变就会重建整份模型行，编辑中的增删被无声撤销（保存后看起来「没生效」）。
-  const liveConfigContents = isActive && profileUsesLiveFiles ? relayFiles?.configContents ?? "" : "";
-  const liveAuthContents = isActive && profileUsesLiveFiles ? relayFiles?.authContents ?? "" : "";
-  // 行编辑守卫：编辑器里还有未保存的模型行改动时，外部变化（元数据、live 文件、别处保存设置
-  // 触发的重渲染）不许把用户的增删覆盖回已保存列表。
-  const unsavedRowEditsRef = useRef(false);
-  const hasUnsavedChangesRef = useRef(false);
-  const lastDetailProfileIdRef = useRef(profile.id);
-  useEffect(() => {
-    const switchedProfile = lastDetailProfileIdRef.current !== profile.id;
-    lastDetailProfileIdRef.current = profile.id;
-    // 编辑器里还有未保存改动时，后台 relayFiles 刷新不能把当前草稿无声覆盖掉。
-    if (!switchedProfile && hasUnsavedChangesRef.current) {
-      return;
-    }
+  // 最新快照和编辑基线都按保存时的方式序列化，覆盖 Key 列表、激活项和登录内容等所有字段。
+  const loaded = useMemo(() => {
     const useLiveFiles = isActive && profileUsesLiveFiles && relayFiles;
     const liveDraft = isAggregateRelayProfile(profile)
       ? normalizeAggregateRelayProfile(profile, form)
@@ -603,17 +597,10 @@ export function RelayProfileDetail({
     const nextDraft = useLiveFiles && !isAggregateRelayProfile(liveDraft)
       ? applyRelayProfilePatchToFiles(liveDraft, { apiKey: storedApiKey })
       : liveDraft;
-    setDraft(nextDraft);
-    const nextRows = modelWindowRowsFromProfile(nextDraft.modelList, nextDraft.modelWindows || "", nextDraft.modelVlm, nextDraft.modelAutoCompact)
-      .map((row) => withModelRowSortId(row));
-    // 未保存判断的基线：用载入后的草稿按同样方式序列化，刚打开时不会误报「有未保存修改」。
-    baselineDraftRef.current = JSON.stringify(relayDraftWithModelRows(nextDraft, nextRows));
-    if (switchedProfile || !unsavedRowEditsRef.current) {
-      setModelWindowRows(nextRows);
-    }
-    // 依赖里刻意不放 profile.modelMetadata / 原始 relayFiles：元数据改动是本编辑器自己触发的
-    // （删行会清该模型元数据），把它当依赖会让「删行 → 清元数据 → 重建行」把删掉的行加回来。
-  }, [profile.id, profile.modelList, profile.modelWindows, profile.modelAutoCompact, profile.modelVlm, profileUsesLiveFiles, isActive, isNew, liveConfigContents, liveAuthContents]);
+    const rows = modelWindowRowsFromProfile(nextDraft.modelList, nextDraft.modelWindows || "", nextDraft.modelVlm, nextDraft.modelAutoCompact);
+    const snapshot = relayDraftWithModelRows(nextDraft, rows);
+    return { draft: nextDraft, rows, snapshot, serialized: JSON.stringify(snapshot) };
+  }, [form, profile, isActive, profileUsesLiveFiles, relayFiles]);
   // 每次按键都会重算：relaySettingsWithDraft 要解析 TOML，模型行要序列化，按依赖缓存。
   const validationSettings = useMemo(() => relaySettingsWithDraft(form, profile.id, draft, isNew), [form, profile.id, draft, isNew]);
   const validationError = useMemo(() => relaySessionProviderValidation(draft)
@@ -667,7 +654,7 @@ export function RelayProfileDetail({
       .map((model) => ({ model, window: "", autoCompact: "", imageHandling: "" as const }));
     return mergeModelWindowRows(kept, addedRows);
   }, [modelWindowRows, pendingUpstreamModels]);
-  const blockingIssue = (pendingModelEdit && t("模型配置尚未保存，请先保存或取消该模型的修改。"))
+  const blockingIssue = extrasLoadError || (pendingModelEdit && t("模型配置尚未保存，请先保存或取消该模型的修改。"))
     || validationError || modelRowsError || headersError || proxyError || gatewayProxyError || limitsError;
   const currentDraft = useMemo(() => relayDraftWithModelRows(draft, effectiveModelWindowRows), [draft, effectiveModelWindowRows]);
   const draftWithModelRows = (refreshProxy = false) => {
@@ -678,27 +665,28 @@ export function RelayProfileDetail({
   };
   // 「有未保存修改」：整份草稿（名称、地址、Key、协议、请求头、文件、网关价格 / 限速 / 代理……）和打开时的基线比，
   // 不只比模型行；基线在载入 / 外部更新草稿时重设。
-  const baselineDraftRef = useRef<string | null>(null);
+  const baselineDraftRef = useRef(loaded.snapshot);
   const currentDraftJson = useMemo(() => JSON.stringify(currentDraft), [currentDraft]);
-  if (baselineDraftRef.current === null) baselineDraftRef.current = currentDraftJson;
-  const profileDraftChanged = currentDraftJson !== baselineDraftRef.current || proxyChanged || promptPrefixChanged;
+  const profileDraftChanged = currentDraftJson !== JSON.stringify(baselineDraftRef.current) || proxyChanged || promptPrefixChanged;
   const hasUnsavedChanges = pendingModelEdit || profileDraftChanged || gatewayPriceChanged || gatewayProxyChanged || limitsChanged;
-  const hasUnsavedModelChanges = useMemo(() => JSON.stringify({
-    modelList: currentDraft.modelList,
-    modelWindows: currentDraft.modelWindows,
-    modelAutoCompact: currentDraft.modelAutoCompact,
-    modelMetadata: currentDraft.modelMetadata,
-    modelVlm: currentDraft.modelVlm,
-  }) !== JSON.stringify({
-    modelList: profile.modelList || "",
-    modelWindows: profile.modelWindows || "",
-    modelAutoCompact: profile.modelAutoCompact || "",
-    modelMetadata: profile.modelMetadata || "",
-    modelVlm: profile.modelVlm || "",
-  }), [currentDraft, profile.modelList, profile.modelWindows, profile.modelAutoCompact, profile.modelMetadata, profile.modelVlm]);
-  // 交给上面的编辑守卫：有未保存改动时，外部刷新不覆盖草稿与模型行。
-  hasUnsavedChangesRef.current = hasUnsavedChanges;
-  unsavedRowEditsRef.current = hasUnsavedModelChanges;
+  const lastLoadedId = useRef<string | null>(null);
+  useEffect(() => {
+    if (lastLoadedId.current === profile.id && hasUnsavedChanges) return;
+    lastLoadedId.current = profile.id;
+    baselineDraftRef.current = loaded.snapshot;
+    setDraft(loaded.draft);
+    setModelWindowRows(loaded.rows.map(row => withModelRowSortId(row)));
+  }, [profile.id, loaded.serialized, hasUnsavedChanges]);
+
+  const mergedDraftForSave = (refreshProxy = false) => {
+    const edited = draftWithModelRows(refreshProxy);
+    if (isNew) return edited;
+    const merged = mergeRelayProfileEdits(edited, baselineDraftRef.current, loaded.snapshot);
+    if (!merged) {
+      void actions.showMessage(t("保存供应商"), t("供应商配置已变更。请保留需要的草稿，再返回列表重新打开。"), "failed");
+    }
+    return merged;
+  };
   const saveDraft = async () => {
     if (savingDraft) return;
     // 配置有误不再静默 return：把原因弹出来（按钮也不再因此禁用，见头部那一行提示）。
@@ -716,7 +704,8 @@ export function RelayProfileDetail({
     if (proxyChanged) setIndependentProxyConfigured(profile.id, proxyConfiguredNow);
     let proxySaved = !proxyChanged;
     try {
-      const draftWithWindows = draftWithModelRows(proxyChanged);
+      const draftWithWindows = mergedDraftForSave(proxyChanged);
+      if (!draftWithWindows) return;
       const normalizedDraft = isAggregateRelayProfile(draftWithWindows) ? normalizeAggregateRelayProfile(draftWithWindows, form) : deriveRelayProfileFromFiles(draftWithWindows);
       const next = normalizeSettings(isNew
         ? addRelayProfile(form, normalizedDraft)
@@ -798,8 +787,7 @@ export function RelayProfileDetail({
       }
       const savedSettings = await onFormChange(next);
       if (!savedSettings) return;
-      baselineDraftRef.current = JSON.stringify(normalizedDraft);
-      hasUnsavedChangesRef.current = false;
+      baselineDraftRef.current = normalizedDraft;
       if (requiresRestart) {
         const restarted = await actions.restart(true);
         if (!restarted) return;
@@ -822,7 +810,8 @@ export function RelayProfileDetail({
   };
   const switchDraft = () => {
     if (isNew || blockingIssue) return;
-    const draftWithWindows = draftWithModelRows();
+    const draftWithWindows = mergedDraftForSave();
+    if (!draftWithWindows) return;
     const normalizedDraft = isAggregateRelayProfile(draftWithWindows) ? normalizeAggregateRelayProfile(draftWithWindows, form) : deriveRelayProfileFromFiles(draftWithWindows);
     const previousActiveRelayId = form.activeRelayId;
     const next = syncLegacyRelayFields({

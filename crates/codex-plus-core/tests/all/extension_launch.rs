@@ -60,6 +60,34 @@ fn preload_and_launch_alone_make_a_valid_package() {
 }
 
 #[test]
+fn invalid_switches_pause_startup_and_are_not_repaired_by_automatic_migrations() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = manager(&temp);
+    write_package(&temp, "early", json!({
+        "launch": { "args": ["--lang=en"] }, "preload": ["entry.js"], "renderer": "entry.js"
+    }), &[("entry.js", "void 0;")]);
+    assert_eq!(manager.enabled_launches().unwrap().len(), 1);
+    manager.set_script_enabled("user:early", false).unwrap();
+    manager.set_global_enabled(false).unwrap();
+    assert!(manager.enabled_launches().unwrap().is_empty());
+    let path = manager.config_path();
+    for invalid in ["{", "null", r#"{"scripts":{"user:early":"false"}}"#, r#"{"enabled":0}"#] {
+        fs::write(path, invalid).unwrap();
+        assert!(manager.enabled_launches().unwrap().is_empty());
+        assert!(manager.enabled_preloads().unwrap().0.is_empty());
+        assert!(manager.build_initial_bundle().is_err());
+        assert!(manager.inventory().is_err());
+        assert!(manager.end_skipped_session().is_err());
+        assert!(manager.migrate_bundled_builtins(&Default::default()).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), invalid);
+    }
+    fs::remove_file(path).unwrap();
+    fs::create_dir(path).unwrap();
+    assert!(manager.enabled_launches().unwrap().is_empty());
+    assert!(manager.inventory().is_err());
+}
+
+#[test]
 fn invalid_preload_and_launch_declarations_are_reported() {
     let temp = tempfile::tempdir().unwrap();
     let manager = manager(&temp);

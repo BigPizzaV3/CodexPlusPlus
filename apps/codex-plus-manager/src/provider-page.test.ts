@@ -117,7 +117,7 @@ function loadPage(stubs: { postJson: (path: string, payload: any) => any; ask?: 
   const document = { querySelector: () => null, querySelectorAll: () => [], activeElement: null, hidden: false };
   const windowStub = { addEventListener: () => {}, removeEventListener: () => {}, ...(stubs.window ?? {}) };
   const api = new Function(
-    "codexPlusProviderEditing", "postJson", "codexPlusAsk", "showToast", "escapeHtml", "document", "window", "codexPlusMenuIcons", "Element", "HTMLElement",
+    "codexPlusProviderEditing", "postJson", "codexPlusAsk", "showToast", "escapeHtml", "document", "window", "codexPlusMenuIcons", "Element", "HTMLElement", "CSS",
     `${pageSource}\n${gatewaySource}\nreturn { state: codexPlusProviderPageState, applyList: codexPlusProviderApplyList, commit: codexPlusProviderCommit,
       use: codexPlusProviderUse, selectKey: codexPlusProviderSelectKey, applyModelLines: codexPlusProviderApplyModelLines,
       modelLines: codexPlusProviderModelLines, duplicate: codexPlusProviderDuplicate, renderPage: renderCodexPlusProviderPage,
@@ -147,8 +147,9 @@ function loadPage(stubs: { postJson: (path: string, payload: any) => any; ask?: 
     { chevron: "<svg data-icon=\"chevron\"></svg>", check: "<svg data-icon=\"check\"></svg>" },
     FakeElement,
     FakeElement,
+    { escape: (value: string) => value },
   );
-  return { ...api, calls, toasts, toastCalls };
+  return { ...api, calls, toasts, toastCalls, document };
 }
 
 function listResult(revision = "r1", activeRelayId = "a") {
@@ -163,6 +164,94 @@ function listResult(revision = "r1", activeRelayId = "a") {
 }
 
 describe("供应商页（43 分片）", () => {
+  it("保存响应重建详情时恢复仍在编辑的字段和选区", async () => {
+    const page = loadPage({ postJson: () => listResult("r2") });
+    page.applyList(listResult());
+    Object.assign(page.state, { view: "detail", detailKind: "profile" });
+    const rename = (value: string) => page.input({ target: fake({ "data-codex-provider-field": "name" }, value) });
+    rename("first");
+    const saving = page.save();
+    rename("later");
+    const active = {
+      value: "later", selectionStart: 1, selectionEnd: 4, selectionDirection: "backward",
+      matches: () => true, attributes: [{ name: "data-codex-provider-field", value: "name" }],
+    };
+    let focused = false;
+    let range: unknown[] = [];
+    const next = {
+      value: "later", focus() { focused = true; }, setSelectionRange(...args: unknown[]) { range = args; },
+    };
+    const detail = {
+      dataset: { view: "detail" }, scrollTop: 10, contains: (node: unknown) => node === active,
+      querySelector: (selector: string) => selector === '[data-codex-provider-field="name"]' ? next : null,
+    };
+    const panel = { querySelector: () => detail };
+    page.document.activeElement = active;
+    page.document.querySelector = (selector: string) => selector === "[data-codex-provider-panel]" ? panel : null;
+    await saving;
+    assert.equal(focused, true);
+    assert.deepEqual(range, [1, 4, "backward"]);
+  });
+
+  for (const conflict of [false, true]) {
+    it(`保存期间继续输入，${conflict ? "冲突重读" : "成功回执"}只推进已确认的基线`, async () => {
+      const response = listResult("r2");
+      response.settings.relayProfiles[0].name = conflict ? "external" : "first";
+      response.settings.relayProfiles[0].modelList = "external-model";
+      let finish!: (result: unknown) => void;
+      const pending = new Promise((resolve) => { finish = resolve; });
+      let commits = 0;
+      const page = loadPage({
+        postJson: (path) => {
+          if (path === "/providers/commit" && ++commits === 1) return pending;
+          return response;
+        },
+      });
+      page.applyList(listResult());
+      page.gw.payload = { pool: [] };
+      const rename = (value: string) => page.input({ target: fake({ "data-codex-provider-field": "name" }, value) });
+      rename("first");
+      const saving = page.save();
+      rename("later");
+      finish(conflict ? { status: "failed", message: "settings_revision_conflict" } : response);
+      await saving;
+      assert.equal(page.state.data.revision, "r2");
+      assert.equal(page.state.settings.relayProfiles[0].name, conflict ? "external" : "first");
+      assert.equal(page.state.draft.name, "later");
+      assert.equal(page.state.draft.modelList, "external-model");
+      assert.equal(page.state.dirty, true);
+      assert.equal(page.state.statusTone, conflict ? "error" : "ok");
+      await page.save();
+      const retry = page.calls.at(-1).payload;
+      assert.equal(retry.revision, "r2");
+      assert.equal(retry.relayProfiles[0].name, "later");
+      assert.equal(retry.relayProfiles[0].modelList, "external-model");
+      assert.equal(page.state.dirty, false);
+    });
+  }
+
+  it("新建成功后在原条目上继续编辑，重试不会再次新增", async () => {
+    const page = loadPage({ postJson: (_path, payload) => {
+      const result = listResult("r2");
+      result.settings.relayProfiles = payload.relayProfiles;
+      result.settings.aggregateRelayProfiles = payload.aggregateRelayProfiles;
+      return result;
+    } });
+    page.applyList(listResult());
+    page.startNew("failover");
+    const id = page.state.draft.id;
+    const saving = page.save();
+    page.input({ target: fake({ "data-codex-provider-field": "name" }, "later") });
+    await saving;
+    assert.equal(page.state.isNew, false, page.state.status);
+    assert.equal(page.state.draft.name, "later");
+    assert.equal(page.state.dirty, true);
+    await page.save();
+    const saved = page.calls.at(-1).payload.relayProfiles.filter((item: any) => item.id === id);
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0].name, "later");
+  });
+
   it("切换遇到 live 冲突时问用户，再带着选择重提", async () => {
     let commits = 0;
     const page = loadPage({
@@ -477,6 +566,80 @@ describe("供应商页的网关页签（44 分片）", () => {
     assert.equal(page.gw.dirty, false);
     assert.match(page.gw.status, /下一条请求/);
   });
+
+  it("共享供应商启停的回执只更新池子，保留操作前和等待期间的编辑", async () => {
+    const result = gatewayResult([poolEntry("gw-a", { enabled: false, models: ["confirmed"] })]);
+    const page = loadPage({ postJson: () => result });
+    page.gwApply(gatewayResult());
+    page.gwSelect("gw-a");
+    page.gwInput({ target: { dataset: { codexGatewayField: "name" }, value: "未保存" } });
+    const toggle = page.gwClick(fake({ "data-codex-gateway-action": "toggle" }));
+    page.gwInput({ target: { dataset: { codexGatewayField: "baseUrl" }, value: "https://later.test" } });
+    await toggle;
+    assert.equal(page.gw.payload.pool[0].enabled, false);
+    assert.equal(page.gw.draft.name, "未保存");
+    assert.equal(page.gw.draft.baseUrl, "https://later.test");
+    assert.equal(page.gw.draft.model, "confirmed");
+    assert.equal(page.gw.dirty, true);
+  });
+
+  it("创建回执缺少共享池时只重读一次，同名条目不明确时保留后续文字并清除已提交的 Key", async () => {
+    const entries = [poolEntry("new-a", { name: "first" }), poolEntry("new-b", { name: "first" })];
+    const page = loadPage({ postJson: (_path, payload) =>
+      payload.command === "load_gateway" ? gatewayResult(entries) : { status: "ok" } });
+    page.gwApply(gatewayResult());
+    page.gwStartNew();
+    const change = (field: string, value: string) => page.gwInput({ target: { dataset: { codexGatewayField: field }, value } });
+    change("name", "first");
+    change("baseUrl", "https://example.test/v1");
+    change("keys", "fixture");
+    change("model", "initial");
+    const saving = page.gwSave();
+    change("name", "later");
+    await saving;
+    assert.equal(page.gw.selectedId, "");
+    assert.equal(page.gw.draft.name, "later");
+    assert.equal(page.gw.draft.keys, "");
+    assert.equal(page.gw.dirty, true);
+    assert.match(page.gw.status, /无法确认新条目/);
+    await page.gwSave();
+    assert.deepEqual(page.calls.map((call: any) => call.payload.command), ["create_gateway_provider", "load_gateway"]);
+  });
+
+  for (const creating of [false, true]) {
+    it(`共享供应商${creating ? "新建" : "编辑"}回执保留后续输入，再保存只更新已确认的条目`, async () => {
+      const id = creating ? "added" : "gw-a";
+      const result = gatewayResult([poolEntry(id, { name: "first", models: ["confirmed"] })]);
+      if (creating) result.pool.unshift(poolEntry("other-window"));
+      const page = loadPage({ postJson: () => result });
+      page.gwApply(gatewayResult());
+      const change = (field: string, value: string) => page.gwInput({ target: { dataset: { codexGatewayField: field }, value } });
+      if (creating) {
+        page.gwStartNew();
+        change("baseUrl", "https://example.test/v1");
+        change("keys", "fixture");
+        change("model", "initial");
+      } else page.gwSelect(id);
+      change("name", "first");
+      const saving = page.gwSave();
+      if (creating) assert.match(page.gwDetail(), /data-codex-gateway-field="keys" readonly/);
+      change("name", "later");
+      await saving;
+      assert.equal(page.gw.isNew, false);
+      assert.equal(page.gw.selectedId, id);
+      assert.equal(page.gw.draft.name, "later");
+      assert.equal(page.gw.draft.model, "confirmed");
+      assert.equal(page.gw.draft.keys, "");
+      assert.equal(page.gw.dirty, true);
+      await page.gwSave();
+      const { command, args } = page.calls.at(-1).payload;
+      assert.equal(command, "update_gateway_provider");
+      assert.equal(args.id, id);
+      assert.equal(args.input.name, "later");
+      assert.deepEqual(args.input.keys, []);
+      assert.equal(page.gw.dirty, false);
+    });
+  }
 
   it("直连与网关两个页签的详情都用原生设置页的卡片，删除收在底部「危险操作」", () => {
     const page = loadPage({ postJson: () => listResult() });

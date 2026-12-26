@@ -328,10 +328,15 @@ async fn dispatch_with_selection(
         true,
     )
     .available;
-    let (key, _slot) = keys
+    let policy = key_pool::DispatchPolicy {
+        use_registered_limits: true,
+        ..Default::default()
+    };
+    let (key, slot) = keys
         .into_iter()
         .find_map(|key| {
-            key_pool::try_acquire(&key.key, provider.key_limits(), Instant::now())
+            key_pool::try_acquire_for(&key.key, model, provider.key_limits(), policy, Instant::now())
+                .ok()
                 .map(|slot| (key, slot))
         })
         .context("unavailable")?;
@@ -418,6 +423,10 @@ async fn dispatch_with_selection(
     log.entry.upstream_model = model.into();
     log.entry.relay_id = relay.id.clone();
     log.entry.relay_name = relay.name.clone();
+    if policy.blocked(&key.key, model, Instant::now()).is_some() {
+        slot.cancel();
+        anyhow::bail!("unavailable");
+    }
     let response = request.send().await.map_err(|_| {
         log.record_error("502", "图片请求结果未知，未重试".into());
         anyhow::anyhow!("transport")

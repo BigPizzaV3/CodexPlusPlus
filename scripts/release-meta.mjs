@@ -12,7 +12,10 @@ import { fileURLToPath } from "node:url";
 
 export const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-export const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+// 与 release-assets.yml 的前置校验一致：数字段不能有前导零，预发布标识可含连字符。
+const number = "(0|[1-9][0-9]*)";
+const identifier = `(${number}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)`;
+export const VERSION_PATTERN = new RegExp(`^${number}\\.${number}\\.${number}(-${identifier}(\\.${identifier})*)?$`);
 
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -96,22 +99,33 @@ export function changelogSection(version, text = readText("CHANGELOG.md")) {
   return lines.slice(start + 1, end).join("\n").trim();
 }
 
-// 语义版本比较：返回正数表示 a 比 b 新。预发布版本比同号正式版旧。
+// 与更新器 compare_version_tags 一致：点分数字段按数值排序，文本段忽略大小写。
 export function compareVersions(a, b) {
   const parse = (v) => {
-    const [core, pre = ""] = v.replace(/^v/i, "").split("-", 2);
-    return { parts: core.split(".").map(Number), pre };
+    const [core, ...suffix] = v.replace(/^v/i, "").split("+", 1)[0].split("-");
+    return {
+      parts: core.split(".").map(BigInt),
+      pre: suffix.length ? suffix.join("-").toLowerCase().split(".") : [],
+    };
   };
+  const compare = (left, right) => left === right ? 0 : left < right ? -1 : 1;
   const x = parse(a);
   const y = parse(b);
-  for (let i = 0; i < 3; i += 1) {
-    const diff = (x.parts[i] || 0) - (y.parts[i] || 0);
+  for (let i = 0; i < Math.max(x.parts.length, y.parts.length); i += 1) {
+    const diff = compare(x.parts[i] ?? 0n, y.parts[i] ?? 0n);
     if (diff) return diff;
   }
-  if (x.pre === y.pre) return 0;
-  if (!x.pre) return 1;
-  if (!y.pre) return -1;
-  return x.pre < y.pre ? -1 : 1;
+  if (!x.pre.length || !y.pre.length) return compare(y.pre.length, x.pre.length);
+  for (let i = 0; i < Math.min(x.pre.length, y.pre.length); i += 1) {
+    const left = x.pre[i];
+    const right = y.pre[i];
+    const leftNumeric = /^\d+$/.test(left);
+    const rightNumeric = /^\d+$/.test(right);
+    if (leftNumeric !== rightNumeric) return leftNumeric ? -1 : 1;
+    const diff = leftNumeric ? compare(BigInt(left), BigInt(right)) : compare(left, right);
+    if (diff) return diff;
+  }
+  return compare(x.pre.length, y.pre.length);
 }
 
 function main(argv) {

@@ -1,4 +1,5 @@
 //! 仅修复可从 rollout 交叉验证的原生用户消息投影，不发送消息或修改原始记录。
+use crate::rollout::{self, RolloutOwner};
 use crate::session_index_scan::{Candidate, ScanResult, scan_reader};
 use anyhow::{Context, bail};
 use fs2::FileExt;
@@ -184,29 +185,6 @@ pub fn load_session_index_repair_report(
     Ok(Some(serde_json::from_slice(&fs::read(path)?)?))
 }
 
-fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) -> anyhow::Result<()> {
-    if !dir.exists() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            collect_files(&entry.path(), files)?;
-        } else if kind.is_file() && entry.path().extension().is_some_and(|s| s == "jsonl") {
-            files.push(entry.path());
-        }
-    }
-    Ok(())
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum RolloutOwner {
-    Known(String),
-    Absent,
-    Ambiguous,
-}
-
 fn source_metadata_stamp(path: &Path) -> anyhow::Result<String> {
     let meta = fs::metadata(path)?;
     let modified = meta.modified()?.duration_since(UNIX_EPOCH)?;
@@ -265,7 +243,12 @@ fn source_fingerprint(path: &Path) -> anyhow::Result<String> {
 fn scan_source(path: &Path) -> anyhow::Result<(ScanResult, String)> {
     let metadata = source_metadata_stamp(path)?;
     let mut reader = SourceReader::open(path)?;
-    let scanned = scan_reader(BufReader::with_capacity(64 * 1024, &mut reader))?;
+    let scanned = if rollout::compressed(path) {
+        let decoder = zstd::stream::read::Decoder::new(&mut reader)?;
+        scan_reader(BufReader::with_capacity(64 * 1024, decoder))?
+    } else {
+        scan_reader(BufReader::with_capacity(64 * 1024, &mut reader))?
+    };
     if source_metadata_stamp(path)? != metadata {
         bail!("文件扫描期间仍在写入，将在下次检查");
     }
@@ -286,46 +269,6 @@ fn changed_sources(sources: &HashMap<PathBuf, String>) -> Vec<PathBuf> {
 }
 
 // 原生分片可能保留旧 session_meta.id；只信任目录数据库中的确切路径映射。
-fn rollout_owners(home: &Path) -> anyhow::Result<HashMap<PathBuf, RolloutOwner>> {
-    let mut owners = std::collections::HashMap::new();
-    let path = home.join("state_5.sqlite");
-    if !path.is_file() {
-        return Ok(owners);
-    }
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    db.busy_timeout(Duration::from_millis(500))?;
-    let mut stmt =
-        db.prepare("SELECT id,rollout_path FROM threads WHERE rollout_path IS NOT NULL")?;
-    let mut ambiguous = std::collections::HashSet::new();
-    for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-        let (id, raw) = row?;
-        let path = PathBuf::from(raw);
-        let path = if path.is_absolute() {
-            path
-        } else {
-            home.join(path)
-        };
-        if let Ok(path) = fs::canonicalize(path) {
-            match owners.get(&path) {
-                Some(RolloutOwner::Known(old)) if old != &id => {
-                    ambiguous.insert(path.clone());
-                }
-                Some(RolloutOwner::Ambiguous) => {}
-                _ => {
-                    owners.insert(path, RolloutOwner::Known(id));
-                }
-            }
-        }
-    }
-    for path in ambiguous {
-        owners.insert(path, RolloutOwner::Ambiguous);
-    }
-    Ok(owners)
-}
-
 fn item_text(raw: &str) -> Option<String> {
     let item: Value = serde_json::from_str(raw).ok()?;
     let parts = item["content"].as_array()?;
@@ -348,8 +291,10 @@ fn anchored_split_owner(
     turns: &HashMap<String, HashSet<String>>,
 ) -> anyhow::Result<Option<String>> {
     let Some((_, suffix)) = path
-        .file_stem()
+        .file_name()
         .and_then(|v| v.to_str())
+        .map(|name| name.strip_suffix(".zst").unwrap_or(name))
+        .and_then(|name| name.strip_suffix(".jsonl"))
         .and_then(|v| v.rsplit_once('_'))
     else {
         return Ok(None);
@@ -398,6 +343,14 @@ fn resolve_owner(
             .any(|c| turns.get(&c.turn).is_some_and(|ids| !ids.contains(owner)))
         {
             bail!("目录归属与原生轮次身份冲突，未写入");
+        }
+        // 跨逻辑 ID 的旧分片至少需要一个独占的原生轮次作为证据。
+        if items.iter().any(|item| &item.thread != owner)
+            && !items.iter().any(|item| {
+                turns.get(&item.turn).is_some_and(|ids| ids.len() == 1 && ids.contains(owner))
+            })
+        {
+            bail!("目录归属与会话元数据不符，缺少可核验的原生轮次");
         }
     }
     Ok(owner)
@@ -867,15 +820,23 @@ fn inspect(db: &Connection, c: &Candidate) -> anyhow::Result<Action> {
 }
 
 fn apply(db: &Connection, c: &Candidate, action: Action) -> anyhow::Result<bool> {
+    if matches!(action, Action::Present | Action::Wait(_) | Action::Skip(_)) {
+        return Ok(false);
+    }
     if matches!(action, Action::RestoreTurn) {
         let boundary = c.turn_boundary.as_ref().context("缺少完整轮次边界")?;
-        db.execute("INSERT INTO thread_turns(thread_id,turn_id,rollout_ordinal,status,error_json,started_at,completed_at,duration_ms,rollout_end_ordinal) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![c.thread,c.turn,boundary.start_ordinal,boundary.status,boundary.error_json,boundary.started_at,boundary.completed_at,boundary.duration_ms,boundary.end_ordinal])?;
+        let inserted = db.execute("INSERT INTO thread_turns(thread_id,turn_id,rollout_ordinal,status,error_json,started_at,completed_at,duration_ms,rollout_end_ordinal) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![c.thread,c.turn,boundary.start_ordinal,boundary.status,boundary.error_json,boundary.started_at,boundary.completed_at,boundary.duration_ms,boundary.end_ordinal])?;
+        anyhow::ensure!(inserted == 1, "原生轮次插入失败，取消本次事务");
         return apply(db, c, inspect(db, c)?);
     }
-    let previous_first = match &action {
-        Action::Prepend(_, old) => Some(old.clone()),
-        _ => None,
-    };
+    let current_first: Option<String> = db.query_row(
+        "SELECT first_user_item_id FROM thread_turns WHERE thread_id=?1 AND turn_id=?2",
+        params![c.thread, c.turn], |row| row.get(0),
+    )?;
+    if let Action::Prepend(_, previous) = &action {
+        anyhow::ensure!(current_first.as_ref() == Some(previous), "首条消息指针发生变化，取消本次事务");
+    }
+    let replace_first = current_first.is_none() || matches!(action, Action::Prepend(..));
     let id = match action {
         Action::Insert(id) | Action::Prepend(id, _) => {
             let ordinal = c
@@ -883,20 +844,35 @@ fn apply(db: &Connection, c: &Candidate, action: Action) -> anyhow::Result<bool>
                 .as_ref()
                 .map_or(c.ordinal, |(_, ordinal)| *ordinal);
             let item = json!({"type":"userMessage","id":id,"content":[{"type":"text","text":c.text,"text_elements":[]}]}).to_string();
-            db.execute("INSERT INTO thread_items(thread_id,turn_id,item_id,rollout_ordinal,created_at_ms,item_json,item_type,updated_at_ordinal) VALUES(?1,?2,?3,?4,?5,?6,'userMessage',?4)",params![c.thread,c.turn,id,ordinal,c.created,item])?;
+            let inserted = db.execute("INSERT INTO thread_items(thread_id,turn_id,item_id,rollout_ordinal,created_at_ms,item_json,item_type,updated_at_ordinal) VALUES(?1,?2,?3,?4,?5,?6,'userMessage',?4)",params![c.thread,c.turn,id,ordinal,c.created,item])?;
+            anyhow::ensure!(inserted == 1, "原生消息插入失败，取消本次事务");
             id
         }
         Action::Link(id) => id,
         _ => return Ok(false),
     };
-    if let Some(previous_first) = previous_first {
-        let changed = db.execute("UPDATE thread_turns SET first_user_item_id=?3 WHERE thread_id=?1 AND turn_id=?2 AND first_user_item_id=?4", params![c.thread,c.turn,id,previous_first])?;
-        if changed != 1 {
-            bail!("首条消息指针发生变化，取消本次事务");
-        }
-        return Ok(true);
-    }
-    db.execute("UPDATE thread_turns SET first_user_item_id=?3 WHERE thread_id=?1 AND turn_id=?2 AND first_user_item_id IS NULL",params![c.thread,c.turn,id])?;
+    let expected_first = if replace_first {
+        let changed = db.execute(
+            "UPDATE thread_turns SET first_user_item_id=?3
+             WHERE thread_id=?1 AND turn_id=?2 AND first_user_item_id IS ?4",
+            params![c.thread, c.turn, id, current_first],
+        )?;
+        anyhow::ensure!(changed == 1, "首条消息指针发生变化，取消本次事务");
+        &id
+    } else {
+        current_first.as_ref().context("缺少首条消息指针")?
+    };
+    let linked: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM thread_turns t
+         JOIN thread_items first ON first.thread_id=t.thread_id AND first.turn_id=t.turn_id
+             AND first.item_id=t.first_user_item_id AND first.item_type='userMessage'
+         JOIN thread_items item ON item.thread_id=t.thread_id AND item.turn_id=t.turn_id
+             AND item.item_id=?3 AND item.item_type='userMessage'
+         WHERE t.thread_id=?1 AND t.turn_id=?2 AND t.first_user_item_id=?4)",
+        params![c.thread, c.turn, id, expected_first],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(linked, "原生消息与首条指针不一致，取消本次事务");
     Ok(true)
 }
 
@@ -939,6 +915,47 @@ fn inspect_with_source(
     Ok(action)
 }
 
+/// 删除后立即丢弃可重建的扫描缓存，避免旧正文继续保存在候选和待核查记录中。
+pub(crate) fn forget_thread(home: &Path, id: &str, files: &[Value]) -> anyhow::Result<()> {
+    let path = home.join("session-index-repair/scan-cache.sqlite");
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let mut cache = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    cache.busy_timeout(Duration::from_secs(2))?;
+    let tx = cache.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if crate::storage::has_table(&tx, "files")? {
+        for path in files.iter().filter_map(|file| file["path"].as_str()) {
+            tx.execute("DELETE FROM files WHERE path = ?1", [path])?;
+        }
+        let mut stmt =
+            tx.prepare("SELECT path, candidates FROM files WHERE instr(candidates, ?1) > 0")?;
+        let rows = stmt
+            .query_map([serde_json::to_string(id)?], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (path, raw) in rows {
+            if serde_json::from_str::<ScanResult>(&raw)
+                .is_ok_and(|scan| scan.candidates.iter().any(|item| item.thread == id))
+            {
+                tx.execute("DELETE FROM files WHERE path = ?1", [path])?;
+            }
+        }
+    }
+    if crate::storage::has_table(&tx, "pending")? {
+        tx.execute(
+            "DELETE FROM pending WHERE instr(key, ?1) = 1",
+            [format!("{id}:")],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn repair_session_index(path: Option<&Path>) -> anyhow::Result<SessionIndexRepairReport> {
     repair_session_index_observed(path, |_| {})
 }
@@ -972,11 +989,11 @@ fn repair_session_index_observed(
         checked_at_ms: chrono::Utc::now().timestamp_millis(),
         ..Default::default()
     };
-    let db_path = home.join("thread_history_1.sqlite");
+    let db_path = codex_plus_core::codex_sqlite::codex_thread_history_db_path_from_home(&home);
     if !db_path.is_file() {
         bail!("未找到原生会话历史数据库，尚不能修复消息索引");
     }
-    let mut db = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let mut db = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
     db.busy_timeout(Duration::from_secs(5))?;
     // 未知数据库版本直接失败，不创建或改造原生 schema。
     db.prepare("SELECT thread_id,turn_id,first_user_item_id,status FROM thread_turns LIMIT 0")?;
@@ -985,13 +1002,10 @@ fn repair_session_index_observed(
     cache.busy_timeout(Duration::from_secs(2))?;
     cache.execute_batch("CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY,stamp TEXT NOT NULL,candidates TEXT NOT NULL);")?;
     cache.execute_batch("CREATE TABLE IF NOT EXISTS pending(key TEXT PRIMARY KEY,first_seen INTEGER NOT NULL,last_seen INTEGER NOT NULL,checks INTEGER NOT NULL);")?;
-    let mut files = Vec::new();
-    for dir in ["sessions", "archived_sessions"] {
-        collect_files(&home.join(dir), &mut files)?;
-    }
-    files.sort();
+    let files = rollout::files(&home)?;
+    let tombstones = crate::provider_sync::load_thread_tombstones(&home);
     let mut candidates = Vec::new();
-    let owners = rollout_owners(&home)?;
+    let owners = rollout::recorded_owners(&home)?;
     let mut turn_owners: HashMap<String, HashSet<String>> = HashMap::new();
     {
         let mut stmt = db.prepare("SELECT thread_id,turn_id FROM thread_turns")?;
@@ -1006,6 +1020,15 @@ fn repair_session_index_observed(
     let mut verified_sources = HashSet::new();
     let mut pending_observations = Vec::new();
     let cache_tx = cache.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let live = files.iter().map(|path| path.to_string_lossy()).collect::<HashSet<_>>();
+    let cached_paths = cache_tx.prepare("SELECT path FROM files")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for path in cached_paths {
+        if !live.contains(path.as_str()) {
+            cache_tx.execute("DELETE FROM files WHERE path = ?1", [path])?;
+        }
+    }
     for path in files {
         report.scanned_files += 1;
         let result: anyhow::Result<ScanResult> = (|| {
@@ -1054,6 +1077,12 @@ fn repair_session_index_observed(
                         continue;
                     }
                 };
+                if owner.as_ref().is_some_and(|id| tombstones.contains(id))
+                    || items.iter().any(|item| tombstones.contains(&item.thread))
+                {
+                    cache_tx.execute("DELETE FROM files WHERE path = ?1", [path.to_string_lossy().as_ref()])?;
+                    continue;
+                }
                 let modified = fs::metadata(&path)?
                     .modified()?
                     .duration_since(UNIX_EPOCH)?
@@ -1298,6 +1327,59 @@ fn repair_session_index_observed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_history_root_wins_over_stale_default_and_reads_compressed_rollout() {
+        const MARKER: &str = "CODEX_PLUS_TEST_EXTERNAL_HISTORY";
+        if std::env::var_os(MARKER).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "session_index_repair::tests::external_history_root_wins_over_stale_default_and_reads_compressed_rollout"])
+                .env(MARKER, "1")
+                .status().unwrap();
+            assert!(child.success());
+            return;
+        }
+        // 单独的 --exact 子进程中设置覆盖，避免影响同一测试程序的其他并行用例。
+        let home = home_with_rollout();
+        let external = tempfile::tempdir().unwrap();
+        let old = home.path().join("thread_history_1.sqlite");
+        let current = external.path().join("thread_history_1.sqlite");
+        fs::copy(&old, &current).unwrap();
+        let path = home.path().join("sessions/rollout.jsonl");
+        let compressed = path.with_extension("jsonl.zst");
+        fs::write(
+            &compressed,
+            zstd::encode_all(&fs::read(&path).unwrap()[..], 1).unwrap(),
+        )
+        .unwrap();
+        fs::remove_file(path).unwrap();
+        unsafe { std::env::set_var("CODEX_SQLITE_HOME", external.path()) };
+        let result = repair_session_index(Some(home.path())).unwrap();
+        assert_eq!(result.repaired_items, 1, "{result:?}");
+        assert_eq!(counts(&Connection::open(current).unwrap()).0, 1);
+        assert_eq!(counts(&Connection::open(old).unwrap()).0, 0);
+    }
+
+    #[test]
+    fn ignored_insert_or_pointer_update_rolls_back_the_whole_turn() {
+        for operation in ["INSERT ON thread_items", "UPDATE ON thread_turns"] {
+            let home = home_with_rollout();
+            let db = Connection::open(home.path().join("thread_history_1.sqlite")).unwrap();
+            db.execute_batch(&format!(
+                "CREATE TRIGGER refuse BEFORE {operation} BEGIN SELECT RAISE(IGNORE); END"
+            ))
+            .unwrap();
+            assert!(repair_session_index(Some(home.path())).is_err());
+            assert_eq!(counts(&db), (0, None));
+            db.execute_batch("DROP TRIGGER refuse").unwrap();
+            assert_eq!(
+                repair_session_index(Some(home.path()))
+                    .unwrap()
+                    .repaired_items,
+                1
+            );
+        }
+    }
 
     #[test]
     fn source_reads_are_shared_with_parsing_and_rechecks_stay_with_write_threads() {
@@ -2031,6 +2113,9 @@ mod tests {
         apply(&db, &anchor, inspect(&db, &anchor).unwrap()).unwrap();
         anchor.thread = "legacy".into();
         let path = PathBuf::from(format!("rollout-legacy_{owner}.jsonl"));
+        assert!(resolve_owner(
+            &db, &path, &[anchor.clone()], RolloutOwner::Known(owner.into()), &HashMap::new(),
+        ).is_err());
         let mut owners = HashMap::from([("turn".into(), HashSet::from([owner.into()]))]);
         assert_eq!(
             anchored_split_owner(&db, &path, &[anchor.clone()], &owners)

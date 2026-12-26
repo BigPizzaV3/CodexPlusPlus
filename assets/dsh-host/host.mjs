@@ -653,6 +653,91 @@ function writeRuntimeSkill(outDir, definition) {
 // 插件运行时
 // ---------------------------------------------------------------------------
 
+// 并发启动的子插件可能先注册先撤销。只保留仍在作用域内的条目，避免回滚时恢复已失效的上一份。
+const pluginRegistrations = new WeakMap()
+function registerPluginValue(registry, key, value, changed) {
+  let stacks = pluginRegistrations.get(registry)
+  if (!stacks) {
+    stacks = new Map()
+    pluginRegistrations.set(registry, stacks)
+  }
+  const stack = stacks.get(key) ?? []
+  const entry = { value }
+  const publish = (current) => {
+    if (!(registry instanceof Map)) registry[key] = current?.value
+    else if (current) registry.set(key, current.value)
+    else registry.delete(key)
+    changed?.()
+  }
+  stack.push(entry)
+  stacks.set(key, stack)
+  publish(entry)
+  return () => {
+    const index = stack.indexOf(entry)
+    if (index < 0) return
+    stack.splice(index, 1)
+    if (!stack.length) stacks.delete(key)
+    if (index === stack.length) publish(stack.at(-1))
+  }
+}
+
+/** 每个插件独立收集注册和异步初始化。超时不会终止插件自己的 Promise，迟到的注册须立即撤销。 */
+function createPluginScope() {
+  const disposers = new Set()
+  let pending = []
+  let closed = false
+  let disposing
+  const track = (dispose) => {
+    if (typeof dispose !== 'function') return () => {}
+    if (closed) {
+      try { Promise.resolve(dispose()).catch(() => {}) } catch {}
+      return () => {}
+    }
+    const revoke = () => {
+      if (disposers.delete(revoke)) return dispose()
+    }
+    disposers.add(revoke)
+    return revoke
+  }
+  return {
+    track,
+    get closed() { return closed },
+    waitFor(task) {
+      // apply 可能先抛错，或在异步 effect 失败很久后才返回。
+      task.catch(() => {})
+      pending?.push(task)
+    },
+    async start(apply) {
+      try {
+        const result = await apply()
+        if (typeof result === 'function') track(result)
+        while (pending?.length) await Promise.all(pending.splice(0))
+        pending = null
+        if (closed) throw new Error('插件已卸载')
+      } catch (error) {
+        // 回滚和 apply 共用行启动的超时，避免卡住的清理函数阻塞后续插件。
+        await this.dispose()
+        throw error
+      }
+    },
+    dispose() {
+      if (closed) return disposing
+      closed = true
+      pending = null
+      // 同步撤下本模块的注册，再等异步清理；某一个插件的清理不能挡住工具和监听器的撤销。
+      const tasks = []
+      for (const revoke of [...disposers].reverse()) {
+        try {
+          const result = revoke()
+          if (result && typeof result.then === 'function') tasks.push(result)
+        } catch {}
+      }
+      if (tasks.length) disposing = Promise.allSettled(tasks)
+      return disposing
+    },
+  }
+}
+
 export class Host {
   /** @param {{ mirrorDir?: string }} options mirrorDir：会话镜像落盘目录（钩子常驻进程给；MCP / 分析进程不给，只在内存里）。 */
   constructor(options = {}) {
@@ -670,6 +755,7 @@ export class Host {
     this.variables = new Map()
     this.listeners = new Map()
     this.disposers = []
+    this.disposed = false
     /** name → { def, state }：插件经 ctx.commands 注册的斜杠命令。 */
     this.commands = new Map()
     /** path → { methods, fetch }：插件经 ctx.connection.fetch 注册的路由。 */
@@ -688,8 +774,6 @@ export class Host {
     this.mirror = new SessionMirror({ dataDir: options.mirrorDir, emit })
     /** 插件经 ctx.webhookRuntime 注册的规则（配套拓展包的后台把 /webhook/<kind> 请求转过来）。 */
     this.webhooks = createWebhookRuntime()
-    /** 插件包的 ctx.schedule（记录存在包的数据目录，按包共用）。 */
-    this.schedules = undefined
     this.agentRegistry = new AgentRegistry({ mirror: this.mirror, emit, serial: (event, args) => this.serial(event, args) })
     this.shared = undefined
     /**
@@ -710,6 +794,7 @@ export class Host {
     this.typertResources = new Map()
     this.typertListeners = new Set()
     this.typertPackages = new Set()
+    this.typertFaces = new Map()
     /** 正在进行的 typert 调用（dsh 里 Service 方法经 this.ctx.invocation 读到它）。 */
     this.invocations = new AsyncLocalStorage()
     /** connection.rpc.open 打开的流：id → 状态（只在常驻进程里，前端经后台分批拉取）。 */
@@ -735,17 +820,9 @@ export class Host {
   provideService(name, instance, isolate) {
     const key = this.realmKey(name, isolate)
     if (!this.realms.has(key)) this.realms.set(key, new Map())
-    const realm = this.realms.get(key)
-    const previous = realm.get(name)
-    const entry = { instance }
-    realm.set(name, entry)
-    queueMicrotask(() => this.emitEvent('internal/service', [name]))
-    return () => {
-      if (realm.get(name) !== entry) return
-      if (previous) realm.set(name, previous)
-      else realm.delete(name)
+    return registerPluginValue(this.realms.get(key), name, { instance }, () => {
       queueMicrotask(() => this.emitEvent('internal/service', [name]))
-    }
+    })
   }
 
   /**
@@ -754,6 +831,7 @@ export class Host {
    */
   async instantiateService(ServiceClass, ctx, config, track) {
     const instance = new ServiceClass(ctx, config)
+    track(() => (typeof instance?.[SERVICE_DISPOSE] === 'function' ? instance[SERVICE_DISPOSE]() : instance?.stop?.()))
     const init = instance?.[SERVICE_INIT]
     if (typeof init === 'function') {
       const result = init.call(instance)
@@ -768,7 +846,6 @@ export class Host {
     } else if (typeof instance?.start === 'function') {
       await instance.start()
     }
-    track(() => (typeof instance?.[SERVICE_DISPOSE] === 'function' ? instance[SERVICE_DISPOSE]() : instance?.stop?.()))
     return instance
   }
 
@@ -780,6 +857,9 @@ export class Host {
     const options = { id: state.rowId, name: state.moduleName ?? state.pluginName, config: state.config }
     const fiber = { entry: { options } }
     this.loaderEntries.set(state.key, { options, fiber, disabled: false })
+    state.scope.track(() => {
+      if (this.loaderEntries.get(state.key)?.fiber === fiber) this.loaderEntries.delete(state.key)
+    })
     return fiber
   }
 
@@ -840,10 +920,7 @@ export class Host {
         if (!key || typeof definition?.init !== 'function' || typeof definition?.apply !== 'function') {
           throw new Error('sessionProjections.register 需要 key、init、apply')
         }
-        mirror.projections.set(key, definition)
-        return () => {
-          if (mirror.projections.get(key) === definition) mirror.projections.delete(key)
-        }
+        return registerPluginValue(mirror.projections, key, definition)
       },
       stateOf: (session, key) => mirror.stateOf(session, key),
       snapshot(session, keys) {
@@ -931,18 +1008,17 @@ export class Host {
       added.push(endpoint)
     }
     // 生成的 schema 工厂：按 `<包>#<名字>` 登记，ctx.typert.get(key) 首次读取时建出解析器。
-    const schemaKeys = []
+    const schemas = []
     for (const schema of Array.isArray(manifest?.schemas) ? manifest.schemas : []) {
       if (!schema || typeof schema.name !== 'string' || typeof schema.create !== 'function') continue
       const key = `${String(manifest.package ?? '')}#${schema.name}`
       this.typertSchemas ??= new Map()
-      this.typertSchemas.set(key, { create: schema.create, value: undefined })
-      schemaKeys.push(key)
+      schemas.push(registerPluginValue(this.typertSchemas, key, { create: schema.create, value: undefined }))
     }
     if (added.length) this.notifyTypert({ kind: 'local', added })
     return async () => {
       for (const endpoint of added) this.typertInvocations.delete(endpoint)
-      for (const key of schemaKeys) this.typertSchemas?.delete(key)
+      for (const remove of schemas.reverse()) remove()
       if (added.length) this.notifyTypert({ kind: 'local', removed: added })
     }
   }
@@ -1100,6 +1176,7 @@ export class Host {
 
   /** 打开一个流：目前只有 typert 的 stream 方法（dsh 里由 Gateway 的 wireStream 承载）。返回 { ok, id } 或失败。 */
   async openRpcStream({ channel, endpoint, payload } = {}) {
+    if (this.disposed) return { ok: false, error: { code: 'CANCELLED', message: '宿主已退出', details: {} } }
     const key = String(endpoint ?? '')
     if (String(channel ?? '') !== '/api' || !this.typertInvocations.has(key)) {
       return { ok: false, error: { code: 'NOT_FOUND', message: `没有流式 endpoint ${channel} ${key}`, details: {} } }
@@ -1109,51 +1186,56 @@ export class Host {
     let uplinkWake = null
     let uplinkEnded = false
     const uplink = (async function* () {
-      for (;;) {
+      while (!controller.signal.aborted) {
         if (uplinkQueue.length) {
           yield uplinkQueue.shift()
           continue
         }
-        if (uplinkEnded || controller.signal.aborted) return
+        if (uplinkEnded) return
         await new Promise((resolve) => {
           uplinkWake = resolve
         })
       }
     })()
     const id = `rpc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
-    const state = { items: [], done: false, error: undefined, wake: null, controller, touched: Date.now() }
+    const state = { items: [], done: false, error: undefined, waiters: new Set(), controller, touched: Date.now() }
     state.push = (items = [], end = false) => {
-      uplinkQueue.push(...items)
+      if (controller.signal.aborted) uplinkQueue.length = 0
+      else uplinkQueue.push(...items)
       if (end) uplinkEnded = true
       const resume = uplinkWake
       uplinkWake = null
       resume?.()
     }
-    const notify = () => {
-      const resume = state.wake
-      state.wake = null
-      resume?.()
+    state.notify = () => {
+      for (const resume of state.waiters) resume()
     }
+    // 方法返回迭代器前宿主可能就已退出，先登记才能一并取消。
+    this.rpcStreams.set(id, state)
     let iterator
     try {
       iterator = await this.invokeTypert(key, payload, controller.signal, { stream: true, uplink })
+      if (controller.signal.aborted) {
+        await iterator?.return?.()
+        return { ok: false, error: { code: 'CANCELLED', message: '流已取消', details: {} } }
+      }
     } catch (error) {
+      this.closeRpcStream({ id })
       return { ok: false, error: { code: String(error?.code ?? 'HANDLER_FAILED'), message: errorText(error), details: {} } }
     }
-    this.rpcStreams.set(id, state)
     void (async () => {
       try {
         for await (const item of iterator) {
           if (controller.signal.aborted) break
           state.items.push(item)
-          notify()
+          state.notify()
         }
       } catch (error) {
         state.error = { code: String(error?.code ?? 'STREAM_FAILED'), message: errorText(error), details: {} }
       } finally {
         state.done = true
         state.push([], true)
-        notify()
+        state.notify()
       }
     })()
     return { ok: true, id }
@@ -1166,13 +1248,16 @@ export class Host {
     state.touched = Date.now()
     if (!state.items.length && !state.done) {
       await new Promise((resolve) => {
-        const timer = setTimeout(resolve, Math.max(0, Math.min(Number(waitMs) || 0, 25_000)))
-        state.wake = () => {
+        const resume = () => {
           clearTimeout(timer)
+          state.waiters.delete(resume)
           resolve()
         }
+        const timer = setTimeout(resume, Math.max(0, Math.min(Number(waitMs) || 0, 25_000)))
+        state.waiters.add(resume)
       })
     }
+    if (state.controller.signal.aborted) return { items: [], done: true }
     const items = state.items.splice(0, Math.max(1, Number(max) || 256))
     const done = state.done && !state.items.length
     if (done) this.rpcStreams.delete(String(id))
@@ -1193,6 +1278,9 @@ export class Host {
     if (!state) return { ok: true }
     state.controller.abort()
     this.rpcStreams.delete(String(id))
+    state.items.length = 0
+    state.done = true
+    state.notify()
     state.push([], true)
     return { ok: true }
   }
@@ -1555,9 +1643,11 @@ export class Host {
 
   createContext(state) {
     const host = this
-    const track = (dispose) => {
-      state.disposers.push(dispose)
-      return dispose
+    const { scope } = state
+    const { track } = scope
+    const registerValue = (registry, key, value) => {
+      if (scope.closed) return () => {}
+      return track(registerPluginValue(registry, key, value))
     }
     const note = (text) => {
       if (!state.notes.includes(text)) state.notes.push(text)
@@ -1569,8 +1659,9 @@ export class Host {
     // 注册变化事件（tools/change 等）：微任务里发，注册方的同步代码先跑完。
     const changed = (event) => queueMicrotask(() => host.emitEvent(event, []))
     const shared = this.sharedServices()
-    host.schedules ??= createSchedule(host.dataDir, (event, args) => host.emitEvent(event, args))
     const storageDomain = createStorageDomain(state.dataDir, (event, args) => host.emitEvent(event, args))
+    host.pluginAttachments ??= new Map()
+    if (!host.pluginAttachments.has(state.key)) registerValue(host.pluginAttachments, state.key, createAttachments(state.dataDir))
     const pluginServices = {
       credentials: createCredentials(state.config, { dataDir: state.dataDir, emit: (event, args) => host.emitEvent(event, args) }),
       storageDomain,
@@ -1580,25 +1671,29 @@ export class Host {
       loader: createLoader({ entries: () => (host.loaderEntries ? host.loaderEntries.values() : []) }),
       sessionPersistence: createSessionPersistence(),
       spillStore: createSpillStore(state.dataDir),
-      attachments: (host.pluginAttachments ??= new Map()).set(state.key, createAttachments(state.dataDir)).get(state.key),
+      attachments: host.pluginAttachments.get(state.key),
+      llm: {
+        ...shared.llm,
+        registerAdapter(...args) {
+          if (scope.closed) return Object.assign(() => {}, { replace() {} })
+          const dispose = shared.llm.registerAdapter(...args)
+          return Object.assign(track(dispose), { replace: dispose.replace })
+        },
+      },
+      jobs: { ...shared.jobs, events: { subscribe: (...args) => track(shared.jobs.events.subscribe(...args)) } },
+      shellEnv: { ...shared.shellEnv, register: (contributor) => track(shared.shellEnv.register(contributor)) },
       // 网页路由（dsh 的 webServer）：挂到配套拓展包后台的 /ext/<配套拓展>/<路径>，经 Codex++ 本地代理接收。
       webServer: {
         register(route) {
           if (!route || typeof route.handler !== 'function') return () => {}
           mapTo(WEBHOOK_TARGET)
           const path = `/${String(route.path ?? '').replace(/^\/+/, '')}`
-          host.webRoutes.set(path, route)
-          return track(() => {
-            if (host.webRoutes.get(path) === route) host.webRoutes.delete(path)
-          })
+          return registerValue(host.webRoutes, path, route)
         },
         registerFallback(handler) {
           if (typeof handler !== 'function') return () => {}
           mapTo(WEBHOOK_TARGET)
-          host.webFallback = handler
-          return track(() => {
-            if (host.webFallback === handler) host.webFallback = undefined
-          })
+          return registerValue(host, 'webFallback', handler)
         },
         // WebSocket 等协议升级：Codex++ 本地代理把 /ext/<配套拓展>/<路径> 的升级请求原样转到常驻进程里的 Node http 服务，
         // 处理器拿到真的 IncomingMessage 与 socket（同 dsh 的 node:http upgrade 事件）。
@@ -1622,34 +1717,30 @@ export class Host {
         register(server, provider) {
           if (!provider || typeof provider.request !== 'function') return () => {}
           const key = String(server)
-          host.mcpResources.set(key, provider)
-          return track(() => {
-            if (host.mcpResources.get(key) === provider) host.mcpResources.delete(key)
-          })
+          return registerValue(host.mcpResources, key, provider)
         },
       },
       // dsh 的 ctx.typert：登记类型化 RPC 方法（生成的 TYPERT 清单或 descriptors），前端 ctx.remote 经 connection.rpc 调过来。
       typert: (() => {
         const register = (manifest) => {
+          if (scope.closed) return async () => {}
           const registered = host.registerTypert(manifest, { isolate: state.isolate })
           if (Array.isArray(manifest?.invocations) ? manifest.invocations.length : manifest?.descriptors?.length) mapTo(CONNECTION_TARGET)
           // 记下已登记的 包/面（cost-meter 等用 ctx.typert.getPackage 判断清单是不是已经登记过）。
           const faceKey = manifest?.package && manifest?.face ? `${manifest.package}/${manifest.face}` : undefined
-          if (faceKey) (host.typertFaces ??= new Set()).add(faceKey)
+          const removeFace = faceKey && registerPluginValue(host.typertFaces, faceKey, true)
           const dispose = async () => {
-            if (faceKey) host.typertFaces?.delete(faceKey)
+            removeFace?.()
             return registered()
           }
-          track(dispose)
-          return dispose
+          return track(dispose)
         }
         const subscribe = (listener) => {
           host.typertListeners.add(listener)
           const dispose = async () => {
             host.typertListeners.delete(listener)
           }
-          track(dispose)
-          return dispose
+          return track(dispose)
         }
         const descriptors = {
           register,
@@ -1660,12 +1751,8 @@ export class Host {
         }
         const keyed = (map) => ({
           register(key, value) {
-            map.set(String(key), value)
-            const dispose = async () => {
-              if (map.get(String(key)) === value) map.delete(String(key))
-            }
-            track(dispose)
-            return dispose
+            const dispose = registerValue(map, String(key), value)
+            return async () => dispose()
           },
           get: (key) => map.get(String(key)),
           entries: () => [...map.entries()].map(([kind, value]) => ({ kind, ...value })),
@@ -1682,7 +1769,7 @@ export class Host {
         return {
           register,
           // dsh 的 typert.getPackage(包, 面)：这个包的这一面清单登记过就返回 { package, face }，没有返回 undefined。
-          getPackage: (name, face) => (host.typertFaces?.has(`${name}/${face}`) ? { package: String(name), face: String(face) } : undefined),
+          getPackage: (name, face) => (host.typertFaces.has(`${name}/${face}`) ? { package: String(name), face: String(face) } : undefined),
           local: descriptors,
           remotes: descriptors,
           lookups: { ...lookups, registerHost: lookups.register, configureHost: lookups.register },
@@ -1697,7 +1784,7 @@ export class Host {
           list: () => [...(host.typertSchemas?.keys() ?? [])],
         }
       })(),
-      schedule: host.schedules,
+      schedule: state.schedule,
       webhookRuntime: {
         ...host.webhooks,
         register(rule) {
@@ -1708,10 +1795,16 @@ export class Host {
     }
     const timer = {
       setTimeout(callback, ms, ...args) {
-        const handle = setTimeout(callback, ms, ...args)
-        return track(() => clearTimeout(handle))
+        if (scope.closed) return () => {}
+        const handle = setTimeout(() => {
+          cancel()
+          callback(...args)
+        }, ms)
+        const cancel = track(() => clearTimeout(handle))
+        return cancel
       },
       setInterval(callback, ms, ...args) {
+        if (scope.closed) return () => {}
         const handle = setInterval(callback, ms, ...args)
         return track(() => clearInterval(handle))
       },
@@ -1733,6 +1826,7 @@ export class Host {
         if (args) callback(...args)
       }
       const wrapped = (...args) => {
+        if (scope.closed) return
         if (leading) {
           const wait = delay - (Date.now() - last)
           if (wait <= 0 && !handle) {
@@ -1771,6 +1865,7 @@ export class Host {
       debounce: timer.debounce,
       tools: {
         register(definition, options = {}) {
+          if (scope.closed) return () => {}
           if (!definition || typeof definition.name !== 'string' || typeof definition.execute !== 'function') {
             throw new Error('tools.register 需要 defineTool() 返回的工具定义')
           }
@@ -1867,10 +1962,8 @@ export class Host {
           })
         },
         variable(name, provider) {
-          if (typeof name === 'string' && typeof provider === 'function') host.variables.set(name, provider)
-          return track(() => {
-            if (host.variables.get(name) === provider) host.variables.delete(name)
-          })
+          if (typeof name !== 'string' || typeof provider !== 'function') return () => {}
+          return registerValue(host.variables, name, provider)
         },
         tools() {
           return () => {}
@@ -1883,6 +1976,7 @@ export class Host {
       },
       skills: {
         register(skill) {
+          if (scope.closed) return () => {}
           state.skillDefinitions.push(skill)
           changed('skills/change')
           return track(() => {
@@ -1891,6 +1985,7 @@ export class Host {
           })
         },
         registerProvider(create) {
+          if (scope.closed) return () => {}
           const controller = new AbortController()
           const provider = create({ signal: controller.signal, invalidate() {} })
           state.skillProviders.push(provider)
@@ -1928,10 +2023,7 @@ export class Host {
             if (typeof handler !== 'function') return async () => {}
             mapTo(CONNECTION_TARGET)
             const key = String(channel)
-            host.rpcHandlers.set(key, handler)
-            const dispose = track(() => {
-              if (host.rpcHandlers.get(key) === handler) host.rpcHandlers.delete(key)
-            })
+            const dispose = registerValue(host.rpcHandlers, key, handler)
             return async () => dispose()
           },
           intercept(channel, matches, handler) {
@@ -1949,6 +2041,7 @@ export class Host {
       commands: {
         ...shared.commands,
         register(definition) {
+          if (scope.closed) return () => {}
           mapTo(COMMANDS_TARGET)
           state.commands?.push({ name: definition?.name, description: definition?.description ?? '', hint: definition?.input?.hint ?? '' })
           changed('commands/change')
@@ -1977,6 +2070,7 @@ export class Host {
       },
       /** 可选依赖的激活写法：服务都在就立刻以子 ctx 调用（宿主替身不会中途出现或消失；插件提供的服务先于消费方加载）。 */
       inject(names, callback) {
+        if (scope.closed) return () => {}
         const list = Array.isArray(names) ? names : Object.keys(names ?? {})
         const missing = list.filter((name) => !host.serviceAvailable(name, state.isolate))
         if (missing.length > 0) {
@@ -1985,23 +2079,26 @@ export class Host {
         }
         if (list.some((name) => MIRROR_SERVICES.has(name))) mapTo(MIRROR_TARGET)
         if (list.includes('schedule')) mapTo(SCHEDULE_TARGET)
-        const result = callback(proxy)
-        if (typeof result === 'function') track(result)
-        else if (result && typeof result.then === 'function') state.pending.push(result.then((value) => typeof value === 'function' && track(value)))
-        return () => {}
+        return base.effect(() => callback(proxy))
       },
       effect(callback) {
-        let dispose
+        if (scope.closed) return () => {}
         const result = callback()
-        if (typeof result === 'function') dispose = result
-        else if (result && typeof result.then === 'function') {
-          state.pending.push(result.then((value) => {
-            if (typeof value === 'function') track(value)
-          }))
-        }
-        return track(() => dispose?.())
+        if (!result || typeof result.then !== 'function') return track(result)
+        let cancelled = false
+        let dispose
+        scope.waitFor(Promise.resolve(result).then((value) => {
+          if (typeof value !== 'function') return
+          if (cancelled || scope.closed) return value()
+          dispose = value
+        }))
+        return track(() => {
+          cancelled = true
+          return dispose?.()
+        })
       },
       on(event, listener, options) {
+        if (scope.closed) return () => {}
         if (STEP_EVENTS.has(event)) mapTo('gateway:step')
         if (EVENT_HOOKS[event]) mapTo(EVENT_HOOKS[event])
         else if (GATEWAY_EVENTS[event]) mapTo(`gateway:${GATEWAY_EVENTS[event]}`)
@@ -2027,6 +2124,8 @@ export class Host {
         return track(() => {
           const current = host.listeners.get(event) ?? []
           host.listeners.set(event, current.filter((item) => item !== entry))
+          // 加载失败时没有宿主级退出事件，仍要执行本行登记的清理。
+          if (event === 'dispose' && scope.closed && !entry.dispatched && current.includes(entry)) return listener()
         })
       },
       once(event, listener) {
@@ -2082,6 +2181,7 @@ export class Host {
       },
       /** Cordis 的 ctx.set(name, value)：把一个值作为服务提供给同一个宿主里的其它插件（随本插件卸载撤销）。 */
       set(name, value) {
+        if (scope.closed) return () => {}
         if (typeof name !== 'string' || !name) throw new TypeError('ctx.set 需要服务名')
         state.provides?.push(name)
         return track(host.provideService(name, value, state.isolate))
@@ -2096,16 +2196,19 @@ export class Host {
        * 在子 ctx 里提供或 inject 的 name 与外面互不可见。
        */
       isolate(name, label) {
+        if (scope.closed) return proxy
         const key = typeof label === 'string' && label ? `label:${label}` : `scope:${++host.isolateSeq}`
         return host.createContext({ ...state, isolate: { ...(state.isolate ?? {}), [String(name)]: key } })
       },
       /** 替身 Service 的构造函数经这里登记服务（`super(ctx, name)`）。 */
       [PROVIDE](name, instance) {
-        state.provides?.push(name)
-        track(host.provideService(name, instance, state.isolate))
+        base.set(name, instance)
       },
-      async plugin(plugin, config) {
-        return host.applyPlugin(plugin, config, state)
+      plugin(plugin, config) {
+        if (scope.closed) return Promise.resolve()
+        const task = host.applyPlugin(plugin, config, state)
+        scope.waitFor(task.catch(() => {}))
+        return task
       },
     }
     const proxy = new Proxy(base, {
@@ -2138,14 +2241,27 @@ export class Host {
     const missing = inject.required.filter((name) => !this.serviceAvailable(name, parentState.isolate))
     if (missing.length > 0) throw new Error(`子插件依赖 Codex++ 不提供的服务：${missing.join(', ')}`)
     const resolvedConfig = typeof normalized.Config === 'function' ? normalized.Config(config ?? {}) : config
-    const state = { ...parentState, config: resolvedConfig }
-    const ctx = this.createContext(state)
-    if (serviceClass) {
-      await this.instantiateService(serviceClass, ctx, resolvedConfig, (dispose) => state.disposers.push(dispose))
-      return undefined
+    const scope = createPluginScope()
+    const state = { ...parentState, scope, config: resolvedConfig }
+    // 父插件可以捕获子插件的失败。只有启动成功的子插件才向父行贡献报告和技能。
+    const contributions = ['tools', 'commands', 'mappings', 'notes', 'provides', 'listens', 'skillDefinitions', 'skillProviders']
+    for (const key of contributions) state[key] = []
+    const revoke = parentState.scope.track(scope.dispose)
+    try {
+      const ctx = this.createContext(state)
+      await scope.start(() => serviceClass
+        ? this.instantiateService(serviceClass, ctx, resolvedConfig, scope.track)
+        : normalized.apply(ctx, resolvedConfig))
+      if (scope.closed) return
+      for (const key of contributions) {
+        const target = parentState[key]
+        for (const value of state[key]) if (!target.includes(value)) target.push(value)
+        state[key] = target
+      }
+    } catch (error) {
+      await revoke()
+      throw error
     }
-    await normalized.apply(ctx, resolvedConfig)
-    return undefined
   }
 
   /**
@@ -2192,7 +2308,9 @@ export class Host {
     }
     let module
     try {
-      module = await import(pathToFileURL(resolved.path).href)
+      if (!this.disposed) module = await import(pathToFileURL(resolved.path).href)
+      // 宿主可能在等模块导入时退出。后续行也跳过，避免注册到已经清空的宿主上。
+      if (this.disposed) throw new Error('宿主已退出')
     } catch (error) {
       // 引用了宿主才有的 dsh 运行时包（peer 依赖）：这是不兼容，不是包坏了。
       const runtimePackage = error?.code === 'ERR_MODULE_NOT_FOUND'
@@ -2284,27 +2402,35 @@ export class Host {
       tools: record.tools,
       notes: record.notes,
       mappings: record.mappings,
-      disposers: this.disposers,
-      pending: [],
+      scope: createPluginScope(),
       skillDefinitions: [],
       skillProviders: [],
       commands: record.commands,
       // 插件自己的数据（storageDomain 的 JSON 文件）放这里；分析进程不给，只在内存里。
-      dataDir: this.dataDir ? join(this.dataDir, row.id.replace(/[^\w.-]/g, '_')) : undefined,
+      dataDir: options.dataDir ? join(options.dataDir, row.id.replace(/[^\w.-]/g, '_')) : undefined,
+      schedule: options.schedule,
       // 行上的 isolate 声明（Cordis 作用域服务）与本行提供的服务名。
       isolate: row.isolate ?? {},
       provides: [],
       // 本行监听的插件间自定义事件（别的包 emit 时转过来）。
       listens: [],
     }
+    // apply 仍在等待时宿主也可能退出，先纳入宿主的卸载路径。
+    this.disposers.push(state.scope.dispose)
     try {
       const ctx = this.createContext(state)
-      const running = plugin.serviceClass
-        ? this.instantiateService(plugin.serviceClass, ctx, config, (dispose) => state.disposers.push(dispose))
-        : Promise.resolve(plugin.apply(ctx, config))
+      const running = state.scope.start(() => plugin.serviceClass
+        ? this.instantiateService(plugin.serviceClass, ctx, config, state.scope.track)
+        : plugin.apply(ctx, config))
       await withTimeout(running, APPLY_TIMEOUT_MS, `${plugin.serviceClass ? '服务启动' : 'apply'} 超过 ${APPLY_TIMEOUT_MS / 1000} 秒未完成`)
-      await Promise.all(state.pending)
     } catch (error) {
+      const index = this.disposers.indexOf(state.scope.dispose)
+      if (index >= 0) this.disposers.splice(index, 1)
+      // 超时后同步撤下注册，异步清理由 scope 收尾。
+      void state.scope.dispose()
+      record.tools = []
+      record.commands = []
+      record.mappings = []
       record.status = 'error'
       record.reasons.push(`${plugin.serviceClass ? '服务启动' : 'apply'} 失败：${errorText(error)}`)
       return record
@@ -2313,7 +2439,7 @@ export class Host {
     if (state.listens.length) record.listens = [...new Set(state.listens)]
     // 包导出了 ./typert（生成的类型化 RPC 清单）：同 dsh 的 typert-loader 自动登记，前端 ctx.remote 就能调。
     try {
-      if (await this.registerTypertExport(resolved.packageDir ?? root, { isolate: state.isolate }, (dispose) => state.disposers.push(dispose))) {
+      if (await this.registerTypertExport(resolved.packageDir ?? root, { isolate: state.isolate }, state.scope.track)) {
         if (!record.mappings.includes(CONNECTION_TARGET)) record.mappings.push(CONNECTION_TARGET)
       }
     } catch (error) {
@@ -2358,6 +2484,11 @@ export class Host {
 
   async loadPackage(root, packageKey, options = {}) {
     this.dataDir = typeof options.dataDir === 'string' && options.dataDir ? options.dataDir : undefined
+    // 一个 MCP 宿主可顺序加载多个包。每包的所有行（包括延迟启动和子插件）共用自己的调度目录。
+    const rowOptions = {
+      dataDir: this.dataDir,
+      schedule: createSchedule(this.dataDir, (event, args) => this.emitEvent(event, args)),
+    }
     // inspect 时把代码注册的 skill 写到这里；serve 不写。
     this.skillsOut = typeof options.skillsOut === 'string' && options.skillsOut ? options.skillsOut : undefined
     // 钩子 / 网关进程只要事件监听器与提示词，不碰 skill。
@@ -2433,7 +2564,7 @@ export class Host {
       progress = false
       const waiting = []
       for (const item of queue) {
-        const record = await this.loadRow(item.row, root, pkg, packageKey, { defer: true })
+        const record = await this.loadRow(item.row, root, pkg, packageKey, { ...rowOptions, defer: true })
         if (record.deferred) {
           waiting.push(item)
           continue
@@ -2443,7 +2574,7 @@ export class Host {
       }
       queue = waiting
     }
-    for (const item of queue) records[item.index] = await this.loadRow(item.row, root, pkg, packageKey)
+    for (const item of queue) records[item.index] = await this.loadRow(item.row, root, pkg, packageKey, rowOptions)
     report.rows.push(...records)
     report.bridge = this.bridgeSummary(report.rows)
     if (report.clientEntry) {
@@ -2530,6 +2661,8 @@ export class Host {
   }
 
   async dispose() {
+    this.disposed = true
+    for (const id of this.rpcStreams.keys()) this.closeRpcStream({ id })
     // 常驻进程退出：会话先落盘（session/flush），再按 dsh 的顺序发 agent/disposed、session/disposed。
     for (const session of this.mirror.sessions.values()) {
       try {
@@ -2539,9 +2672,11 @@ export class Host {
     this.mirror.flushAll()
     for (const agent of this.agentRegistry.list()) this.emitEvent('agent/disposed', [{ agent }])
     for (const session of this.mirror.sessions.values()) this.emitEvent('session/disposed', [session])
-    for (const { listener } of this.listeners.get('dispose') ?? []) {
+    for (const entry of this.listeners.get('dispose') ?? []) {
+      if (entry.dispatched) continue
       try {
-        await listener()
+        entry.dispatched = true
+        await entry.listener()
       } catch {
         // 退出路径上忽略插件错误。
       }

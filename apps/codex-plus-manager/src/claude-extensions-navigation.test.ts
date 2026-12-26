@@ -4,6 +4,7 @@ import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
 import { pageVisibleForTool } from "./page-groups.ts";
+import { rebaseSettingsEdits, rebaseSettingsReceipt } from "./settings-rebase.ts";
 import {
   claudeParts,
   extensionEnabledForHost,
@@ -465,14 +466,17 @@ test("Codex 行保留加载失败详情和自己的单项开关", () => {
 
 type ActionResult = {
   status: string;
-  settings: { revision: number; claudeAppExtensions: boolean; theme: string };
+  settings: { revision: number; claudeAppExtensions: boolean; theme: string; relayProfiles: { id: string; authContents: string }[] };
   user_scripts: { enabled: boolean; claude_enabled: boolean; scripts: Array<Record<string, unknown>> };
 };
 
 function extensionActionResult(enabled: boolean, status = "ok"): ActionResult {
   return {
     status,
-    settings: { revision: 8, claudeAppExtensions: enabled, theme: "saved-theme" },
+    settings: {
+      revision: 8, claudeAppExtensions: enabled, theme: "saved-theme",
+      relayProfiles: [{ id: "profile", authContents: "rotated" }],
+    },
     user_scripts: {
       enabled: false,
       claude_enabled: enabled,
@@ -488,6 +492,7 @@ function extensionActionHarness(result: ActionResult | null, reloadStatus?: stri
     revision: 7,
     claudeAppExtensions: false,
     theme: "unsaved-theme",
+    relayProfiles: [{ id: "profile", authContents: "previous" }],
     customDraft: { keep: "unsaved provider settings" },
   };
   const originalMemo = { status: "ok", extensions: false, appPath: "/test/Claude.app", voiceInput: true };
@@ -502,6 +507,9 @@ function extensionActionHarness(result: ActionResult | null, reloadStatus?: stri
   };
   const context = vm.createContext({
     t: (value: string) => value,
+    settingsRef: { current: { settings: { revision: 7, theme: "saved-theme", relayProfiles: draft.relayProfiles } } },
+    normalizeSettings: (value: unknown) => value,
+    rebaseSettingsReceipt,
     run: async (operation: () => Promise<unknown>) => operation(),
     call: async (command: string, payload: Record<string, unknown>) => {
       requests.push({ command, payload: structuredClone(payload) });
@@ -561,7 +569,7 @@ test("Codex 单项开关直接采用热重载结果，不重复扫描或覆盖�
   }
 });
 
-test("Claude 总开关传递 host 并只同步相关设置字段及补丁版缓存", async () => {
+test("Claude 总开关保留草稿，跟随新登录和版本并同步补丁版缓存", async () => {
   for (const enabled of [true, false]) {
     const result = extensionActionResult(enabled);
     const h = extensionActionHarness(result);
@@ -580,6 +588,7 @@ test("Claude 总开关传递 host 并只同步相关设置字段及补丁版缓�
     });
     assert.equal(h.state.form.revision, result.settings.revision);
     assert.equal(h.state.form.claudeAppExtensions, enabled);
+    assert.equal(h.state.form.relayProfiles[0].authContents, "rotated");
     assert.equal(h.state.form.theme, "unsaved-theme");
     assert.equal(h.state.form.customDraft, h.draft.customDraft);
     assert.equal(h.draft.revision, 7, "不得原地覆盖原始表单草稿");
@@ -667,6 +676,7 @@ test("后台设置变更事件同步 Claude 和 Computer Use 字段及 revision�
     // #2937：记下使用模式也由后端单独写入，表单要跟上，否则下一次整份保存会写回旧值。
     managerAgentFocus: "enhance",
     nativeAuthSelection: { mode: "account", accountRef: "fixture-b" },
+    relayProfiles: [{ id: "p", authContents: "rotated" }],
   };
   const draft = {
     revision: 3,
@@ -682,6 +692,7 @@ test("后台设置变更事件同步 Claude 和 Computer Use 字段及 revision�
     claudeAppAutoTakeover: false,
     managerAgentFocus: "",
     nativeAuthSelection: { mode: "account", accountRef: "fixture-a" },
+    relayProfiles: [{ id: "p", authContents: "prior" }],
     theme: "unsaved-theme",
     providerDraft: { model: "unsaved-model" },
   };
@@ -697,6 +708,10 @@ test("后台设置变更事件同步 Claude 和 Computer Use 字段及 revision�
   let form = draft;
   const context = vm.createContext({
     BACKEND_SETTINGS_CHANGED_EVENT: eventName,
+    settingsRequestSeqRef: { current: 0 },
+    settingsRef: { current: { settings: { ...draft, theme: "saved-theme", providerDraft: { model: "saved-model" } } } },
+    isSuccessStatus: (status: string) => status === "ok",
+    rebaseSettingsEdits,
     window: {
       addEventListener: (name: string, handler: () => void) => listeners.set(name, handler),
       removeEventListener: (name: string, handler: () => void) => {

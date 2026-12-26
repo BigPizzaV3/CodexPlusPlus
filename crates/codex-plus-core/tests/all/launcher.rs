@@ -10,7 +10,7 @@ use codex_plus_core::app_paths::{
 use codex_plus_core::launcher::{
     CodexLaunch, DefaultLaunchHooks, LaunchHooks, LaunchOptions, MacosCleanupPolicy,
     MacosDebugLaunchAction, browser_identity_changed, build_codex_arguments,
-    build_codex_arguments_for_settings, build_codex_command, build_macos_cleanup_command,
+    build_codex_arguments_for_settings, build_codex_command,
     build_macos_open_command, build_packaged_activation, launch_and_inject_with_hooks,
     select_macos_debug_launch_action,
 };
@@ -1102,6 +1102,7 @@ fn launcher_macos_open_command_waits_for_app_exit() {
     let command = build_macos_open_command(Path::new("/Applications/Codex.app"), 9229, &[]);
 
     assert_eq!(command[0], "open");
+    assert!(command.contains(&"-n".to_string()));
     assert!(command.contains(&"-W".to_string()));
     assert!(command.contains(&"-a".to_string()));
     assert!(command.contains(&"--args".to_string()));
@@ -2741,26 +2742,19 @@ async fn default_provider_sync_enabled_fails_instead_of_silently_skipping() {
 }
 
 #[test]
-fn launcher_macos_cleanup_command_targets_specific_app_bundle() {
-    let command = build_macos_cleanup_command(
-        Path::new("/Applications/OpenAI Codex.app"),
-        MacosCleanupPolicy::QuitIfNotPreviouslyRunning,
-    )
-    .expect("cleanup command should be allowed");
-
-    assert_eq!(command[0], "osascript");
-    assert!(command.iter().any(|part| part.contains("OpenAI Codex")));
-    assert!(!command.iter().any(|part| part == "Codex"));
+fn launcher_macos_cleanup_requires_the_captured_process_generation() {
+    let policy = MacosCleanupPolicy::QuitIfNotPreviouslyRunning;
+    assert!(policy.permits_quit(Some((15, 100)), (15, 100)));
+    assert!(!policy.permits_quit(Some((15, 100)), (16, 100)));
+    assert!(!policy.permits_quit(Some((15, 100)), (15, 101)));
+    assert!(!policy.permits_quit(None, (15, 100)));
+    assert!(!policy.permits_quit(Some((15, 0)), (15, 0)));
 }
 
 #[test]
 fn launcher_macos_cleanup_is_skipped_when_app_was_already_running() {
-    let command = build_macos_cleanup_command(
-        Path::new("/Applications/OpenAI Codex.app"),
-        MacosCleanupPolicy::SkipQuitBecauseAlreadyRunning,
-    );
-
-    assert_eq!(command, None);
+    let policy = MacosCleanupPolicy::SkipQuitBecauseAlreadyRunning;
+    assert!(!policy.permits_quit(Some((15, 100)), (15, 100)));
 }
 
 #[test]
@@ -2866,6 +2860,50 @@ async fn native_browser_lifecycle_uses_one_settings_snapshot_and_stops_on_succes
 }
 
 #[tokio::test]
+async fn confirmed_exit_runs_extension_after_once_across_monitor_cancellation_and_clones() {
+    if codex_plus_core::dsh_plugins::locate_node().is_none() {
+        eprintln!("跳过：本机没有 Node");
+        return;
+    }
+    let _state = crate::common::IsolatedTestState::new();
+    let mut hooks = FakeHooks::new(Arc::new(Mutex::new(Vec::new())));
+    let root = hooks.directory.path();
+    let app = root.join("Codex.app");
+    std::fs::create_dir(&app).unwrap();
+    let script = root.join("after.mjs");
+    std::fs::write(&script, r#"
+        import { appendFileSync } from "node:fs";
+        import { join } from "node:path";
+        export default ({ event, codexHome }) => appendFileSync(join(codexHome, "ran"), event + "\n");
+    "#).unwrap();
+    hooks.extension_after = Some(script);
+    hooks.settings.enhancements_enabled = true;
+    let exit = Arc::new(tokio::sync::Notify::new());
+    hooks.wait_until_exit = Some(exit.clone());
+    let handle = launch_and_inject_with_hooks(
+        LaunchOptions {
+            app_dir: Some(app),
+            status_store: StatusStore::new(root.join("latest-status.json")),
+            ..Default::default()
+        },
+        &hooks,
+    ).await.unwrap();
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(10), handle.monitor_codex_exit()).await.is_err());
+    assert!(!root.join("ran").exists());
+    handle.finish_codex_exit(Err(anyhow::anyhow!("monitor error"))).await.unwrap_err();
+    assert!(!root.join("ran").exists());
+    let clone = handle.clone();
+    exit.notify_one();
+    let (confirmed, natural) = tokio::join!(
+        handle.finish_codex_exit(Ok(codex_plus_core::launcher::CodexExitKind::Stopped)),
+        clone.wait_for_codex_exit()
+    );
+    confirmed.unwrap();
+    natural.unwrap();
+    assert_eq!(std::fs::read_to_string(root.join("ran")).unwrap(), "after\n");
+}
+
+#[tokio::test]
 async fn launch_exit_saves_failed_terminal_state_with_complete_error_chain() {
     let _state = crate::common::IsolatedTestState::new();
     let temp = tempfile::tempdir().unwrap();
@@ -2946,6 +2984,7 @@ struct FakeHooks {
     captured_launch_identity: Arc<Mutex<bool>>,
     record_identity_capture: bool,
     wait_until_exit: Option<Arc<tokio::sync::Notify>>,
+    extension_after: Option<PathBuf>,
 }
 
 impl FakeHooks {
@@ -2971,6 +3010,7 @@ impl FakeHooks {
             captured_launch_identity: Arc::new(Mutex::new(false)),
             record_identity_capture: false,
             wait_until_exit: None,
+            extension_after: None,
         }
     }
 
@@ -3036,6 +3076,18 @@ impl LaunchHooks for FakeHooks {
 
     fn state_dir(&self) -> PathBuf {
         self.directory.path().join("state")
+    }
+
+    fn extension_launches(&self) -> Vec<(String, serde_json::Value, codex_plus_core::extension_launch::ExtensionLaunch)> {
+        self.extension_after.iter().map(|script| (
+            "test".to_owned(),
+            serde_json::json!({}),
+            codex_plus_core::extension_launch::ExtensionLaunch {
+                after: Some(script.clone()),
+                timeout_secs: 5,
+                ..Default::default()
+            },
+        )).collect()
     }
 
     fn select_protocol_proxy_port(&self) -> u16 {

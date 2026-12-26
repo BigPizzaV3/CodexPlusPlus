@@ -229,6 +229,8 @@ fn edits_to_the_direct_profile_reach_routing_and_model_lists_immediately() {
         relay.model = "model-z".into();
         relay.model_list = "model-z".into();
         relay.model_windows = r#"{"model-z":"256K"}"#.into();
+        relay.local_compaction_prompt_at_end = true;
+        relay.anthropic_max_tokens = 224_000;
     });
     let gateway = fixture.gateway.load().unwrap();
     assert_eq!(linked_id(&fixture.gateway, "relay-a"), id, "改了直连供应商，id 不变");
@@ -236,6 +238,8 @@ fn edits_to_the_direct_profile_reach_routing_and_model_lists_immediately() {
     assert_eq!(plan.candidates[0].relay.base_url, "https://moved.direct.test/v1");
     assert_eq!(plan.candidates[0].relay.api_key, "sk-new");
     assert_eq!(plan.candidates[0].window, Some(256_000), "窗口也跟着直连供应商");
+    assert!(plan.candidates[0].relay.local_compaction_prompt_at_end_enabled());
+    assert_eq!(plan.candidates[0].max_output_tokens, Some(224_000));
     let binding = gateway.binding(&ToolId::Claude).unwrap();
     let exposed = route::binding_exposed_models(&gateway, binding);
     assert!(exposed.iter().any(|model| model.ends_with("model-z")), "{exposed:?}");

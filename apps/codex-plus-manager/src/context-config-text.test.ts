@@ -28,6 +28,34 @@ args = ["repl.js"]
 VIVADO_PATH = "/opt/vivado"
 `;
 
+test("多行指令、嵌套数组和 MCP 正文中的示例表头不参与拆分和去重", () => {
+  const common = `developer_instructions = """
+[mcp_servers.sample]
+command = "example"
+[features]
+goals = false
+"""
+matrix = [
+  [1, 2],
+  [3, 4]
+]
+[features]
+goals = true`;
+  const context = `[mcp_servers.sample]
+command = "real"
+description = '''
+[mcp_servers.ignored]
+[features]
+goals = false
+'''`;
+  const result = splitContextConfigText(`${common}\n\n${context}\n`);
+  assert.equal(result.common.trim(), common);
+  assert.equal(result.context.trim(), context);
+  const entries = parseContextEntries(result.context, "mcp", "mcp_servers");
+  assert.deepEqual(entries.map(entry => entry.id), ["sample"]);
+  assert.equal(contextEntryToTomlSection("mcp_servers", entries[0]).trim(), context);
+});
+
 test("parseContextEntries keeps root keys and non-adjacent subtables together", () => {
   const entries = parseContextEntries(shuffledConfig, "mcp", "mcp_servers");
   const vivado = entries.find((entry) => entry.id === "vivado");

@@ -9,7 +9,7 @@
 //! | 位置 | — | 顶层 `mcpServers` 对象 | `[mcp_servers.<id>]` 表 |
 //! | HTTP 头 | `http_headers` | `headers` | `headers` |
 //! | Bearer | `bearer_token` | 写成 `Authorization` 头 | 写成 `Authorization` 头 |
-//! | 停用 | `enabled = false` | 无此概念：停用即移除 | `enabled = false` |
+//! | 停用 | `enabled = false` | 确认后移至 Codex++ 私有存储 | `enabled = false` |
 //!
 //! 写入只改动目标那一条，其余内容（包括同一条里本工具不认识的键）原样保留；
 //! 写前备份，写时若文件已被其他程序改过就拒绝覆盖（复用 Computer Use 的写入路径）。
@@ -19,11 +19,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail, ensure};
 use serde::Serialize;
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use toml_edit::{DocumentMut, InlineTable, Item, Table};
 
 use crate::computer_use::{parse_json_object, read_text, write_with_backup};
 use crate::gateway::agents::{files::parse_jsonc, jsonc_edit};
-use crate::mcp_config::{McpKeyValue, McpServerForm, McpTransport, build_mcp_toml_body, parse_mcp_toml_body};
+use crate::mcp_config::{McpKeyValue, McpServerForm, McpTransport, build_mcp_toml_body, parse_mcp_toml_body, set_server_enabled};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpAgent {
@@ -79,9 +80,9 @@ pub struct AgentMcpConfig {
 pub fn load_at(agent: McpAgent, path: &Path) -> anyhow::Result<AgentMcpConfig> {
     let text = read_text(path)?;
     let entries = match (&text, agent) {
+        (_, McpAgent::Claude) => read_claude(text.as_deref().unwrap_or("{}"), path)?,
         (None, McpAgent::Json { custom: true, .. }) => bail!("绑定的 MCP 配置不存在"),
         (None, _) => Vec::new(),
-        (Some(text), McpAgent::Claude) => read_claude(text, path)?,
         (Some(text), McpAgent::Grok) => read_grok(text, path)?,
         (Some(text), McpAgent::Json { .. }) => read_json(agent, text, path)?,
     };
@@ -102,27 +103,164 @@ pub fn is_sse(body: &str) -> anyhow::Result<bool> {
 }
 
 /// 写入或移除一条。`toml_body` 为 `None` 表示移除；返回备份文件位置（没有改动或新建文件时为空）。
-pub fn save_at(agent: McpAgent, path: &Path, id: &str, toml_body: Option<&str>) -> anyhow::Result<Option<PathBuf>> {
+pub fn save_at(
+    agent: McpAgent,
+    path: &Path,
+    id: &str,
+    toml_body: Option<&str>,
+) -> anyhow::Result<Option<PathBuf>> {
+    let mut change = McpUpdate::read_at(agent, path)?;
+    change.set(id, toml_body)?;
+    change.commit()
+}
+
+/// 同一目标的所有变动先在内存里渲染，全部校验通过才备份并原子发布一次。
+pub struct McpUpdate {
+    agent: McpAgent,
+    path: PathBuf,
+    before: Option<String>,
+    rendered: Option<String>,
+    paused_before: Map<String, Value>,
+    paused: Map<String, Value>,
+}
+
+impl McpUpdate {
+    pub fn read_at(agent: McpAgent, path: &Path) -> anyhow::Result<Self> {
+        let before = read_text(path)?;
+        let paused = if agent == McpAgent::Claude {
+            read_paused_claude(path)?
+        } else {
+            Map::new()
+        };
+        Ok(Self {
+            agent,
+            path: path.to_path_buf(),
+            before,
+            rendered: None,
+            paused_before: paused.clone(),
+            paused,
+        })
+    }
+
+    pub fn set(&mut self, id: &str, toml_body: Option<&str>) -> anyhow::Result<()> {
+        validate_id(id)?;
+        let form = toml_body.map(parse_mcp_toml_body).transpose()?;
+        if let Some(form) = &form
+            && is_sse(&form.extra_toml)?
+        {
+            ensure!(
+                form.transport == McpTransport::Http && !form.url.trim().is_empty(),
+                "SSE 服务缺少 URL"
+            );
+            ensure!(
+                matches!(
+                    self.agent.id(),
+                    "claude"
+                        | "gemini-cli"
+                        | "qwen-code"
+                        | "vscode"
+                        | "vscode-insiders"
+                        | "vscodium"
+                ),
+                "无法确认此 Agent 支持 SSE，未写入"
+            );
+        }
+        let current = self.rendered.as_deref().or(self.before.as_deref());
+        let rendered = match self.agent {
+            McpAgent::Claude => {
+                render_claude(current, &self.path, id, form.as_ref(), &mut self.paused)?
+            }
+            McpAgent::Grok => render_grok(current, &self.path, id, form.as_ref())?,
+            McpAgent::Json { .. } => {
+                render_json(self.agent, current, &self.path, id, form.as_ref())?
+            }
+        };
+        if rendered.is_some() {
+            self.rendered = rendered;
+        }
+        Ok(())
+    }
+
+    pub fn commit(self) -> anyhow::Result<Option<PathBuf>> {
+        // Computer Use 也会改写这些原生文件。跨进程共用锁，在锁内复核和发布。
+        crate::computer_use::with_lock(|| self.commit_locked())
+    }
+
+    fn commit_locked(self) -> anyhow::Result<Option<PathBuf>> {
+        let path = &self.path;
+        ensure!(
+            read_text(path)? == self.before,
+            "{} 在写入期间被修改，请刷新后重试",
+            path.display()
+        );
+        if self.agent == McpAgent::Claude {
+            ensure!(
+                read_paused_claude(path)? == self.paused_before,
+                "Claude Code 的停用配置已变化，请刷新后重试"
+            );
+        }
+        // 停用先保存原始对象，启用先恢复原生文件。中途失败时至少有一份完整配置，原生文件优先。
+        let stash_changed = self.paused != self.paused_before;
+        let stashing = stash_changed && self.paused.len() >= self.paused_before.len();
+        if stashing {
+            write_paused_claude(path, &self.paused)?;
+        }
+        let backup = if let Some(rendered) = self.rendered {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("创建 {} 失败", parent.display()))?;
+            }
+            write_with_backup(path, self.before.as_deref(), &rendered)?
+        } else {
+            None
+        };
+        if stash_changed && !stashing {
+            write_paused_claude(path, &self.paused)?;
+        }
+        Ok(backup)
+    }
+}
+
+/// 开关只修改该 Agent 当前的原生条目，不经跨 Agent 表单换算。
+pub fn set_enabled_at(
+    agent: McpAgent,
+    path: &Path,
+    id: &str,
+    enabled: bool,
+) -> anyhow::Result<Option<PathBuf>> {
     validate_id(id)?;
-    let form = toml_body.map(parse_mcp_toml_body).transpose()?;
-    if let Some(form) = &form && is_sse(&form.extra_toml)? {
-        ensure!(form.transport == McpTransport::Http && !form.url.trim().is_empty(), "SSE 服务缺少 URL");
-        ensure!(matches!(agent.id(), "claude" | "gemini-cli" | "qwen-code" | "vscode" | "vscode-insiders" | "vscodium"),
-            "无法确认此 Agent 支持 SSE，未写入");
-    }
-    let before = read_text(path)?;
+    let mut change = McpUpdate::read_at(agent, path)?;
+    let before = change.before.as_deref();
     let rendered = match agent {
-        McpAgent::Claude => render_claude(before.as_deref(), path, id, form.as_ref())?,
-        McpAgent::Grok => render_grok(before.as_deref(), path, id, form.as_ref())?,
-        McpAgent::Json { .. } => render_json(agent, before.as_deref(), path, id, form.as_ref())?,
+        McpAgent::Claude => toggle_claude(before, path, id, enabled, &mut change.paused)?,
+        McpAgent::Grok => {
+            let mut doc: DocumentMut = before
+                .unwrap_or("")
+                .parse()
+                .context("Grok 配置不是合法 TOML")?;
+            let server = doc
+                .get_mut("mcp_servers")
+                .and_then(|servers| servers.get_mut(id))
+                .and_then(Item::as_table_like_mut)
+                .context("Grok 的 MCP 配置已变化，请刷新后重试")?;
+            set_server_enabled(server, enabled)?;
+            doc.to_string()
+        }
+        McpAgent::Json { .. } => {
+            let mut root = json_root(agent, before, path)?;
+            let (servers, _) = json_servers(agent, &mut root)?;
+            let entry = servers
+                .get_mut(id)
+                .and_then(Value::as_object_mut)
+                .context("MCP 配置已变化，请刷新后重试")?;
+            set_json_enabled(agent, entry, enabled);
+            jsonc_edit::render(before, &root)?
+        }
     };
-    let Some(rendered) = rendered else {
-        return Ok(None);
-    };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("创建 {} 失败", parent.display()))?;
+    if before != Some(&rendered) {
+        change.rendered = Some(rendered);
     }
-    write_with_backup(path, before.as_deref(), &rendered)
+    change.commit()
 }
 
 // JSON 客户端复用 Claude 的字段转换，原生字段、容器与传输协议在此处映射。
@@ -197,6 +335,18 @@ fn read_json(agent: McpAgent, text: &str, path: &Path) -> anyhow::Result<Vec<Age
     Ok(entries)
 }
 
+fn set_json_enabled(agent: McpAgent, entry: &mut Map<String, Value>, enabled: bool) {
+    let uses_enabled = entry.contains_key("enabled") || agent.id() == "opencode";
+    if uses_enabled {
+        entry.insert("enabled".into(), Value::Bool(enabled));
+    }
+    if enabled {
+        entry.remove("disabled");
+    } else if !uses_enabled || entry.contains_key("disabled") {
+        entry.insert("disabled".into(), Value::Bool(true));
+    }
+}
+
 fn render_json(agent: McpAgent, before: Option<&str>, path: &Path, id: &str, form: Option<&McpServerForm>) -> anyhow::Result<Option<String>> {
     let mut root = json_root(agent, before, path)?;
     let (servers, opencode_v2) = json_servers(agent, &mut root)?;
@@ -213,21 +363,7 @@ fn render_json(agent: McpAgent, before: Option<&str>, path: &Path, id: &str, for
         let sse = is_sse(&form.extra_toml)? || entry.contains_key("url") && !entry.contains_key("httpUrl");
         let typed = entry.contains_key("type");
         apply_claude_form(entry, form)?;
-        let has_disabled = entry.contains_key("disabled");
-        let has_enabled = entry.contains_key("enabled");
-        if has_enabled || agent.id() == "opencode" {
-            entry.insert("enabled".into(), Value::Bool(form.enabled));
-        }
-        if has_disabled {
-            if form.enabled {
-                entry.remove("disabled");
-            } else {
-                entry.insert("disabled".into(), Value::Bool(true));
-            }
-        } else if !form.enabled && !has_enabled && agent.id() != "opencode" {
-            // Cursor / VSCode / Gemini / Windsurf / Zed 等默认没有启停键：停用时写入 disabled = true。
-            entry.insert("disabled".into(), Value::Bool(true));
-        }
+        set_json_enabled(agent, entry, form.enabled);
         match agent.id() {
             "opencode" => {
                 entry.insert("type".into(), Value::String(if local { "local" } else { "remote" }.into()));
@@ -282,18 +418,89 @@ fn validate_id(id: &str) -> anyhow::Result<()> {
 // Claude Code：~/.claude.json 顶层 mcpServers
 // ---------------------------------------------------------------------------
 
+// Claude Code 不支持原生停用。按实际配置路径隔离，完整保存表单无法表达的字段。
+fn paused_claude_path(path: &Path) -> PathBuf {
+    let digest = Sha256::digest(path.as_os_str().as_encoded_bytes());
+    crate::paths::default_app_state_dir()
+        .join("disabled-mcp")
+        .join(format!("claude-{digest:x}.json"))
+}
+
+fn read_paused_claude(path: &Path) -> anyhow::Result<Map<String, Value>> {
+    let stash = paused_claude_path(path);
+    let Some(text) = read_text(&stash)? else {
+        return Ok(Map::new());
+    };
+    parse_json_object(&text, &stash)
+}
+
+fn write_paused_claude(path: &Path, entries: &Map<String, Value>) -> anyhow::Result<()> {
+    crate::settings::atomic_write_secret(&paused_claude_path(path), &serde_json::to_vec(entries)?)
+        .context("无法保存 Claude Code 的停用配置")
+}
+
 fn read_claude(text: &str, path: &Path) -> anyhow::Result<Vec<AgentMcpEntry>> {
     let root = parse_json_object(text, path)?;
-    let Some(servers) = root.get("mcpServers").and_then(Value::as_object) else {
-        return Ok(Vec::new());
+    let paused = read_paused_claude(path)?;
+    let empty = Map::new();
+    let servers = match root.get("mcpServers") {
+        Some(value) => value
+            .as_object()
+            .context("Claude Code 的 mcpServers 不是对象")?,
+        None => &empty,
     };
     let mut entries = Vec::new();
-    for (id, value) in servers {
-        let Some(object) = value.as_object() else { continue };
-        let form = claude_to_form(object);
-        entries.push(AgentMcpEntry { id: id.clone(), toml_body: build_mcp_toml_body(&form)?, enabled: true });
+    for (enabled, group) in [(true, servers), (false, &paused)] {
+        for (id, value) in group {
+            if !enabled && servers.contains_key(id) {
+                continue;
+            }
+            let Some(object) = value.as_object() else {
+                continue;
+            };
+            let mut form = claude_to_form(object);
+            form.enabled = enabled;
+            entries.push(AgentMcpEntry {
+                id: id.clone(),
+                toml_body: build_mcp_toml_body(&form)?,
+                enabled,
+            });
+        }
     }
     Ok(entries)
+}
+
+fn toggle_claude(
+    before: Option<&str>,
+    path: &Path,
+    id: &str,
+    enabled: bool,
+    paused: &mut Map<String, Value>,
+) -> anyhow::Result<String> {
+    let mut root = parse_json_object(before.unwrap_or("{}"), path)?;
+    let servers = root
+        .entry("mcpServers")
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .context("Claude Code 的 mcpServers 不是对象")?;
+    if enabled {
+        ensure!(
+            !servers.contains_key(id),
+            "Claude Code 已有同名配置，请刷新后重试"
+        );
+        let original = paused
+            .remove(id)
+            .context("找不到 Claude Code 的停用配置，请刷新后重试")?;
+        ensure!(original.is_object(), "Claude Code 的停用配置无效");
+        servers.insert(id.into(), original);
+    } else {
+        let original = servers
+            .remove(id)
+            .context("Claude Code 的 MCP 配置已变化，请刷新后重试")?;
+        ensure!(original.is_object(), "Claude Code 的 MCP 配置无效");
+        paused.insert(id.into(), original);
+    }
+    Ok(format!("{}\n", serde_json::to_string_pretty(&root)?))
 }
 
 fn claude_to_form(object: &Map<String, Value>) -> McpServerForm {
@@ -332,14 +539,34 @@ fn claude_to_form(object: &Map<String, Value>) -> McpServerForm {
     }
 }
 
-fn render_claude(before: Option<&str>, path: &Path, id: &str, form: Option<&McpServerForm>) -> anyhow::Result<Option<String>> {
+fn render_claude(
+    before: Option<&str>,
+    path: &Path,
+    id: &str,
+    form: Option<&McpServerForm>,
+    paused: &mut Map<String, Value>,
+) -> anyhow::Result<Option<String>> {
     let mut root = parse_json_object(before.unwrap_or("{}"), path)?;
-    // Claude Code 没有「停用」：停用等同于移除。
-    let form = form.filter(|form| form.enabled);
     let changed = match form {
         None => {
+            paused.remove(id);
             let servers = root.get_mut("mcpServers").and_then(Value::as_object_mut);
             servers.is_some_and(|servers| servers.remove(id).is_some())
+        }
+        Some(form) if !form.enabled => {
+            // 停用必须由明确的开关操作发起。已停用的本机条目可以继续编辑。
+            ensure!(
+                root.get("mcpServers")
+                    .and_then(|servers| servers.get(id))
+                    .is_none(),
+                "Claude Code 不支持直接写入停用标记，请使用停用开关"
+            );
+            let entry = paused
+                .get_mut(id)
+                .and_then(Value::as_object_mut)
+                .context("Claude Code 无法导入停用的 MCP 服务器")?;
+            apply_claude_form(entry, form)?;
+            false
         }
         Some(form) => {
             let servers = root
@@ -347,8 +574,12 @@ fn render_claude(before: Option<&str>, path: &Path, id: &str, form: Option<&McpS
                 .or_insert_with(|| Value::Object(Map::new()))
                 .as_object_mut()
                 .with_context(|| format!("{} 的 mcpServers 不是对象，未修改", path.display()))?;
-            let mut entry = match servers.get(id) {
-                Some(value) => value.as_object().with_context(|| format!("{id} 不是对象，未修改"))?.clone(),
+            let previous = paused.remove(id);
+            let mut entry = match servers.get(id).or(previous.as_ref()) {
+                Some(value) => value
+                    .as_object()
+                    .with_context(|| format!("{id} 不是对象，未修改"))?
+                    .clone(),
                 None => Map::new(),
             };
             apply_claude_form(&mut entry, form)?;
@@ -361,7 +592,10 @@ fn render_claude(before: Option<&str>, path: &Path, id: &str, form: Option<&McpS
             }
         }
     };
-    Ok(changed.then(|| format!("{}\n", serde_json::to_string_pretty(&Value::Object(root)).unwrap_or_default())))
+    if !changed {
+        return Ok(None);
+    }
+    Ok(Some(format!("{}\n", serde_json::to_string_pretty(&root)?)))
 }
 
 /// 在已有条目上改写本工具管理的键；其余键（例如 oauth 之类）原样保留。
@@ -424,7 +658,8 @@ fn read_grok(text: &str, path: &Path) -> anyhow::Result<Vec<AgentMcpEntry>> {
             let key = if key == "headers" { "http_headers" } else { key };
             body.as_table_mut().insert(key, value.clone());
         }
-        let enabled = table.get("enabled").and_then(Item::as_bool).unwrap_or(true);
+        let enabled = table.get("enabled").and_then(Item::as_bool) != Some(false)
+            && table.get("disabled").and_then(Item::as_bool) != Some(true);
         entries.push(AgentMcpEntry { id: id.to_string(), toml_body: body.to_string(), enabled });
     }
     Ok(entries)
@@ -450,22 +685,24 @@ fn render_grok(before: Option<&str>, path: &Path, id: &str, form: Option<&McpSer
             let servers = doc["mcp_servers"]
                 .as_table_mut()
                 .with_context(|| format!("{} 的 mcp_servers 不是表，未修改", path.display()))?;
-            let previous = servers.get(id).map(|item| item.to_string());
             // 保留旧表里本工具不认识的键（例如 tool_timeouts），再用表单覆盖认识的键。
-            let mut merged = servers.get(id).and_then(Item::as_table).cloned().unwrap_or_default();
-            for key in ["command", "args", "env", "cwd", "url", "headers", "startup_timeout_sec", "enabled"] {
+            let mut merged = match servers.get(id) {
+                Some(item) => item.clone().into_table().map_err(|_| anyhow::anyhow!("{id} 不是表，未修改"))?,
+                None => Table::new(),
+            };
+            for key in ["command", "args", "env", "cwd", "url", "headers", "startup_timeout_sec", "enabled", "disabled"] {
                 merged.remove(key);
             }
             for (key, value) in next.iter() {
                 merged.insert(key, value.clone());
             }
             merged.set_implicit(false);
-            let changed = previous.as_deref() != Some(&Item::Table(merged.clone()).to_string());
             servers.insert(id, Item::Table(merged));
-            changed
+            true
         }
     };
-    Ok(changed.then(|| doc.to_string()))
+    // Item::Table 的显示结果不包含子表。比较完整文档，保留只修改工具限制的写入。
+    Ok(changed.then(|| doc.to_string()).filter(|rendered| before != Some(rendered.as_str())))
 }
 
 fn grok_table(form: &McpServerForm) -> anyhow::Result<Table> {
@@ -644,16 +881,163 @@ mod tests {
     }
 
     #[test]
-    fn claude_disabled_or_none_removes_entry_and_unchanged_write_is_noop() {
+    fn claude_disabled_import_cannot_remove_an_active_entry() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".claude.json");
         save_at(McpAgent::Claude, &path, "github", Some(STDIO)).unwrap();
-        assert!(save_at(McpAgent::Claude, &path, "github", Some(STDIO)).unwrap().is_none(), "内容没变就不写");
-        save_at(McpAgent::Claude, &path, "github", Some(&format!("enabled = false\n{STDIO}"))).unwrap();
-        assert!(load_at(McpAgent::Claude, &path).unwrap().entries.is_empty(), "停用即移除");
-        save_at(McpAgent::Claude, &path, "github", Some(STDIO)).unwrap();
+        assert!(
+            save_at(McpAgent::Claude, &path, "github", Some(STDIO))
+                .unwrap()
+                .is_none(),
+            "内容没变就不写"
+        );
+        let original = std::fs::read(&path).unwrap();
+        for flag in ["enabled = false", "disabled = true"] {
+            assert!(
+                save_at(
+                    McpAgent::Claude,
+                    &path,
+                    "github",
+                    Some(&format!("{flag}\ncommand = 'other'"))
+                )
+                .is_err()
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
         save_at(McpAgent::Claude, &path, "github", None).unwrap();
         assert!(load_at(McpAgent::Claude, &path).unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn claude_pause_keeps_single_server_and_restores_the_exact_native_object() {
+        let _guard = crate::paths::settings_path_test_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("claude.json");
+        let original = serde_json::json!({
+            "mcpServers": { "one": { "command": "claude", "args": ["--local"], "custom": {"mode": 3} } },
+            "unrelated": true
+        });
+        std::fs::write(&path, original.to_string()).unwrap();
+        set_enabled_at(McpAgent::Claude, &path, "one", false).unwrap();
+        let actual: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(actual["mcpServers"].get("one").is_none());
+        assert_eq!(actual["unrelated"], true);
+        let paused = load_at(McpAgent::Claude, &path).unwrap();
+        assert_eq!(paused.entries.len(), 1);
+        assert!(!paused.entries[0].enabled);
+        assert_eq!(
+            parse_mcp_toml_body(&paused.entries[0].toml_body)
+                .unwrap()
+                .command,
+            "claude"
+        );
+        assert!(
+            load_at(McpAgent::Claude, &dir.path().join("elsewhere.json"))
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(paused_claude_path(&path))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        set_enabled_at(McpAgent::Claude, &path, "one", true).unwrap();
+        let actual: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(actual, original);
+        assert!(read_paused_claude(&path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn paused_claude_entry_is_editable_deletable_and_cannot_replace_a_newer_entry() {
+        let _guard = crate::paths::settings_path_test_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("claude.json");
+        save_at(McpAgent::Claude, &path, "one", Some("command = 'local'")).unwrap();
+        set_enabled_at(McpAgent::Claude, &path, "one", false).unwrap();
+        save_at(
+            McpAgent::Claude,
+            &path,
+            "one",
+            Some("enabled = false\ncommand = 'changed'"),
+        )
+        .unwrap();
+        let entry = &load_at(McpAgent::Claude, &path).unwrap().entries[0];
+        assert!(!entry.enabled);
+        assert_eq!(
+            parse_mcp_toml_body(&entry.toml_body).unwrap().command,
+            "changed"
+        );
+        let external = r#"{"mcpServers":{"one":{"command":"external"}}}"#;
+        std::fs::write(&path, external).unwrap();
+        assert!(set_enabled_at(McpAgent::Claude, &path, "one", true).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+        set_enabled_at(McpAgent::Claude, &path, "one", false).unwrap();
+        save_at(McpAgent::Claude, &path, "one", None).unwrap();
+        assert!(load_at(McpAgent::Claude, &path).unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn toggling_grok_and_json_changes_only_the_native_root_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let grok = dir.path().join("grok.toml");
+        std::fs::write(&grok, "[mcp_servers.one]\ncommand = 'grok' # keep\n[mcp_servers.one.tools.search]\nenabled = false\n").unwrap();
+        for enabled in [false, true] {
+            set_enabled_at(McpAgent::Grok, &grok, "one", enabled).unwrap();
+            let text = std::fs::read_to_string(&grok).unwrap();
+            assert!(text.contains("# keep"));
+            let doc = text.parse::<DocumentMut>().unwrap();
+            assert_eq!(
+                doc["mcp_servers"]["one"]["enabled"].as_bool(),
+                Some(enabled)
+            );
+            assert_eq!(
+                doc["mcp_servers"]["one"]["tools"]["search"]["enabled"].as_bool(),
+                Some(false)
+            );
+        }
+        let agent = McpAgent::Json {
+            id: "cursor",
+            custom: false,
+            local_only: false,
+        };
+        let json = dir.path().join("cursor.json");
+        let original = serde_json::json!({"mcpServers": {"one": {"command": "cursor", "env": {"PORT": 8000}, "extra": 1}}});
+        std::fs::write(&json, original.to_string()).unwrap();
+        set_enabled_at(agent, &json, "one", false).unwrap();
+        assert!(!load_at(agent, &json).unwrap().entries[0].enabled);
+        set_enabled_at(agent, &json, "one", true).unwrap();
+        let actual: Value = serde_json::from_slice(&std::fs::read(&json).unwrap()).unwrap();
+        assert_eq!(actual, original);
+    }
+
+    #[test]
+    fn staged_grok_edit_detects_nested_only_changes_and_rejects_a_stale_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grok.toml");
+        let original = "command = 'demo'\n[tools.search]\nenabled = false\n";
+        save_at(McpAgent::Grok, &path, "demo", Some(original)).unwrap();
+        let mut stale = McpUpdate::read_at(McpAgent::Grok, &path).unwrap();
+        stale.set("another", Some("command = 'other'")).unwrap();
+        let updated = original.replace("false", "true");
+        save_at(McpAgent::Grok, &path, "demo", Some(&updated)).unwrap();
+        assert!(stale.commit().is_err());
+        let doc = std::fs::read_to_string(&path)
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        assert_eq!(
+            doc["mcp_servers"]["demo"]["tools"]["search"]["enabled"].as_bool(),
+            Some(true)
+        );
+        assert!(doc["mcp_servers"].get("another").is_none());
     }
 
     #[test]

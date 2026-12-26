@@ -40,7 +40,7 @@ import { Button } from "@/components/ui/button";
 import { Avatar, Switch, makeRun, type Run } from "./gateway-ui";
 import { useGatewayPayload } from "./hub-shared";
 import { publishGatewayPayload, refreshGateway } from "./gateway-store";
-import { importCandidates, isDirectProxy, type GatewayResult, type ProviderDraft } from "./gateway-model";
+import { importCandidates, isDirectProxy, parseMaxOutputTokens, providerRelayOptions, type GatewayResult, type ProviderDraft } from "./gateway-model";
 import { entriesForPage } from "./provider-owner";
 import { useShowOtherAgents } from "./ProviderOwner";
 import { Menu, MenuItem, PageHeader } from "./ManagementPages";
@@ -685,14 +685,9 @@ export function RelayScreen({
         customHeaders: (draft.customHeaders ?? [])
           .filter((row) => row.key.trim())
           .map((row) => ({ key: row.key.trim(), value: row.value })),
-        stripImageGenerationTool: draft.stripImageGenerationTool,
-        stripResponsesImageDetail: draft.stripResponsesImageDetail,
-        stripResponsesOutputEncryptedContent: draft.stripResponsesOutputEncryptedContent,
-        imageCompress: draft.imageCompress,
-        zstdRequestCompression: draft.zstdRequestCompression,
-        disableToolSearch: draft.disableToolSearch,
-        multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",
-        compactionModel: draft.compactionModel?.trim() || "",
+        ...providerRelayOptions(draft),
+        // 直连引用由 GatewayProvider.adopt_relay_windows 读取这个兼容字段。
+        anthropicMaxTokens: parseMaxOutputTokens(draft.maxOutputTokens ?? "") ?? 0,
       },
       { allowGenerateFiles: true },
     );

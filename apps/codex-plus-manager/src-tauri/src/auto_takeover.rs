@@ -7,12 +7,12 @@
 //!
 //! 判据全部在 `codex_plus_core::auto_takeover`，本模块只负责：
 //! **采集输入 → 调判据 → 执行动作 → 维护状态**。所有可能阻塞的操作（`ps`、
-//! osascript、launcher 启动）都不在探针线程里做决策等待。
+//! 进程退出、launcher 启动）都不在探针线程里做决策等待。
 //!
 //! 安全边界（每一条都对应一个实测出来的坑）：
 //! - 宽限期：`open` 返回到页面可注入之间有 2.5~3.4 秒空窗，没有宽限期会自杀式重启。
 //! - 串行化：复用管理器进程内的 `LAUNCH_IN_PROGRESS`，不与用户点「启动」抢跑。
-//! - 多开：`osascript quit` 按应用名发事件，会把用户正在用的多开实例一起退出。
+//! - 多开：跳过并行实例，退出前复核主进程代际。
 //! - 平台：macOS、Linux、Windows（`PLATFORM_SUPPORTED`）。
 
 use std::path::{Path, PathBuf};
@@ -614,7 +614,7 @@ fn default_debug_port() -> u16 {
 }
 
 /// 多开实例在跑：多开 worker 是管理器自己拉起的进程，清单落在 app state 下。
-/// 必须跳过——`osascript quit` 按应用名发事件，会把用户正在用的第二实例一起退出。
+/// 必须跳过，避免打断用户正在使用的第二实例。
 fn multi_instance_running() -> bool {
     let root = codex_plus_core::paths::default_app_state_dir().join("codex-multi");
     let Ok(entries) = std::fs::read_dir(&root) else {
@@ -949,7 +949,7 @@ fn persist_paused_instance(key: &InstanceKey) {
 fn load_paused_instance() -> Option<InstanceKey> {
     let bytes = std::fs::read(paused_instance_path()).ok()?;
     let value = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
-    Some(InstanceKey::new(
+    Some(InstanceKey::from_pause_record(
         u32::try_from(value.get("pid")?.as_u64()?).ok()?,
         value.get("lstart")?.as_str()?,
     ))

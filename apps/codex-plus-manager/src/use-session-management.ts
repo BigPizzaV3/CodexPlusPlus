@@ -154,10 +154,18 @@ export function useSessionManagement({ run, call, showResultNotice, setSettings,
 
   /** 删除后提示里的「撤销」：按删除结果里的 token 从备份恢复。 */
   const undoDeleteLocalSessions = async (token: string) => {
-    const result = await run(() => call<DeleteLocalSessionResult>("undo_delete_local_sessions", { token }));
-    if (!result) return;
-    showNotice(t("撤销删除"), result.message, result.status === "undone" ? "ok" : "failed");
-    await refreshLocalSessions(true, localSessions?.offset ?? 0);
+    let restored = false;
+    let message: string;
+    try {
+      const result = await call<DeleteLocalSessionResult>("undo_delete_local_sessions", { token });
+      restored = result.status === "undone" || result.status === "ok";
+      message = result.message;
+    } catch (error) {
+      message = stringifyError(error);
+    }
+    const refreshed = await refreshLocalSessions(true, localSessions?.offset ?? 0);
+    const error = refreshed && !isSuccessStatus(refreshed.status) ? refreshed.message : "";
+    showNotice(t("撤销删除"), error ? `${message}\n${error}` : message, restored && !error ? "ok" : "failed", restored ? undefined : undoDeleteAction(token));
   };
   const undoDeleteAction = (token: string | null | undefined): NoticeAction | undefined => {
     const normalized = token?.trim();
@@ -215,7 +223,9 @@ export function useSessionManagement({ run, call, showResultNotice, setSettings,
       const error = refreshed && !isSuccessStatus(refreshed.status) ? refreshed.message : "";
       showNotice(t("批量删除会话"), error ? `${result.message}\n${error}` : result.message, error ? "failed" : result.status, undoDeleteAction(result.undoToken));
     }
-    return true;
+    if (!result?.succeeded) return false;
+    if (result.succeeded === uniqueSessions.length) return true;
+    return result.results?.filter((item) => item.deleted).map((item) => item.sessionId) ?? false;
   };
 
   const archiveLocalSessions = async (sessions: LocalSession[], archived = true) => {
@@ -228,12 +238,13 @@ export function useSessionManagement({ run, call, showResultNotice, setSettings,
       { title: archived ? t("归档会话") : t("取消归档会话"), confirmText: archived ? t("归档") : t("取消归档") },
     );
     if (!confirmed) return false;
-    const result = await run(() => call<CommandResult<{ succeeded: number; failed: number }>>("archive_local_sessions", {
+    const result = await run(() => call<CommandResult<{ succeeded: number; failed: number; succeededIds: string[] }>>("archive_local_sessions", {
       request: { sessions: uniqueSessions, archived },
     }));
     if (result) showNotice(archived ? t("归档会话") : t("取消归档会话"), result.message, result.status);
     await refreshLocalSessions(true, localSessions?.offset ?? 0);
-    return true;
+    if (!result?.succeeded) return false;
+    return result.succeeded === uniqueSessions.length ? true : result.succeededIds ?? false;
   };
 
   return {

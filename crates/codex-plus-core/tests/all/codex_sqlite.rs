@@ -458,6 +458,7 @@ fn pending_migration_chains_consecutive_switches() {
     record_pending_thread_model_migration(&home, "model-a", "model-b").unwrap();
     record_pending_thread_model_migration(&home, "model-b", "model-a").unwrap();
     record_pending_thread_model_migration(&home, "model-a", "model-c").unwrap();
+    std::fs::write(home.join("config.toml"), "model = 'model-c'\n").unwrap();
 
     assert_eq!(apply_pending_thread_model_migration(&home, true).unwrap(), 2);
     let conn = Connection::open(&db_path).unwrap();
@@ -467,6 +468,48 @@ fn pending_migration_chains_consecutive_switches() {
             .unwrap();
         assert_eq!(model, "model-c", "thread {id}");
     }
+}
+
+#[test]
+fn stale_pending_migration_cannot_move_threads_after_a_rollback_or_manual_edit() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let conn = Connection::open(home.join("state_5.sqlite")).unwrap();
+    create_threads_table(&conn);
+    conn.execute(
+        "INSERT INTO threads (id, model, updated_at) VALUES ('one', 'model-a', 1000)",
+        [],
+    )
+    .unwrap();
+    for current in [None, Some("model = 'model-a'\n"), Some("model = 'manual'\n")] {
+        if let Some(config) = current {
+            std::fs::write(home.join("config.toml"), config).unwrap();
+        }
+        record_pending_thread_model_migration(home, "model-a", "model-b").unwrap();
+        assert_eq!(apply_pending_thread_model_migration(home, true).unwrap(), 0);
+        assert!(codex_plus_core::codex_sqlite::peek_pending_thread_model_migration_to(home).is_none());
+        let model: String = conn
+            .query_row("SELECT model FROM threads WHERE id = 'one'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(model, "model-a");
+    }
+}
+
+#[test]
+fn pending_migration_waits_for_a_readable_default_model() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let config = home.join("config.toml");
+    record_pending_thread_model_migration(home, "model-a", "model-b").unwrap();
+    std::fs::write(&config, "model = 'model-b'\n[broken\n").unwrap();
+    assert!(apply_pending_thread_model_migration(home, true).is_err());
+    assert_eq!(
+        codex_plus_core::codex_sqlite::peek_pending_thread_model_migration_to(home).as_deref(),
+        Some("model-b")
+    );
+    std::fs::write(&config, "model = 'model-b'\n").unwrap();
+    assert_eq!(apply_pending_thread_model_migration(home, true).unwrap(), 0);
+    assert!(codex_plus_core::codex_sqlite::peek_pending_thread_model_migration_to(home).is_none());
 }
 
 /// 新默认模型总会从「旧默认」集合里剔除：A→B→A→B 之后只剩 A→B。
@@ -485,4 +528,27 @@ fn pending_migration_drops_new_default_from_sources() {
     let pending: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(pending["to"], "model-b");
     assert_eq!(pending["from"], serde_json::json!(["model-a"]));
+}
+
+#[test]
+fn model_maintenance_writes_only_native_session_databases() {
+    let _guard = super::common::global_state_lock();
+    let fixture = tempfile::tempdir().unwrap();
+    let home = fixture.path();
+    std::fs::create_dir(home.join("sqlite")).unwrap();
+    let primary = home.join("state_5.sqlite");
+    let backup = home.join("sqlite/independent-backup.sqlite");
+    for path in [&primary, &backup] {
+        let db = Connection::open(path).unwrap();
+        create_threads_table(&db);
+        db.execute_batch("INSERT INTO threads(id, model, updated_at) VALUES
+            ('old','previous',1),('large','sample[1M]',2);").unwrap();
+    }
+    assert!(codex_plus_core::codex_sqlite::codex_session_db_paths_from_home(home).contains(&backup));
+    assert_eq!(backfill_thread_models_to_default(home, "previous", "new").unwrap(), 1);
+    assert_eq!(sanitize_historical_model_suffixes(home).unwrap().updated, 1);
+    let db = Connection::open(backup).unwrap();
+    let unchanged: i64 = db.query_row("SELECT count(*) FROM threads WHERE model IN ('previous','sample[1M]')",
+        [], |row| row.get(0)).unwrap();
+    assert_eq!(unchanged, 2);
 }

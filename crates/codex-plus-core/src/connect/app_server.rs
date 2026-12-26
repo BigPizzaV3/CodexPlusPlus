@@ -342,6 +342,14 @@ impl CodexAppServer {
         self.config = config.clone();
     }
 
+    pub(super) async fn model_catalog(&self) -> Value {
+        #[cfg(test)]
+        if let Some(catalog) = &self.test_catalog {
+            return catalog.clone();
+        }
+        crate::model_catalog::read_codex_model_catalog().await
+    }
+
     pub async fn api_request(&mut self, method: &str, params: Value) -> anyhow::Result<Value> {
         self.request(method, params, Duration::from_secs(3)).await
     }
@@ -827,13 +835,7 @@ impl CodexAppServer {
             if args.keys().any(|key| !["action","model","reasoningEffort"].contains(&key.as_str())) {
                 bail!("不支持的设置参数");
             }
-            #[cfg(test)]
-            let catalog = match &self.test_catalog {
-                Some(catalog) => catalog.clone(),
-                None => crate::model_catalog::read_codex_model_catalog().await,
-            };
-            #[cfg(not(test))]
-            let catalog = crate::model_catalog::read_codex_model_catalog().await;
+            let catalog = self.model_catalog().await;
             let mut next = channel.options_store.load()?;
             match args.get("action").and_then(Value::as_str) {
                 Some("set") => {
@@ -1455,6 +1457,39 @@ mod tests {
             let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
             let id = message["id"].clone();
             let params = &message["params"];
+            if mode.starts_with("cwd-") {
+                let root = std::env::var_os("CODEX_PLUS_SESSION_FIXTURE_ROOT").unwrap();
+                let selected = Path::new(&root).join("selected");
+                match message["method"].as_str() {
+                    Some("project/read") if mode == "cwd-new" => {
+                        assert_eq!(params["projectId"], "project-1");
+                        emit(json!({"id":id,"result":{"project":{"id":"project-1","roots":[{"path":selected}]}}}));
+                        continue;
+                    }
+                    Some("thread/read") if matches!(mode.as_str(), "cwd-legacy" | "cwd-mismatch") => {
+                        assert_eq!(params, &json!({"threadId":"original","includeTurns":false}));
+                        let thread = if mode == "cwd-mismatch" { "other" } else { "original" };
+                        emit(json!({"id":id,"result":{"thread":{"id":thread,"cwd":selected}}}));
+                        continue;
+                    }
+                    Some("config/read" | "permissionProfile/list" | "thread/start" | "thread/resume" | "turn/start") => {
+                        assert_eq!(params["cwd"], json!(selected));
+                        if message["method"] == "config/read" {
+                            emit(json!({"id":id,"result":{"config":{}}}));
+                            continue;
+                        }
+                        if message["method"] == "thread/start" || message["method"] == "thread/resume" {
+                            assert_eq!(message["method"] == "thread/start", mode == "cwd-new");
+                            assert_eq!(params["runtimeWorkspaceRoots"], json!([selected]));
+                        }
+                    }
+                    Some("thread/metadata/update") if mode == "cwd-new" => {
+                        emit(json!({"id":id,"result":{}}));
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             match message["method"].as_str() {
                 Some("initialize") => emit(json!({"id":id,"result":{}})),
                 Some("initialized") => {}
@@ -1996,6 +2031,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_turns_bind_the_project_directory_and_recover_legacy_threads() {
+        use super::super::{
+            WeixinConnectConfig, outbound::OutboundPolicy, process_weixin_message,
+            session_store::ConnectSessionStore, weixin::{WeixinClient, WeixinMessage},
+        };
+        use std::sync::atomic::AtomicBool;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        let root = tempfile::tempdir().unwrap();
+        let selected = root.path().join("selected");
+        std::fs::create_dir(&selected).unwrap();
+        let file = root.path().join("state.json");
+        let store = ConnectSessionStore::new(file.clone());
+        let api = MockServer::start().await;
+        Mock::given(path("/ilink/bot/sendmessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ret":0})))
+            .mount(&api)
+            .await;
+        let client = WeixinClient::new(&api.uri(), "fixture", "").unwrap();
+        let message: WeixinMessage = serde_json::from_value(json!({
+            "from_user_id":"peer", "context_token":"fixture"
+        })).unwrap();
+        let policy = OutboundPolicy::new(false, "peer", "");
+        let mut connection = WeixinConnectConfig {
+            account_id: format!("cwd-{}", root.path().file_name().unwrap().to_string_lossy()),
+            project_id: "project-1".into(),
+            ..Default::default()
+        };
+        for mode in ["cwd-new", "cwd-resume", "cwd-mismatch", "cwd-legacy", "cwd-missing"] {
+            if mode == "cwd-mismatch" {
+                // 已发布的旧记录没有工作目录。读到别的线程时保留原映射，下一次仍可重试。
+                std::fs::write(&file, br#"{"threadIds":{"peer":"original"}}"#).unwrap();
+            } else if mode == "cwd-missing" {
+                std::fs::rename(&selected, root.path().join("moved")).unwrap();
+            }
+            let mut state = store.load().unwrap();
+            let original = state.clone();
+            let mut server = fixture_server(root.path(), mode);
+            server.initialize().await.unwrap();
+            let config = server.config.clone();
+            let mut server = Some(server);
+            let result = process_weixin_message(
+                &client, &config, &mut server, &mut state, &message, "hello",
+                &AtomicBool::new(false), &policy, &connection, &store,
+            ).await;
+            server.as_mut().unwrap().close().await;
+            if matches!(mode, "cwd-mismatch" | "cwd-missing") {
+                let reason = result.unwrap_err().to_string();
+                assert!(reason.contains("/reset"), "{mode}: {reason}");
+                assert_eq!(store.load().unwrap(), original);
+                assert_eq!(state, original);
+                continue;
+            }
+            result.unwrap();
+            let saved = store.load().unwrap();
+            assert_eq!(saved.thread_ids["peer"], "original");
+            assert_eq!(saved.thread_work_dirs["original"], selected);
+            // 后续连接默认项目与显式工作目录都变了，已有线程仍应使用原目录。
+            connection.project_id = "other".into();
+            connection.work_dir = root.path().display().to_string();
+        }
+        assert_eq!(api.received_requests().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
     async fn selected_project_read_failure_preserves_contact_mapping() {
         use std::sync::atomic::AtomicBool;
 
@@ -2037,9 +2137,13 @@ mod tests {
             "new project message",
             &AtomicBool::new(false),
             &policy,
-            &account,
-            "selected",
-            true,
+            &super::super::WeixinConnectConfig {
+                account_id: account,
+                project_id: "selected".into(),
+                work_dir: root.path().display().to_string(),
+                ..Default::default()
+            },
+            &store,
         )
         .await;
         server.as_mut().unwrap().close().await;

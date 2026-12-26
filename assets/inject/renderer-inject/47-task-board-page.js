@@ -46,6 +46,9 @@
     pointerDown: false,
     renderPending: false,
     lastWrite: null,
+    lastWriteId: null,
+    fieldInputs: new WeakMap(),
+    drafts: new Map(),
     revealId: null,
     picker: null,
     navigation: 0,
@@ -234,8 +237,10 @@
         !n.closest('[inert],[aria-hidden=true],[data-app-shell-active-page=false],[data-codex-inactive-chat-pane],.codex-plus-task-page'));
     }
     const state = codexPlusTaskBoardState;
+    const write = state.lastWrite;
+    const changed = () => write !== state.lastWrite || codexPlusTaskUnsaved(task.id);
     const draft = await codexPlusTaskRequest("prepareDraft", { id: task.id });
-    if (!page.isConnected || state.selectedId !== task.id) return;
+    if (!page.isConnected || state.selectedId !== task.id || changed()) return;
     const before = codexPlusTaskRunsFor(task.id).map(run => run.threadId);
     const navigation = { codexAppMode: "codex", prefillComposerMode: "local", focusComposerNonce: Date.now() };
     if (draft.project) {
@@ -254,7 +259,7 @@
     let inserted = false;
     for (let attempt = 0; attempt < 60; attempt++) {
       await new Promise(resolve => setTimeout(resolve, 70));
-      if (document.querySelector(".codex-plus-task-page") && !page.isConnected) return;
+      if (changed() || (document.querySelector(".codex-plus-task-page") && !page.isConnected)) return;
       if (native && draft.project && attempt === 1) route();
       if (attempt < (draft.project ? 4 : 2)) continue;
       const editor = homeEditor();
@@ -451,7 +456,8 @@
       try { state.data = await codexPlusTaskRequest("list"); } catch {}
       return null;
     } finally {
-      renderCodexPlusTaskBoard();
+      // update 还要推进对应字段的保存基线，完成后统一重画。
+      if (action !== "update") renderCodexPlusTaskBoard();
     }
   }
 
@@ -572,7 +578,7 @@
         <button type="button" class="codex-plus-task-icon-button" data-codex-task-action="closeDetail" title="取消选中（Esc）" aria-label="取消选中（Esc）">${codexPlusTaskIcons.close}</button>
       </header>
       <div class="codex-plus-task-detail-body">
-        <textarea class="codex-plus-task-title-input" data-codex-task-field="title" rows="1" aria-label="标题" placeholder="标题">${escapeHtml(task.title)}</textarea>
+        <textarea class="codex-plus-task-title-input" data-codex-task-field="title" rows="1" aria-label="标题" placeholder="标题"></textarea>
         <div class="codex-plus-task-props">
           <span class="codex-plus-task-prop-label">状态</span>
           <div class="codex-plus-task-prop-value">
@@ -595,8 +601,18 @@
         ${codexPlusTaskStartSection(task, runs)}
         ${codexPlusTaskRunList(runs, task)}
         <div class="codex-plus-task-section-head"><label for="codex-plus-task-body">描述</label>${checklist.total ? `<span title="正文里的 - [ ] 清单">清单 ${checklist.done}/${checklist.total}</span>` : ""}</div>
-        <textarea id="codex-plus-task-body" class="codex-plus-task-body-input" data-codex-task-field="body" placeholder="要做什么、为什么、做到什么程度算完。支持 Markdown，- [ ] 写清单。">${escapeHtml(task.body)}</textarea>
+        <textarea id="codex-plus-task-body" class="codex-plus-task-body-input" data-codex-task-field="body" placeholder="要做什么、为什么、做到什么程度算完。支持 Markdown，- [ ] 写清单。"></textarea>
       </div>`;
+    // 输入框显示的原文可能早于轮询得到的 task。基线跟着输入框走，失败草稿跟着任务走。
+    for (const input of aside.querySelectorAll("[data-codex-task-field]")) {
+      const field = input.dataset.codexTaskField;
+      const key = `${task.id}:${field}`;
+      const draft = state.drafts.get(key) || {
+        key, id: task.id, field, base: task[field], value: task[field], dirty: false, revision: 0, pending: 0, error: "",
+      };
+      input.value = draft.value;
+      state.fieldInputs.set(input, draft);
+    }
   }
 
   /** 详情里的状态菜单：每项一个状态，带说明；当前状态高亮。 */
@@ -696,9 +712,29 @@
   function renderCodexPlusTaskBanner() {
     const banner = document.querySelector("[data-codex-task-banner]");
     if (!banner) return;
-    const error = codexPlusTaskBoardState.error;
-    banner.hidden = !error;
-    banner.textContent = error;
+    const state = codexPlusTaskBoardState;
+    const failed = [...state.drafts.values()].find(draft => draft.id === state.selectedId && draft.error);
+    const oversized = state.data?.oversizedFiles || [];
+    banner.hidden = !failed && !state.error && !oversized.length;
+    banner.textContent = failed?.error || state.error;
+    const actionButton = (action, label) => {
+      const button = markCodexPlusExtensionNode(document.createElement("button"), "builtin-task-board");
+      button.type = "button";
+      button.className = "codex-plus-task-plain-button";
+      button.dataset.codexTaskAction = action;
+      button.textContent = label;
+      return button;
+    };
+    if (failed) {
+      const retry = actionButton("retryEdit", "处理草稿");
+      retry.dataset.draft = failed.key;
+      banner.append(" ", retry);
+    }
+    if (oversized.length) {
+      const copy = actionButton("copyOversizedPaths", "复制文件路径");
+      copy.title = oversized.join("\n");
+      banner.append(` ${oversized.length} 个任务文件超过 1 MiB，请在编辑器中缩短后刷新。 `, copy);
+    }
   }
 
   /** 详情里有输入框正在编辑时不重画详情，免得打断输入；失焦保存后会再画。 */
@@ -723,14 +759,42 @@
   // ---------- 操作 ----------
 
   /** 先在本地改掉再写文件：拖任务改状态时不用等写完才挪过去。 */
-  function codexPlusTaskUpdate(id, patch) {
+  function codexPlusTaskUpdate(id, patch, draft = null) {
+    const state = codexPlusTaskBoardState;
     const task = codexPlusTasks().find((item) => item.id === id);
     if (!task) return;
-    Object.assign(task, patch);
-    if (patch.status) task.statusAt = Date.now();
-    renderCodexPlusTaskBoard();
-    // 记下最近一次写入：「在 Codex 中开始」要等它写完，新对话里才是刚改的标题和正文。
-    codexPlusTaskBoardState.lastWrite = codexPlusTaskRun("update", { id, patch });
+    const revision = draft?.revision;
+    if (draft) {
+      draft.pending++;
+    } else {
+      Object.assign(task, patch);
+      if (patch.status) task.statusAt = Date.now();
+      renderCodexPlusTaskBoard();
+    }
+    // 串行提交，后一笔在前一笔成功后才取基线。失败的草稿不会被其它字段的响应清掉。
+    state.lastWriteId = id;
+    const write = Promise.resolve(state.lastWrite).then(async () => {
+      if (draft) patch[draft.field === "title" ? "expectedTitle" : "expectedBody"] = draft.base;
+      const data = await codexPlusTaskRun("update", { id, patch });
+      if (draft) {
+        draft.pending--;
+        const saved = data?.tasks?.find(item => item.id === id);
+        if (saved) {
+          draft.base = data.savedFields?.[draft.field] ?? patch[draft.field];
+          draft.error = "";
+          if (revision === draft.revision) {
+            draft.value = draft.base;
+            state.drafts.delete(draft.key);
+          }
+        } else {
+          draft.error = state.error || "任务保存失败，已保留草稿";
+        }
+      }
+      if (state.lastWrite === write) state.lastWriteId = null;
+      renderCodexPlusTaskBoard();
+      return Boolean(data);
+    });
+    state.lastWrite = write;
   }
 
   async function codexPlusTaskCreate(input, openAfter) {
@@ -755,19 +819,72 @@
     }
   }
 
+  function codexPlusTaskUnsaved(id) {
+    return [...codexPlusTaskBoardState.drafts.values()].some(draft => draft.id === id);
+  }
+
+  function codexPlusTaskEditField(input) {
+    const state = codexPlusTaskBoardState;
+    const draft = state.fieldInputs.get(input);
+    if (!draft) return;
+    draft.value = input.value;
+    draft.dirty = true;
+    draft.revision++;
+    state.drafts.set(draft.key, draft);
+  }
+
   function codexPlusTaskCommitField(input) {
-    const id = codexPlusTaskBoardState.selectedId;
-    const task = codexPlusTasks().find((item) => item.id === id);
-    const field = input.getAttribute("data-codex-task-field");
-    if (!task || !field) return;
-    const value = input.value;
-    if (field === "title") {
-      const title = value.trim();
-      if (!title) { input.value = task.title; return; }
-      if (title !== task.title) codexPlusTaskUpdate(id, { title });
-    } else if (field === "body") {
-      if (value.trimEnd() !== task.body) codexPlusTaskUpdate(id, { body: value });
+    const state = codexPlusTaskBoardState;
+    const draft = state.fieldInputs.get(input);
+    if (!draft) return;
+    const { id, field } = draft;
+    const task = codexPlusTasks().find(item => item.id === id);
+    if (!task) return;
+    if (!draft.dirty) {
+      if (!state.drafts.has(draft.key)) input.value = draft.value = draft.base = task[field];
+      return;
     }
+    draft.dirty = false;
+    const value = field === "title" ? draft.value.trim() : draft.value.trimEnd();
+    if (!draft.pending && (value === draft.base || (field === "title" && !value))) {
+      state.drafts.delete(draft.key);
+      input.value = draft.value = draft.base = task[field];
+      if (draft.error) {
+        state.error = draft.error = "";
+        renderCodexPlusTaskBanner();
+      }
+      return;
+    }
+    codexPlusTaskUpdate(id, { [field]: value }, draft);
+  }
+
+  async function codexPlusTaskRetryEdit(key) {
+    const state = codexPlusTaskBoardState;
+    const draft = state.drafts.get(key);
+    if (!draft?.error || draft.pending || draft.dirty) return;
+    const task = codexPlusTasks().find(item => item.id === draft.id);
+    if (!task) return;
+    const disk = task[draft.field];
+    if (draft.base !== disk) {
+      const revision = draft.revision;
+      const answer = await codexPlusAsk({
+        title: `T-${task.id} 的${draft.field === "title" ? "标题" : "正文"}已在其他窗口修改`,
+        message: "输入框中保留了你的草稿。可以复制草稿后取消，或选择要保留的版本。",
+        input: { multiline: true, default: draft.value },
+        options: [{ value: "file", label: "使用文件内容" }, { value: "save", label: "保存我的修改" }],
+      });
+      if (!answer || revision !== draft.revision || state.drafts.get(key) !== draft || state.selectedId !== draft.id) return;
+      if (answer.value === "file") {
+        state.drafts.delete(key);
+        state.error = "";
+        renderCodexPlusTaskBoard();
+        return;
+      }
+      draft.base = disk;
+      draft.value = answer.text;
+      draft.revision++;
+    }
+    codexPlusTaskUpdate(draft.id, { [draft.field]: draft.value }, draft);
   }
 
   function codexPlusTaskSelect(id) {
@@ -844,6 +961,17 @@
     const button = target?.closest("[data-codex-task-action]");
     if (!button) return;
     switch (button.getAttribute("data-codex-task-action")) {
+      case "retryEdit":
+        await codexPlusTaskRetryEdit(button.dataset.draft);
+        return;
+      case "copyOversizedPaths":
+        try {
+          await navigator.clipboard.writeText(button.title);
+          showToast("已复制文件路径");
+        } catch {
+          showToast(button.title, { type: "warn" });
+        }
+        return;
       case "reload":
         await codexPlusTaskRun("list");
         return;
@@ -908,8 +1036,15 @@
         state.starting = true;
         button.disabled = true;
         try {
-          await state.lastWrite;
-          if (page.isConnected && task.id === state.selectedId) await codexPlusTaskStartHere(task, page);
+          const pending = state.lastWrite;
+          const pendingId = state.lastWriteId;
+          const saved = await pending;
+          if (!page.isConnected || task.id !== state.selectedId || pending !== state.lastWrite) return;
+          if ((pendingId === task.id && !saved) || codexPlusTaskUnsaved(task.id)) {
+            showToast(state.error || "请先处理未保存的任务修改", { type: "warn" });
+            return;
+          }
+          await codexPlusTaskStartHere(task, page);
         } catch (error) {
           showToast(error.message || "创建任务草稿失败", { type: "warn" });
         } finally {
@@ -926,7 +1061,10 @@
           message: "任务文件会被删掉，编号不会再用。不想做了可以改成「已取消」，记录会保留。",
           options: [{ value: "delete", label: "删除" }],
         });
-        if (answer && await codexPlusTaskRun("delete", { id: task.id })) codexPlusTaskSelect(null);
+        if (answer && await codexPlusTaskRun("delete", { id: task.id })) {
+          for (const [key, draft] of state.drafts) if (draft.id === task.id) state.drafts.delete(key);
+          codexPlusTaskSelect(null);
+        }
         return;
       }
       default:
@@ -1076,10 +1214,12 @@
     try {
       if (previous?.tasks?.every(task => ["done", "cancelled", "blocked"].includes(task.status))) {
         const files = await codexPlusTaskRequest("taskFiles");
-        if (stale() || JSON.stringify(files.tasks) === JSON.stringify(previous.tasks)) return;
+        if (stale() || (JSON.stringify(files.tasks) === JSON.stringify(previous.tasks)
+          && JSON.stringify(files.oversizedFiles) === JSON.stringify(previous.oversizedFiles))) return;
       }
       const data = await codexPlusTaskRequest("list");
-      if (stale() || JSON.stringify([data.tasks, data.runs]) === JSON.stringify([previous?.tasks, previous?.runs])) return;
+      if (stale() || (JSON.stringify([data.tasks, data.runs]) === JSON.stringify([previous?.tasks, previous?.runs])
+        && JSON.stringify(data.oversizedFiles) === JSON.stringify(previous?.oversizedFiles))) return;
       state.data = data;
       state.error = "";
       renderCodexPlusTaskBoard();
@@ -1129,7 +1269,9 @@
       if (event.target instanceof Element && event.target.matches("[data-codex-task-field]")) codexPlusTaskCommitField(event.target);
     });
     overlay.addEventListener("input", (event) => {
-      if (!(event.target instanceof Element) || !event.target.matches("[data-codex-task-search]")) return;
+      if (!(event.target instanceof Element)) return;
+      if (event.target.matches("[data-codex-task-field]")) return codexPlusTaskEditField(event.target);
+      if (!event.target.matches("[data-codex-task-search]")) return;
       state.query = event.target.value;
       state.showAll = false;
       renderCodexPlusTaskMain();

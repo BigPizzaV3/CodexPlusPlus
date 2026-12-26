@@ -492,7 +492,9 @@ impl ExecSseAdapter {
             .pointer("/response/status")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if status != "completed" {
+        if status != "completed"
+            || crate::gateway::chat_outbound::response_failure(&event["response"]).is_some()
+        {
             output.extend_from_slice(
                 &self.fail_with_message("upstream Responses response was not completed"),
             );
@@ -1213,6 +1215,20 @@ mod tests {
                 .contains("response.failed")
         );
         assert!(adapter.is_complete());
+        assert!(!adapter.succeeded());
+    }
+
+    #[test]
+    fn completed_envelope_with_error_cannot_release_exec_output() {
+        let mut event = completed("a", r#"{"input":"ignored"}"#);
+        event["response"]["error"] = json!({"message":"denied"});
+        let mut adapter = ExecSseAdapter::new();
+        let output = adapter
+            .push_bytes(&frame("response.completed", event))
+            .unwrap();
+        let parsed = events(&output);
+        assert_eq!(parsed[0]["type"], "response.failed");
+        assert_eq!(parsed[0]["response"]["output"], json!([]));
         assert!(!adapter.succeeded());
     }
 

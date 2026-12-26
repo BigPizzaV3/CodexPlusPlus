@@ -297,3 +297,60 @@ fn prune_installed_installers_removes_versions_not_newer_than_current() {
     assert!(codex_plus_core::update::prune_installed_installers(&dir.path().join("missing"), "2.6.7").is_empty());
     assert!(codex_plus_core::update::prune_installed_installers(dir.path(), "dev").is_empty());
 }
+
+#[test]
+fn prune_installed_installers_compares_full_versions_and_keeps_uncertain_names() {
+    use codex_plus_core::update::prune_installed_installers;
+
+    let dir = tempfile::tempdir().unwrap();
+    let removed = [
+        "CodexPlusPlus-2.10.0-beta.1-windows-arm64-setup.exe",
+        "CodexPlusPlus-2.10.0-beta.2-linux-x86_64.pkg.tar.zst",
+        "CodexPlusPlus_v2.10.0-beta.2_x64.dmg",
+        "CodexPlusPlus-2.9.9-macos-universal.dmg",
+        "CodexPlusPlus_2.9.9-setup.exe",
+        "CodexPlusPlus-2.9.9-x86_64.AppImage",
+    ];
+    let kept = [
+        "CodexPlusPlus-2.10.0-beta.10-macos-universal.dmg",
+        "CodexPlusPlus-2.10.0-rc.1-windows-x64-setup.exe",
+        "CodexPlusPlus-2.10.0-linux-amd64.deb",
+        "CodexPlusPlus-2.10.1-macos-universal.dmg",
+        "CodexPlusPlus-2.10.0-beta-2-linux-x86_64.rpm",
+        "CodexPlusPlus-2.9.1-beta..1-macos-universal.dmg",
+        "CodexPlusPlus-2.9.1.2-macos-universal.dmg",
+        "CodexPlusPlus-2.9.1-unknown-variant.dmg",
+        "CodexPlusPlus-2.9.1-macos-universal.extra.dmg",
+        "CodexPlusPlus-2.9.1-windows-unknown-setup.exe",
+        "OtherApp-2.9.1-macos-universal.dmg",
+    ];
+    for name in removed.iter().chain(&kept) {
+        std::fs::write(dir.path().join(name), b"x").unwrap();
+        std::fs::write(dir.path().join(format!("{name}.complete")), b"1").unwrap();
+    }
+
+    assert!(prune_installed_installers(dir.path(), "2.10.0-").is_empty());
+    let pruned = prune_installed_installers(dir.path(), "v2.10.0-beta.2");
+    assert_eq!(pruned.len(), removed.len());
+    for name in removed.iter().chain(&kept) {
+        let keep = kept.contains(name);
+        assert_eq!(dir.path().join(name).exists(), keep, "{name}");
+        assert_eq!(
+            dir.path().join(format!("{name}.complete")).exists(),
+            keep,
+            "{name}"
+        );
+    }
+    let pruned = prune_installed_installers(dir.path(), "2.10.0-beta-2");
+    assert!(
+        pruned.contains(
+            &dir.path()
+                .join("CodexPlusPlus-2.10.0-beta-2-linux-x86_64.rpm")
+        )
+    );
+    assert!(
+        dir.path()
+            .join("CodexPlusPlus-2.10.0-linux-amd64.deb")
+            .exists()
+    );
+}

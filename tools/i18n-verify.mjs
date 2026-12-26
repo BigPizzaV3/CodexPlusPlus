@@ -1,6 +1,7 @@
 // Verifies the dictionaries cover the keys actually referenced by t("…") /
 // tf("…") calls in the frontend source:
-//   - English (src/i18n-en.ts): exact match — no missing keys, no stale extras.
+//   - English (src/i18n-en.ts): check plain-string fallbacks just like translatePlain,
+//     while still reporting stale entries in EN_PLAIN and EN_TEMPLATE.
 //   - Traditional Chinese (src/i18n-zh-tw.ts): subset — every referenced key
 //     must convert (the generator unions EN dictionary keys with call sites,
 //     so extras beyond the scanned set are expected and not stale).
@@ -13,10 +14,14 @@
 
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { appRoot, collectUsedKeys, readRecordEntries } from "./i18n-scan.mjs";
+import { appRoot, backendLiteralCandidates, collectInjectReferences, collectUsedKeys, dictionaryIssues, readRecordEntries } from "./i18n-scan.mjs";
 
 // ── Collect the keys referenced by t()/tf() across the source. ──────────────
-const { usedPlain, usedTemplate } = collectUsedKeys();
+const { usedPlain, usedTemplate, unresolvedArguments } = collectUsedKeys();
+if (unresolvedArguments.length) {
+  console.log(`UNRESOLVED dynamic arguments, check the source locations (${unresolvedArguments.length}):`);
+  for (const location of unresolvedArguments) console.log(`    ${location}`);
+}
 
 // ── Read the dictionary keys out of i18n-en.ts. ─────────────────────────────
 const dictSource = readFileSync(path.join(appRoot, "src", "i18n-en.ts"), "utf8");
@@ -25,26 +30,38 @@ function recordKeys(varName) {
   return new Set(readRecordEntries(dictSource, varName).map(([key]) => key));
 }
 
-let ok = true;
+let missingCount = 0;
+let staleCount = 0;
 
-function check(label, usedSet, dictSet) {
-  const missing = [...usedSet].filter((k) => !dictSet.has(k));
-  const extra = [...dictSet].filter((k) => !usedSet.has(k));
+function check(label, usedSet, dictSet, fallback, candidates) {
+  const { missing, stale, unresolved } = dictionaryIssues(usedSet, dictSet, fallback, candidates);
   console.log(`${label}: ${usedSet.size} referenced, ${dictSet.size} translated`);
   if (missing.length) {
-    ok = false;
+    missingCount += missing.length;
     console.log(`  MISSING from dictionary (${missing.length}):`);
     for (const k of missing) console.log(`    ${JSON.stringify(k)}`);
   }
-  if (extra.length) {
-    ok = false;
-    console.log(`  STALE in dictionary (${extra.length}):`);
-    for (const k of extra) console.log(`    ${JSON.stringify(k)}`);
+  if (unresolved.length) {
+    console.log(`  UNRESOLVED backend literals, check dynamic use (${unresolved.length}):`);
+    for (const k of unresolved) console.log(`    ${JSON.stringify(k)}`);
+  }
+  if (stale.length) {
+    staleCount += stale.length;
+    console.log(`  STALE in dictionary (${stale.length}):`);
+    for (const k of stale) console.log(`    ${JSON.stringify(k)}`);
   }
 }
 
-check("plain", usedPlain, recordKeys("EN_PLAIN"));
-check("template", usedTemplate, recordKeys("EN_TEMPLATE"));
+const plainFallback = new Set([...recordKeys("EN_BACKEND"), ...recordKeys("EN_APPENDED")]);
+const enPlain = recordKeys("EN_PLAIN");
+const enTemplates = recordKeys("EN_TEMPLATE");
+// 注入页只从管理器收录分片里实际引用的键。专属词典和未翻译的内部字符串由注入页独立维护。
+for (const key of collectInjectReferences()) {
+  if (enPlain.has(key)) usedPlain.add(key);
+  if (enTemplates.has(key)) usedTemplate.add(key);
+}
+check("plain", usedPlain, enPlain, plainFallback, backendLiteralCandidates());
+check("template", usedTemplate, enTemplates);
 
 // ── Traditional Chinese coverage (subset check). ────────────────────────────
 const twSource = readFileSync(path.join(appRoot, "src", "i18n-zh-tw.ts"), "utf8");
@@ -55,7 +72,7 @@ function checkCovered(label, usedSet, dictSet) {
   const missing = [...usedSet].filter((k) => !dictSet.has(k));
   console.log(`${label}: ${usedSet.size} referenced, ${dictSet.size} translated`);
   if (missing.length) {
-    ok = false;
+    missingCount += missing.length;
     console.log(`  MISSING from dictionary (${missing.length}):`);
     for (const k of missing) console.log(`    ${JSON.stringify(k)}`);
   }
@@ -64,8 +81,8 @@ function checkCovered(label, usedSet, dictSet) {
 checkCovered("plain (zh-TW)", usedPlain, twPlain);
 checkCovered("template (zh-TW)", usedTemplate, twTemplate);
 
-if (!ok) {
-  console.error("\nDictionary does not match t()/tf() usage in source.");
+if (missingCount || staleCount) {
+  console.error(`\nDictionary check found ${missingCount} missing and ${staleCount} stale entries.`);
   process.exit(1);
 }
-console.log("\nDictionary matches every t()/tf() call site exactly.");
+console.log("\nDictionary covers all statically resolved t()/tf() keys.");

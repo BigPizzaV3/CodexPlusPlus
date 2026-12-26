@@ -13,12 +13,15 @@ import {
   webSearchSettingsValidationMessage,
 } from "./app-shared";
 import { webSearchSettingsIssue } from "./web-search-settings";
-import { t } from "@/i18n";
+import { t, tf } from "@/i18n";
+import { appConfirm } from "./app-dialog";
 import { invoke } from "@tauri-apps/api/core";
-import { mergeRotatedAuthContents, rebaseSettingsEdits } from "./settings-rebase";
-import { backendSettingsEqual, type DesktopCodexCliResult } from "./app-support";
+import { rebaseSettingsReceipt } from "./settings-rebase";
+import type { DesktopCodexCliResult } from "./app-support";
 import { open, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type { AppCore } from "./app-core";
+
+export type AcceptSavedSettings = (result: SettingsResult, before: BackendSettings) => BackendSettings;
 
 export type SettingsActionsDeps = Pick<AppCore, "run" | "call" | "setSettings" | "setSettingsForm" | "showNotice" | "settingsForm" | "settings" | "showResultNotice" | "route"> & {
   setLaunchForm: Dispatch<SetStateAction<{ appPath: string; debugPort: string; helperPort: string; }>>;
@@ -41,6 +44,17 @@ export function useSettingsActions({
   settingsRef,
   route,
 }: SettingsActionsDeps) {
+  // 只叠加请求发出后产生的编辑，避免把服务端已更新的凭据和其他字段换回旧值。
+  const acceptSavedSettings: AcceptSavedSettings = (result, before) => {
+    const saved = normalizeSettings(result.settings);
+    const observed = settingsRef.current?.settings;
+    const submitted = normalizeSettings(before);
+    const intermediate = observed && normalizeSettings(observed);
+    setSettings(result);
+    setSettingsForm((current) => rebaseSettingsReceipt(normalizeSettings(current), submitted, saved, intermediate));
+    return saved;
+  };
+
   const saveSettings = async () => {
     const next = normalizeSettings(settingsForm);
     const webSearchIssue = webSearchSettingsValidationMessage(webSearchSettingsIssue(next.webSearch));
@@ -51,8 +65,7 @@ export function useSettingsActions({
     const result = await run(() => call<SettingsResult>("save_settings", { settings: next }));
     if (result) {
       if (isSuccessStatus(result.status)) {
-        setSettings(result);
-        setSettingsForm(normalizeSettings(result.settings));
+        acceptSavedSettings(result, settingsForm);
       }
       showNotice(t("设置保存"), route === "weixin" && result.status === "ok"
         ? t("已保存，下一条微信消息生效。")
@@ -69,9 +82,7 @@ export function useSettingsActions({
     }
     const result = await run(() => call<SettingsResult>("save_settings", { settings: normalized }));
     if (result && isSuccessStatus(result.status)) {
-      const saved = normalizeSettings(result.settings);
-      setSettings(result);
-      setSettingsForm(saved);
+      const saved = acceptSavedSettings(result, settingsForm);
       if (!silent) showNotice(t("设置保存"), result.message, result.status);
       return saved;
     }
@@ -81,6 +92,7 @@ export function useSettingsActions({
   };
 
   const saveCommonTemplate = async (original: string, contents: string) => {
+    const before = settingsRef.current?.settings;
     const current = await run(() => invoke<BackendSettings>("read_relay_common_config", { draft: contents }));
     if (!current) return null;
     if ((current.relayCommonConfigContents ?? "") !== original) {
@@ -88,7 +100,7 @@ export function useSettingsActions({
       return null;
     }
     // 模板草稿不能用全局保存的自动重试覆盖刚被外部修改的模板。
-    const result = await run(() => invoke<SettingsResult>("save_settings", {
+    const result = await run(() => call<SettingsResult>("save_settings", {
       settings: { ...current, relayCommonConfigContents: contents },
       expectedRevision: current.revision,
     }));
@@ -97,11 +109,11 @@ export function useSettingsActions({
       return null;
     }
     const saved = normalizeSettings(result.settings);
-    const previous = normalizeSettings(settingsRef.current?.settings ?? current);
+    const previous = normalizeSettings(before ?? current);
+    const observed = settingsRef.current?.settings;
     setSettings(result);
     setSettingsForm(form => {
-      if (form.revision !== previous.revision) return form;
-      const merged = mergeRotatedAuthContents(rebaseSettingsEdits(form, previous, saved), previous, saved);
+      const merged = rebaseSettingsReceipt(normalizeSettings(form), previous, saved, observed && normalizeSettings(observed));
       return { ...merged, relayCommonConfigContents: saved.relayCommonConfigContents };
     });
     showNotice(t("通用配置文件"), t("已保存。请重新应用使用通用配置的供应商。"), "ok");
@@ -110,8 +122,7 @@ export function useSettingsActions({
 
   /// 自动保存：不弹成功提示；校验不过就不保存，把原因交给页面显示，避免输入到一半就弹窗。
   ///
-  /// 保存期间用户又改了表单时，保留新草稿、只同步版本号（否则下一次保存会撞版本冲突），
-  /// 草稿仍是「有修改」，由页面下一轮再存。
+  /// 保存期间产生的编辑保留在草稿里，由页面下一轮提交。
   const autoSaveSettings = async (snapshot: BackendSettings): Promise<AutoSaveOutcome> => {
     const normalized = normalizeSettings(snapshot);
     const webSearchIssue = webSearchSettingsValidationMessage(webSearchSettingsIssue(normalized.webSearch));
@@ -119,9 +130,7 @@ export function useSettingsActions({
     try {
       const result = await call<SettingsResult>("save_settings", { settings: normalized });
       if (!isSuccessStatus(result.status)) return { status: "failed", message: result.message };
-      const saved = normalizeSettings(result.settings);
-      setSettings(result);
-      setSettingsForm((current) => (backendSettingsEqual(current, snapshot) ? saved : { ...current, revision: saved.revision }));
+      acceptSavedSettings(result, snapshot);
       return { status: "saved" };
     } catch (error) {
       return { status: "failed", message: stringifyError(error) };
@@ -180,9 +189,23 @@ export function useSettingsActions({
         if (result) showNotice(t("导入 Codex++ 配置"), result.message, result.status);
         return;
       }
-      setSettings(settings ?? result);
-      setSettingsForm({ ...normalizeSettings(result.settings), importPreviewRevision: result.settings.revision });
-      showNotice(t("导入 Codex++ 配置"), result.message, "ok");
+      const preview = normalizeSettings(result.settings);
+      const confirmed = await appConfirm(
+        tf("将用备份中的 {0} 个供应商替换当前的 {1} 个供应商，并覆盖连接凭据、公共配置、分组规则、应用偏好和未保存的设置。本机自动清理策略将保留。", [
+          preview.relayProfiles.length, settings?.settings.relayProfiles.length ?? 0,
+        ]),
+        { title: t("导入 Codex++ 配置"), confirmText: t("确认导入"), danger: true },
+      );
+      if (!confirmed) return;
+      const saved = await run(() => call<SettingsResult>("save_imported_settings", {
+        settings: preview,
+        expectedRevision: result.revision,
+      }));
+      if (!saved) return;
+      if (isSuccessStatus(saved.status)) {
+        acceptSavedSettings(saved, settingsForm);
+      }
+      showNotice(t("导入 Codex++ 配置"), saved.message, saved.status);
     } catch (error) {
       showNotice(t("导入 Codex++ 配置"), stringifyError(error), "failed");
     }
@@ -222,18 +245,22 @@ export function useSettingsActions({
 
   const saveCodexAppPath = async (appPath: string) => {
     const next = { ...settingsForm, codexAppPath: appPath };
-    const result = await run(() => call<SettingsResult>("save_settings", { settings: next }));
-    if (result) {
-      setSettings(result);
-      const normalized = normalizeSettings(result.settings);
-      setSettingsForm(normalized);
-      setLaunchForm((current) => ({ ...current, appPath: normalized.codexAppPath }));
-      await refreshOverview(true);
+    const result = await run(() => call<SettingsResult>("save_settings", { settings: next, validateAppPath: true }));
+    if (!result) return null;
+    if (!isSuccessStatus(result.status) || Boolean(result.settings.codexAppPath?.trim()) !== Boolean(appPath.trim())) {
+      showNotice(t("Codex 应用路径"), isSuccessStatus(result.status)
+        ? t("应用路径无效，请选择已安装的 Codex 应用。")
+        : result.message, "failed");
+      return null;
     }
+    const normalized = acceptSavedSettings(result, settingsForm);
+    setLaunchForm((current) => ({ ...current, appPath: normalized.codexAppPath }));
+    await refreshOverview(true);
     return result;
   };
 
   return {
+    acceptSavedSettings,
     saveSettingsValue,
     saveSettings,
     autoSaveSettings,

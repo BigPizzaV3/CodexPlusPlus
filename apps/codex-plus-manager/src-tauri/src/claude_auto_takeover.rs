@@ -87,13 +87,68 @@ struct Inner {
     last_tick: Option<Instant>,
     last_tick_wall: Option<std::time::SystemTime>,
     started_at: Option<Instant>,
+    /// 用户取消时递增；关掉再打开也不能恢复已在体检或等待退出的旧任务。
+    generation: u64,
+    in_progress: Option<InstanceKey>,
+}
+
+#[derive(Clone)]
+struct Attempt {
+    instance: InstanceKey,
+    generation: u64,
+    manual: bool,
+    initially_enabled: bool,
+}
+
+impl Inner {
+    fn cancel_pending(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
+
+impl Attempt {
+    fn permitted(
+        &self,
+        state: &Inner,
+        enabled: bool,
+        mode: LaunchMode,
+        stopped: bool,
+        exiting: bool,
+    ) -> bool {
+        !exiting
+            && mode == LaunchMode::Full
+            && self.generation == state.generation
+            && enabled == self.initially_enabled
+            && (self.manual
+                || (enabled
+                    && !stopped
+                    && state
+                        .paused_instance
+                        .as_ref()
+                        .is_none_or(|paused| !self.instance.matches_pause(paused))))
+    }
+
+    fn allowed(&self) -> bool {
+        let (enabled, mode) = settings_view();
+        with_inner(|state| {
+            self.permitted(
+                state,
+                enabled,
+                mode,
+                STOP.load(Ordering::Acquire),
+                crate::app_is_exiting(),
+            )
+        })
+    }
+
+    fn update<T>(&self, f: impl FnOnce(&mut Inner) -> T) -> Option<T> {
+        with_inner(|state| (self.generation == state.generation).then(|| f(state)))
+    }
 }
 
 static INNER: OnceLock<Mutex<Inner>> = OnceLock::new();
 static STOP: AtomicBool = AtomicBool::new(true);
 static RUNNING: AtomicBool = AtomicBool::new(false);
-/// 接管线程在途（体检、退出、启动整段）。
-static IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 fn inner() -> &'static Mutex<Inner> {
     INNER.get_or_init(|| {
@@ -139,7 +194,12 @@ pub fn start_supervisor() {
         return;
     }
     // 先撤销停止请求：关了又马上开时让还在睡的旧线程接着跑（同 Codex 的守护线程）。
-    STOP.store(false, Ordering::Release);
+    with_inner(|state| {
+        if STOP.swap(false, Ordering::AcqRel) {
+            state.cancel_pending();
+            state.state = "probing";
+        }
+    });
     if RUNNING.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -172,8 +232,9 @@ pub fn start_supervisor() {
 
 /// 请求停止守护线程（关掉开关或程序退出），线程在下一次 tick 自行退出。
 pub fn stop_supervisor() {
-    STOP.store(true, Ordering::Release);
     with_inner(|state| {
+        STOP.store(true, Ordering::Release);
+        state.cancel_pending();
         state.state = "disabled";
         state.last_reason = Some("stopped".to_string());
     });
@@ -198,12 +259,19 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
 
 /// 「本次不接管」：只跳过当前这个官方 Claude 实例，用户重开 Claude 后恢复。
 pub fn pause_until_next_instance() -> Result<(), String> {
-    let (_, probe) = core::probe_now();
-    let key = match probe.app {
-        AppProbe::Running(key) if !probe.attached => key,
-        _ => return Err("当前没有检测到你自己打开的官方 Claude。".to_string()),
+    // 主进程可能刚刚退出，仍要让暂停立即取消等待中的重开。
+    let key = match with_inner(|state| state.in_progress.clone()) {
+        Some(key) => key,
+        None => {
+            let (_, probe) = core::probe_now();
+            match probe.app {
+                AppProbe::Running(key) if !probe.attached => key,
+                _ => return Err("当前没有检测到你自己打开的官方 Claude。".to_string()),
+            }
+        }
     };
     with_inner(|state| {
+        state.cancel_pending();
         state.paused_instance = Some(key.clone());
         state.last_reason = Some("paused_for_instance".to_string());
         state.state = "paused";
@@ -221,7 +289,8 @@ pub fn take_over_now() -> Result<(), String> {
     if !PLATFORM_SUPPORTED {
         return Err("当前系统不支持 Claude 自动接管。".to_string());
     }
-    let inputs = collect_inputs(true);
+    let generation = with_inner(|state| state.generation);
+    let inputs = collect_inputs(true, generation);
     match inputs.mode {
         LaunchMode::Full => {}
         LaunchMode::ThreeP => return Err("Claude 的启动模式是 3p 模式，只在完整功能模式下接管。".to_string()),
@@ -247,7 +316,7 @@ pub fn take_over_now() -> Result<(), String> {
     if !inputs.base.restart_budget_left_for_manual() {
         return Err("一小时内接管次数已达上限，已停止自动重试。".to_string());
     }
-    spawn_takeover(instance)
+    spawn_takeover(Attempt { instance, generation, manual: true, initially_enabled: inputs.base.enabled })
 }
 
 pub fn payload() -> ClaudeAutoTakeoverPayload {
@@ -306,20 +375,22 @@ fn tick() -> Duration {
         log_event("claude_takeover.wake_detected", json!({}));
     }
     let active = Duration::from_millis(codex_plus_core::auto_takeover::PROBE_INTERVAL_ACTIVE_MS);
-    if IN_PROGRESS.load(Ordering::Acquire) {
+    let Some(generation) = with_inner(|state| state.in_progress.is_none().then_some(state.generation)) else {
         return active;
-    }
+    };
     let starting_up = with_inner(|state| state.started_at.is_some_and(|started| started.elapsed() < STARTUP_QUIET));
     if starting_up {
         return active;
     }
-    let inputs = collect_inputs(false);
+    let inputs = collect_inputs(false, generation);
     let decision = core::decide(&inputs);
-    publish(&inputs, decision);
+    publish(&inputs, decision, generation);
     if decision.is_takeover()
         && let AppProbe::Running(instance) = &inputs.base.app
     {
-        let _ = spawn_takeover(instance.clone());
+        let _ = spawn_takeover(Attempt {
+            instance: instance.clone(), generation, manual: false, initially_enabled: inputs.base.enabled,
+        });
     }
     if inputs.mode == LaunchMode::Full {
         inputs.base.probe_interval()
@@ -329,9 +400,12 @@ fn tick() -> Duration {
 }
 
 /// 把结果写进状态，决策变化时记一条日志（避免 2 秒一条刷屏）。
-fn publish(inputs: &ClaudeTakeoverInputs, decision: TakeoverDecision) {
+fn publish(inputs: &ClaudeTakeoverInputs, decision: TakeoverDecision, generation: u64) {
     let reason = decision.reason();
     let changed = with_inner(|state| {
+        if state.generation != generation || state.in_progress.is_some() || STOP.load(Ordering::Acquire) {
+            return false;
+        }
         state.app_running = match inputs.base.app {
             AppProbe::Running(_) => Some(true),
             AppProbe::NotRunning => Some(false),
@@ -389,7 +463,7 @@ fn ms_since(instant: Option<Instant>, now: Instant) -> Option<u64> {
 }
 
 /// `manual`：手动「立即接管」时也要探测（开关可能关着）。
-fn collect_inputs(manual: bool) -> ClaudeTakeoverInputs {
+fn collect_inputs(manual: bool, generation: u64) -> ClaudeTakeoverInputs {
     let (enabled, mode) = settings_view();
     // 只有真可能接管时才扫进程：开关关着或不是完整功能模式时不白跑 pgrep。
     let probe = if PLATFORM_SUPPORTED && mode == LaunchMode::Full && (enabled || manual) {
@@ -402,7 +476,7 @@ fn collect_inputs(manual: bool) -> ClaudeTakeoverInputs {
     };
     let snapshot = with_inner(|state| {
         // 接管失败后已把官方 Claude 开回去：这个新实例记成「本次不接管」。
-        if state.skip_next_instance
+        if state.generation == generation && state.skip_next_instance
             && !probe.attached
             && let AppProbe::Running(key) = &probe.app
         {
@@ -412,7 +486,7 @@ fn collect_inputs(manual: bool) -> ClaudeTakeoverInputs {
         }
         // 「本次不接管」只管那一个实例：它退了或换代就作废。
         let stale = match (&state.paused_instance, &probe.app) {
-            (Some(paused), AppProbe::Running(current)) => paused != current,
+            (Some(paused), AppProbe::Running(current)) => !current.matches_pause(paused),
             (Some(_), AppProbe::NotRunning) => true,
             _ => false,
         };
@@ -427,7 +501,7 @@ fn collect_inputs(manual: bool) -> ClaudeTakeoverInputs {
             },
             _ => true,
         };
-        if stale {
+        if stale && state.generation == generation && state.in_progress.is_none() {
             state.paused_instance = None;
             if state.state == "paused" {
                 state.state = "probing";
@@ -462,7 +536,7 @@ fn collect_inputs(manual: bool) -> ClaudeTakeoverInputs {
             cdp_ready: probe.attached,
             actual_port: 0,
             multi_instance_running: probe.other_instance,
-            takeover_in_progress: IN_PROGRESS.load(Ordering::Acquire),
+            takeover_in_progress: with_inner(|state| state.in_progress.is_some()),
             ms_since_our_launch: ms_since(snapshot.1, now),
             ms_since_last_attempt: ms_since(snapshot.0, now),
             ms_since_wake: ms_since(snapshot.2, now),
@@ -478,50 +552,82 @@ fn collect_inputs(manual: bool) -> ClaudeTakeoverInputs {
 
 // ---------------------------------------------------------------- 执行动作
 
-/// 这个实例还在不在（代际键一致才算同一个）。
-fn instance_alive(instance: &InstanceKey) -> bool {
-    core::instance_identity(instance.pid).is_some_and(|(current, _)| current == *instance)
-}
-
-fn wait_instance_exit(instance: &InstanceKey, budget: Duration) -> bool {
+fn wait_for_exit(
+    attempt: &Attempt,
+    target: &core::ClaudeExitTarget,
+    include_children: bool,
+    budget: Duration,
+) -> Result<bool, String> {
     let deadline = Instant::now() + budget;
     loop {
-        if !instance_alive(instance) {
-            return true;
+        if !attempt.allowed() {
+            return Err("接管已取消".to_string());
+        }
+        let scan = core::scan_now();
+        match target.main_still_running(&scan) {
+            None => return Err("Claude 实例已变化或无法确认其身份，已停止接管。".to_string()),
+            Some(false) if !include_children || scan.all_exited() => return Ok(true),
+            Some(true) if include_children => return Err("检测到 Claude 重新启动，已停止接管。".to_string()),
+            _ => {}
         }
         if Instant::now() >= deadline {
-            return false;
+            return Ok(false);
         }
         std::thread::sleep(EXIT_POLL);
     }
 }
 
-/// 请官方 Claude 退出并等它连同子进程完全退干净。`Err` 是给人看的原因。
-fn quiesce(instance: &InstanceKey, command_line: &str) -> Result<(), String> {
-    log_event(
-        "claude_takeover.quitting",
-        json!({ "pid": instance.pid, "lstart": instance.lstart }),
-    );
-    let mut stage = "graceful";
-    let _ = core::request_exit(instance.pid, command_line, ExitStage::Graceful);
-    if !wait_instance_exit(instance, EXIT_GRACE) {
-        stage = "terminate";
-        let _ = core::request_exit(instance.pid, command_line, ExitStage::Terminate);
-        if !wait_instance_exit(instance, EXIT_FORCE_GRACE) {
-            stage = "kill";
-            let _ = core::request_exit(instance.pid, command_line, ExitStage::Kill);
-            if !wait_instance_exit(instance, EXIT_FORCE_GRACE) {
-                log_event("claude_takeover.exit_result", json!({ "pid": instance.pid, "outcome": "still_running" }));
-                return Err("官方 Claude 没有退出。".to_string());
-            }
+/// 每次升级终止力度前重新检查用户意图；等待中取消不会继续发出信号。
+fn exit_in_stages(
+    allowed: impl Fn() -> bool,
+    mut request: impl FnMut(ExitStage),
+    mut wait: impl FnMut(Duration) -> Result<bool, String>,
+) -> Result<&'static str, String> {
+    for (stage, label, budget) in [
+        (ExitStage::Graceful, "graceful", EXIT_GRACE),
+        (ExitStage::Terminate, "terminate", EXIT_FORCE_GRACE),
+        (ExitStage::Kill, "kill", EXIT_FORCE_GRACE),
+    ] {
+        if !allowed() {
+            return Err("接管已取消".to_string());
+        }
+        request(stage);
+        if wait(budget)? {
+            return Ok(label);
         }
     }
-    // 主进程退了，子进程可能还在回写配置：等它们走完；超时再收掉遗留的（Windows 的 crashpad）。
+    Err("官方 Claude 没有退出。".to_string())
+}
+
+fn quiesce(attempt: &Attempt, target: &core::ClaudeExitTarget) -> Result<(), String> {
+    let instance = &attempt.instance;
+    let mut counted = false;
+    let stage = exit_in_stages(
+        || attempt.allowed(),
+        |stage| {
+            if target.request_exit(stage, || attempt.allowed()) && !counted {
+                counted = true;
+                let now = now_ms();
+                attempt.update(|state| {
+                    push_restart(&mut state.restart_history_ms, now);
+                    state.restarts_total = state.restarts_total.saturating_add(1);
+                    state.last_takeover_at_ms = Some(now);
+                });
+                log_event(
+                    "claude_takeover.restart_requested",
+                    json!({ "pid": instance.pid }),
+                );
+            }
+        },
+        |budget| wait_for_exit(attempt, target, false, budget),
+    )?;
+    if !counted {
+        return Err("未能确认退出请求，已停止接管。".to_string());
+    }
     let mut reaped = 0;
-    if !core::wait_all_exited(CHILDREN_GRACE) {
-        reaped = core::reap_children(&core::scan_now());
-        if !core::wait_all_exited(EXIT_FORCE_GRACE) {
-            log_event("claude_takeover.exit_result", json!({ "pid": instance.pid, "outcome": "children_left" }));
+    if !wait_for_exit(attempt, target, true, CHILDREN_GRACE)? {
+        reaped = target.reap_children(|| attempt.allowed());
+        if !wait_for_exit(attempt, target, true, EXIT_FORCE_GRACE)? {
             return Err("Claude 没有完全退出，还有进程在运行。".to_string());
         }
     }
@@ -532,14 +638,19 @@ fn quiesce(instance: &InstanceKey, command_line: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn record_failure(reason: &str, message: String) {
-    let failures = with_inner(|state| {
+fn record_failure(attempt: &Attempt, reason: &str, message: String) {
+    if !attempt.allowed() {
+        return;
+    }
+    let Some(failures) = attempt.update(|state| {
         state.consecutive_failures = state.consecutive_failures.saturating_add(1);
         state.last_error = Some(message.clone());
         state.last_reason = Some(reason.to_string());
         state.state = "degraded";
         state.consecutive_failures
-    });
+    }) else {
+        return;
+    };
     log_event(
         "claude_takeover.degraded",
         json!({
@@ -551,70 +662,86 @@ fn record_failure(reason: &str, message: String) {
     );
 }
 
-/// 发起一次接管（体检 → 复核实例 → 退出 → 经完整功能模式启动），在独立线程里跑。
-fn spawn_takeover(instance: InstanceKey) -> Result<(), String> {
-    if IN_PROGRESS.swap(true, Ordering::AcqRel) {
-        return Err("已有接管正在进行，请稍候。".to_string());
-    }
+fn finish_attempt(attempt: &Attempt) {
     with_inner(|state| {
+        state.in_progress = None;
+        if attempt.generation == state.generation && state.state == "taking_over" {
+            state.state = if STOP.load(Ordering::Acquire) {
+                "disabled"
+            } else {
+                "probing"
+            };
+        }
+    });
+}
+
+/// 发起一次接管（体检 → 复核实例 → 退出 → 经完整功能模式启动），在独立线程里跑。
+fn spawn_takeover(attempt: Attempt) -> Result<(), String> {
+    let (enabled, mode) = settings_view();
+    with_inner(|state| {
+        if state.in_progress.is_some() {
+            return Err("已有接管正在进行，请稍候。".to_string());
+        }
+        if !attempt.permitted(
+            state,
+            enabled,
+            mode,
+            STOP.load(Ordering::Acquire),
+            crate::app_is_exiting(),
+        ) {
+            return Err("接管已取消或设置已变更。".to_string());
+        }
+        state.in_progress = Some(attempt.instance.clone());
         state.last_attempt = Some(Instant::now());
         state.state = "taking_over";
         state.last_reason = Some("takeover".to_string());
-    });
+        Ok(())
+    })?;
+    let worker = attempt.clone();
     let spawned = std::thread::Builder::new()
         .name("codex-plus-claude-takeover-run".into())
         .spawn(move || {
-            run_takeover(&instance);
-            IN_PROGRESS.store(false, Ordering::Release);
+            run_takeover(&worker);
+            finish_attempt(&worker);
         });
     if let Err(error) = spawned {
-        IN_PROGRESS.store(false, Ordering::Release);
-        record_failure("spawn_failed", error.to_string());
+        record_failure(&attempt, "spawn_failed", error.to_string());
+        finish_attempt(&attempt);
         return Err(format!("接管线程启动失败：{error}"));
     }
     Ok(())
 }
 
-fn run_takeover(instance: &InstanceKey) {
-    if crate::app_is_exiting() {
+fn run_takeover(attempt: &Attempt) {
+    if !attempt.allowed() {
         return;
     }
-    // 体检：完整功能模式起不来就不动用户的 Claude（退了也只会让他什么都没有）。
     if let Err((code, message)) = core::check_launch_ready() {
-        record_failure(code, message);
+        record_failure(attempt, code, message);
         return;
     }
-    // 复核：体检要几秒，期间用户可能自己退了、换了实例、开了副本，任何变化都放弃这次。
-    let (scan, probe) = core::probe_now();
-    let still_same = !probe.attached
-        && !probe.other_instance
-        && !probe.copy_running
-        && probe.app == AppProbe::Running(instance.clone());
-    let Some(command_line) = scan
-        .command_line(instance.pid)
-        .filter(|_| still_same)
-        .map(|line| line.to_string())
-    else {
-        with_inner(|state| state.state = "probing");
-        log_event("claude_takeover.instance_changed", json!({ "pid": instance.pid }));
+    // 体检可能持续几秒，期间关闭、暂停、换代或切换模式均使原操作失效。
+    if !attempt.allowed() {
+        return;
+    }
+    let Some(target) = core::ClaudeExitTarget::capture(&core::scan_now(), &attempt.instance) else {
+        log_event(
+            "claude_takeover.instance_changed",
+            json!({ "pid": attempt.instance.pid }),
+        );
         return;
     };
-    let now = now_ms();
-    with_inner(|state| {
-        push_restart(&mut state.restart_history_ms, now);
-        state.restarts_total = state.restarts_total.saturating_add(1);
-        state.last_takeover_at_ms = Some(now);
-    });
-    log_event("claude_takeover.restart_requested", json!({ "pid": instance.pid }));
-    if let Err(message) = quiesce(instance, &command_line) {
-        record_failure("quit_failed", message);
+    if let Err(message) = quiesce(attempt, &target) {
+        record_failure(attempt, "quit_failed", message);
+        return;
+    }
+    if !core::scan_now().all_exited() || !attempt.allowed() {
         return;
     }
     match codex_plus_core::claude_local_backend::perform("launch") {
         Ok(result) => {
-            with_inner(|state| {
+            attempt.update(|state| {
                 state.consecutive_failures = 0;
-                // 宽限期从启动完成算起。
                 state.our_launch_at = Some(Instant::now());
                 state.state = "probing";
                 state.last_error = None;
@@ -622,12 +749,19 @@ fn run_takeover(instance: &InstanceKey) {
             log_event("claude_takeover.ready", json!({ "message": result.message }));
         }
         Err(error) => {
-            record_failure("launch_failed", format!("{error:#}"));
-            // 已经退了用户的 Claude 却没起来：把官方 Claude 原样开回去，并跳过这个新实例。
-            with_inner(|state| state.skip_next_instance = true);
-            if let Err(error) = core::reopen_official() {
-                with_inner(|state| state.skip_next_instance = false);
-                log_event("claude_takeover.reopen_failed", json!({ "message": format!("{error:#}") }));
+            record_failure(attempt, "launch_failed", format!("{error:#}"));
+            if !attempt.allowed() {
+                return;
+            }
+            // 回退到官方启动前仍要识别用户重开、暂停与关停。
+            match core::reopen_official_if(|| attempt.allowed()) {
+                Ok(()) => {
+                    attempt.update(|state| state.skip_next_instance = true);
+                }
+                Err(error) => log_event(
+                    "claude_takeover.reopen_failed",
+                    json!({ "message": format!("{error:#}") }),
+                ),
             }
         }
     }
@@ -653,7 +787,7 @@ fn persist_paused_instance(key: &InstanceKey) {
 fn load_paused_instance() -> Option<InstanceKey> {
     let bytes = std::fs::read(paused_instance_path()).ok()?;
     let value = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
-    Some(InstanceKey::new(
+    Some(InstanceKey::from_pause_record(
         u32::try_from(value.get("pid")?.as_u64()?).ok()?,
         value.get("lstart")?.as_str()?,
     ))
@@ -672,5 +806,75 @@ mod tests {
     fn exit_budget_is_shorter_on_windows() {
         assert!(EXIT_GRACE <= Duration::from_secs(15));
         assert_eq!(EXIT_GRACE == Duration::from_secs(5), cfg!(windows));
+    }
+
+    fn automatic_attempt() -> Attempt {
+        Attempt {
+            instance: InstanceKey::new(42, "1234"),
+            generation: 0,
+            manual: false,
+            initially_enabled: true,
+        }
+    }
+
+    #[test]
+    fn post_check_rejects_disabled_paused_reenabled_or_exiting_attempts() {
+        let attempt = automatic_attempt();
+        let mut state = Inner::default();
+        assert!(attempt.permitted(&state, true, LaunchMode::Full, false, false));
+        assert!(!attempt.permitted(&state, false, LaunchMode::Full, false, false));
+        assert!(!attempt.permitted(&state, true, LaunchMode::Full, true, false));
+        assert!(!attempt.permitted(&state, true, LaunchMode::Full, false, true));
+        assert!(!attempt.permitted(&state, true, LaunchMode::Copy, false, false));
+        state.paused_instance = Some(attempt.instance.clone());
+        assert!(!attempt.permitted(&state, true, LaunchMode::Full, false, false));
+        state.cancel_pending();
+        state.paused_instance = None;
+        assert!(!attempt.permitted(&state, true, LaunchMode::Full, false, false));
+    }
+
+    #[test]
+    fn explicit_takeover_while_disabled_obeys_a_later_cancellation() {
+        let attempt = Attempt {
+            manual: true,
+            initially_enabled: false,
+            ..automatic_attempt()
+        };
+        let mut state = Inner {
+            paused_instance: Some(attempt.instance.clone()),
+            ..Inner::default()
+        };
+        assert!(attempt.permitted(&state, false, LaunchMode::Full, true, false));
+        state.cancel_pending();
+        assert!(!attempt.permitted(&state, false, LaunchMode::Full, true, false));
+    }
+
+    #[test]
+    fn cancellation_between_exit_stages_prevents_stronger_signals() {
+        let attempt = automatic_attempt();
+        for cancel_at in 0..3 {
+            let state = std::cell::RefCell::new(Inner::default());
+            let mut requested = Vec::new();
+            let waits = std::cell::Cell::new(0);
+            if cancel_at == 0 {
+                state.borrow_mut().cancel_pending();
+            }
+            let result = exit_in_stages(
+                || attempt.permitted(&state.borrow(), true, LaunchMode::Full, false, false),
+                |stage| requested.push(stage),
+                |_| {
+                    waits.set(waits.get() + 1);
+                    if waits.get() == cancel_at {
+                        state.borrow_mut().cancel_pending();
+                    }
+                    Ok(false)
+                },
+            );
+            assert_eq!(result.unwrap_err(), "接管已取消");
+            assert_eq!(
+                requested,
+                [ExitStage::Graceful, ExitStage::Terminate][..cancel_at]
+            );
+        }
     }
 }

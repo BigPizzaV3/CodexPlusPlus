@@ -5,11 +5,14 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 
 const source = fs.readFileSync(require.resolve("./renderer-inject/46-service-settings.js"), "utf8");
+const backend = fs.readFileSync(require.resolve("./renderer-inject/40-backend-settings.js"), "utf8");
+const backendWrites = backend.slice(backend.indexOf("  async function setBackendSetting("),
+  backend.indexOf("  function syncCodexPlusBackendToggleButtons("));
 
 function harness({ settings = {}, windows = false, respond } = {}) {
   const posts = [];
   const toasts = [];
-  let reloads = 0;
+  let persisted = { ...settings };
   const context = vm.createContext({
     window: {},
     console,
@@ -20,21 +23,35 @@ function harness({ settings = {}, windows = false, respond } = {}) {
     clearTimeout: () => {},
     escapeHtml: (value) => String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"),
     codexPlusBackendSettings: settings,
+    codexPlusBackendSettingsLoaded: true,
     codexPlusBackendSettingsSeq: 0,
     codexPlusIsWindowsPlatform: windows,
     codexPlusIsMacPlatform: false,
     postJson: async (path, payload) => {
       posts.push([path, JSON.parse(JSON.stringify(payload))]);
-      return respond ? respond(path, payload) : { status: "ok" };
+      if (respond) return respond(path, payload);
+      if (path !== "/settings/set") return { status: "ok" };
+      // 与后端设置投影一致，写入回执仅返回密钥的配置状态。
+      const { dictation, codexAppStepwiseApiKey, ...patch } = payload;
+      if (dictation) {
+        const { apiKey, ...fields } = dictation;
+        patch.dictation = { ...persisted.dictation, ...fields };
+        if (apiKey !== undefined) patch.dictation.apiKeyConfigured = !!apiKey.trim();
+      }
+      if (codexAppStepwiseApiKey !== undefined) {
+        patch.codexAppStepwiseApiKeyConfigured = !!codexAppStepwiseApiKey.trim();
+      }
+      persisted = { ...persisted, ...patch };
+      return persisted;
     },
     showToast: (message) => toasts.push(message),
-    loadBackendSettings: async () => { reloads += 1; },
     emitCodexPlusSettingsChanged: () => {},
     codexPlusAsk: async () => ({ value: "clear", text: null }),
     openCodexPlusPage: () => {},
   });
+  vm.runInContext(backendWrites, context);
   vm.runInContext(source, context);
-  return { context, posts, toasts, reloads: () => reloads, settings: () => vm.runInContext("codexPlusBackendSettings", context) };
+  return { context, posts, toasts, settings: () => vm.runInContext("codexPlusBackendSettings", context) };
 }
 
 /** 只带一个 data-* 属性的假输入框，够 closest / getAttribute / hasAttribute 用。 */
@@ -100,7 +117,9 @@ async function runServiceSettingsTests() {
     ]);
     assert.equal(h.settings().codexAppStepwiseApiKeyConfigured, true);
     assert.equal(h.settings().codexAppStepwiseApiKey, undefined);
+    assert.equal(h.settings().dictation.model, "whisper-1");
     assert.equal(h.settings().dictation.enabled, false);
+    assert.deepEqual(h.toasts, []);
   }
 
   // 4. 数值按后端范围收口，输入框也改成收口后的值。
@@ -119,14 +138,14 @@ async function runServiceSettingsTests() {
     ]);
   }
 
-  // 5. 写失败：提示原因并重新读后端设置，页面回到真实值。
+  // 5. 写失败：提示原因，回到该字段最后确认的值。
   {
     const h = harness({ settings: { codexAppStepwiseModel: "a" }, respond: () => ({ status: "failed", message: "设置已被其他窗口修改" }) });
     h.context.handleCodexPlusServiceSettingsChange(field("data-codex-plus-stepwise-field", "codexAppStepwiseModel", "b"));
     await flush();
     await flush();
     assert.deepEqual(h.toasts, ["保存失败：设置已被其他窗口修改"]);
-    assert.equal(h.reloads(), 1);
+    assert.equal(h.settings().codexAppStepwiseModel, "a");
   }
 
   // 6. 选预设只改端点、模型与 provider；从 SenseVoice 切「自定义」会切回 api 并清掉本地占位地址。

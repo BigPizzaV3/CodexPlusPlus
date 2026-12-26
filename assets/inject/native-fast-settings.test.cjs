@@ -27,9 +27,11 @@ async function runNativeFastSettingsTests() {
   vm.runInContext(fs.readFileSync(require.resolve("./native-predictions.js"), "utf8"), context);
   const runtime = context.window.__codexPlusNativeFastUnlock.runtime;
   const predictions = context.window.__codexPlusNativePredictions.runtime;
+  const backend = fs.readFileSync(require.resolve("./renderer-inject/40-backend-settings.js"), "utf8");
   vm.runInContext([
     extract("30-service-tier.js", "loadBackendSettingsState"),
-    extract("40-backend-settings.js", "setBackendSetting"),
+    backend.slice(backend.indexOf("  async function setBackendSetting("),
+      backend.indexOf("  function syncCodexPlusBackendToggleButtons(")),
   ].join("\n"), context);
 
   assert.equal(await context.loadBackendSettingsState(), true);

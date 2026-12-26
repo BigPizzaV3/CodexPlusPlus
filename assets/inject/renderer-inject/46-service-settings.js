@@ -562,7 +562,20 @@
     return "";
   }
 
-  /** 重建一节；焦点在节内的输入框上时，重建后放回同一个字段。 */
+  const codexPlusDeferredServiceSections = new WeakSet();
+  const codexPlusQueuedServiceSections = new Set();
+
+  function queueCodexPlusServiceRefresh(section) {
+    if (!section || codexPlusQueuedServiceSections.has(section)) return;
+    // change / focusout 期间 activeElement 可能短暂指向 body。等焦点移到下一个字段再决定是否重建。
+    codexPlusQueuedServiceSections.add(section);
+    setTimeout(() => {
+      codexPlusQueuedServiceSections.delete(section);
+      refreshCodexPlusServiceSection(section);
+    }, 0);
+  }
+
+  /** 等当前输入框提交后再重建，保留选区、输入法组合和密码框原生 change 行为。 */
   function refreshCodexPlusServiceSection(section) {
     closeCodexPlusServiceMenu();
     const render = section === "dictation" ? renderCodexPlusDictationServiceSection
@@ -571,6 +584,16 @@
           : renderCodexPlusStepwiseServiceSection;
     document.querySelectorAll(`[data-codex-plus-service-section="${section}"]`).forEach((node) => {
       const active = document.activeElement && node.contains(document.activeElement) ? document.activeElement : null;
+      if (active?.matches?.(".codex-plus-service-input")) {
+        if (!codexPlusDeferredServiceSections.has(node)) {
+          codexPlusDeferredServiceSections.add(node);
+          active.addEventListener("focusout", () => {
+            codexPlusDeferredServiceSections.delete(node);
+            if (node.isConnected) queueCodexPlusServiceRefresh(section);
+          }, { once: true });
+        }
+        return;
+      }
       const focusAttr = active ? [...active.attributes].find((attr) => attr.name.startsWith("data-codex-plus-")) : null;
       node.insertAdjacentHTML("afterend", render());
       const next = node.nextElementSibling;
@@ -659,33 +682,27 @@
   }
 
   /**
-   * 写一组设置到后端：本地先合并（页面立即按新值显示），后端只收到 patch。
-   * 写失败时提示原因，并重新读一次后端设置，页面回到真实值。
+   * 服务每次更新一个后端字段，密钥只进入请求，本地只更新是否已配置。
    */
   async function writeCodexPlusServiceSettings(localPatch, remotePatch, section) {
-    const seq = ++codexPlusBackendSettingsSeq;
-    codexPlusBackendSettings = { ...codexPlusBackendSettings, ...localPatch };
-    if (section) refreshCodexPlusServiceSection(section);
-    let result;
-    try {
-      result = await postJson("/settings/set", remotePatch);
-    } catch (error) {
-      result = { status: "failed", message: error?.message || String(error) };
+    const [key] = Object.keys(localPatch);
+    const saving = writeCodexPlusBackendSetting(key, localPatch[key], remotePatch);
+    queueCodexPlusServiceRefresh(section);
+    const saved = await saving;
+    if (!saved) {
+      queueCodexPlusServiceRefresh(section || (key === "dictation" ? "dictation" : "stepwise"));
+      return false;
     }
-    if (!result || result.status === "failed") {
-      showToast(`保存失败：${result?.message || "未连接"}`, { type: "error" });
-      await loadBackendSettings();
-    } else if (seq === codexPlusBackendSettingsSeq) {
-      codexPlusBackendSettings = { ...codexPlusBackendSettings, ...result };
+    if (typeof emitCodexPlusSettingsChanged === "function") {
+      const [remoteKey] = Object.keys(remotePatch);
+      emitCodexPlusSettingsChanged(remoteKey, saved[remoteKey], true);
     }
-    for (const key of Object.keys(remotePatch)) {
-      if (typeof emitCodexPlusSettingsChanged === "function") emitCodexPlusSettingsChanged(key, codexPlusBackendSettings[key], true);
-    }
-    if (section) refreshCodexPlusServiceSection(section);
+    queueCodexPlusServiceRefresh(section);
+    return true;
   }
 
   function setCodexPlusDictationFields(patch, rerender) {
-    const dictation = { ...codexPlusDictationSettings(), ...patch };
+    const dictation = { ...patch };
     if (typeof patch.apiKey === "string") {
       delete dictation.apiKey;
       dictation.apiKeyConfigured = patch.apiKey.trim() !== "";

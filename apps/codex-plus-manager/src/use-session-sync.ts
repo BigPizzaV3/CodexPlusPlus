@@ -30,7 +30,8 @@ import {
 } from "./app-support";
 import type { AppCore } from "./app-core";
 
-export type SessionSyncDeps = Pick<AppCore, "run" | "call" | "settingsForm" | "showNotice" | "setSettingsForm" | "route"> & {
+export type SessionSyncDeps = Pick<AppCore, "run" | "call" | "settingsForm" | "showNotice" | "route"> & {
+  syncExternalSettings: () => Promise<void>;
   refreshLocalSessions: (silent?: boolean, offset?: number, filter?: LocalSessionFilter | undefined) => Promise<LocalSessionsResult | null>;
   selectSessionIndexCleanupCandidates: (candidates: SessionIndexCleanupCandidate[]) => Promise<string[] | null>;
   routeRef: RefObject<Route>;
@@ -44,7 +45,7 @@ export function useSessionSync({
   showNotice,
   refreshLocalSessions,
   selectSessionIndexCleanupCandidates,
-  setSettingsForm,
+  syncExternalSettings,
   routeRef,
   route,
 }: SessionSyncDeps) {
@@ -62,12 +63,11 @@ export function useSessionSync({
   const [sessionIndexRepairReportError, setSessionIndexRepairReportError] = useState<string | null>(null);
   const [selectedProviderSyncTarget, setSelectedProviderSyncTarget] = useState("");
 
-  const refreshProviderSyncTargets = async (silent = false) => {
+  const refreshProviderSyncTargets = async (silent = false, saved = settingsForm.providerSyncLastSelectedProvider) => {
     const result = await run(() => call<ProviderSyncTargetsResult>("load_provider_sync_targets"));
     if (result) {
       setProviderSyncTargets(result);
       const targets = result.targets ?? [];
-      const saved = settingsForm.providerSyncLastSelectedProvider;
       const preferred = preferredProviderSyncTarget(targets, result.currentProvider, saved);
       setSelectedProviderSyncTarget(preferred);
       if (!silent && !isSuccessStatus(result.status)) showNotice(t("Provider 同步目标"), result.message, result.status);
@@ -195,6 +195,7 @@ export function useSessionSync({
             : result;
         let cleanupFailure: { status: Status; message: string } | null = null;
         if (syncSucceeded) {
+          await syncExternalSettings();
           const preview = await run(() =>
             call<CommandResult<SessionIndexCleanupPreviewPayload>>("preview_session_index_cleanup"),
           );
@@ -239,17 +240,7 @@ export function useSessionSync({
               : completion.result.message),
           result: completion.result,
         });
-        if (targetProvider && syncSucceeded) {
-          const next = {
-            ...settingsForm,
-            providerSyncLastSelectedProvider: targetProvider,
-            providerSyncSavedProviders: Array.from(
-              new Set([...(settingsForm.providerSyncSavedProviders ?? []), targetProvider]),
-            ).sort(),
-          };
-          setSettingsForm(next);
-        }
-        await refreshProviderSyncTargets(true);
+        await refreshProviderSyncTargets(true, syncSucceeded ? result.targetProvider || targetProvider : undefined);
         const noticeTitle =
           completion.noticeKind === "cleanup" ? t("清理幽灵任务索引") : t("历史会话修复");
         showNotice(

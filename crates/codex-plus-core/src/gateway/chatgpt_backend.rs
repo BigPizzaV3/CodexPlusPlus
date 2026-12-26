@@ -41,6 +41,16 @@ fn websocket_continuation(object: &Map<String, Value>, websocket: bool) -> bool 
             .is_some_and(|id| !id.trim().is_empty())
 }
 
+fn remove_disabled_tools(object: &mut Map<String, Value>) {
+    if object.get("tool_choice").and_then(Value::as_str) != Some("none") {
+        return;
+    }
+    object.remove("tools");
+    if let Some(items) = object.get_mut("input").and_then(Value::as_array_mut) {
+        items.retain(|item| item["type"] != "additional_tools");
+    }
+}
+
 /// `websocket` 为 true 时按 WS 传输整理：增量续接保留续接 ID 与工具输出原样。
 /// HTTP 每轮都是完整历史，仍按原规则整理。
 pub fn adapt_request_for_transport(body: &mut Value, codex_prompt: Option<&str>, websocket: bool) {
@@ -113,7 +123,8 @@ pub fn adapt_request_for_transport(body: &mut Value, codex_prompt: Option<&str>,
     object.insert("input".to_string(), Value::Array(input));
     object.insert("store".to_string(), Value::Bool(false));
     object.insert("stream".to_string(), Value::Bool(true));
-    object.insert("tool_choice".to_string(), Value::String("auto".to_string()));
+    object.entry("tool_choice").or_insert_with(|| json!("auto"));
+    remove_disabled_tools(object);
     object
         .entry("parallel_tool_calls")
         .or_insert(Value::Bool(true));
@@ -433,8 +444,13 @@ pub fn codex_user_agent(version: &str) -> String {
 /// 后端只给流式结果，客户端要非流式时用它拼回 JSON。
 pub fn responses_json_from_sse(body: &[u8]) -> Option<Value> {
     let text = String::from_utf8_lossy(body);
+    let mut rest = text.as_ref();
     let mut last = None;
-    for block in text.split("\n\n") {
+    while !rest.is_empty() {
+        let (len, delimiter) =
+            crate::protocol_proxy::sse_framing::next_sse_boundary(rest).unwrap_or((rest.len(), 0));
+        let block = &rest[..len];
+        rest = &rest[len + delimiter..];
         let data = block
             .lines()
             .filter_map(|line| line.strip_prefix("data:"))
@@ -447,12 +463,39 @@ pub fn responses_json_from_sse(body: &[u8]) -> Option<Value> {
         let Ok(value) = serde_json::from_str::<Value>(&data) else {
             continue;
         };
+        let event = value.get("type").and_then(Value::as_str).or_else(|| {
+            block
+                .lines()
+                .find_map(|line| line.strip_prefix("event:").map(str::trim))
+        });
+        if matches!(event, Some("response.failed" | "error")) {
+            let mut response = value.get("response").cloned().unwrap_or_else(|| json!({}));
+            if !response.is_object() {
+                response = json!({});
+            }
+            response["status"] = json!("failed");
+            if response["error"].is_null() {
+                response["error"] = value.get("error").cloned().unwrap_or(value);
+            }
+            return Some(response);
+        }
         if matches!(
-            value.get("type").and_then(Value::as_str),
+            event,
             Some("response.completed" | "response.incomplete" | "response.done")
-        ) && let Some(response) = value.get("response")
+        ) && let Some(response) = value
+            .get("response")
+            .filter(|response| response.is_object())
         {
-            last = Some(response.clone());
+            let mut response = response.clone();
+            if event == Some("response.incomplete") && response["status"].is_null() {
+                response["status"] = json!("incomplete");
+            }
+            if response["service_tier"].is_null()
+                && let Some(tier) = value["service_tier"].as_str()
+            {
+                response["service_tier"] = json!(tier);
+            }
+            last = Some(response);
         }
     }
     last
@@ -589,11 +632,14 @@ pub fn adapt_api_request_for_transport(body: &mut Value, websocket: bool) {
             object.insert("prompt_cache_key".to_string(), Value::String(key));
         }
     }
+    remove_disabled_tools(object);
     if let Some(Value::Array(tools)) = object.get_mut("tools") {
         tools.retain(|tool| !is_hosted_tool(tool));
         if tools.is_empty() {
             object.remove("tools");
-            object.remove("tool_choice");
+            if object.get("tool_choice").and_then(Value::as_str) == Some("auto") {
+                object.remove("tool_choice");
+            }
         }
     }
 }
@@ -607,6 +653,45 @@ fn is_hosted_tool(tool: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscription_transports_preserve_explicit_tool_policies() {
+        let function = json!({"type":"function","name":"lookup","parameters":{"type":"object"}});
+        for choice in [
+            json!("none"),
+            json!("required"),
+            json!({"type":"function","name":"lookup"}),
+            json!({"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"lookup"}]}),
+        ] {
+            for websocket in [false, true] {
+                for api in [false, true] {
+                    let mut body = json!({
+                        "model":"m", "tool_choice":choice, "parallel_tool_calls":false,
+                        "tools":[function], "input":[{"type":"additional_tools","tools":[function]}],
+                    });
+                    if api {
+                        adapt_api_request_for_transport(&mut body, websocket);
+                    } else {
+                        adapt_request_for_transport(&mut body, None, websocket);
+                    }
+                    assert_eq!(body["tool_choice"], choice);
+                    assert_eq!(body["parallel_tool_calls"], false);
+                    if choice == "none" {
+                        assert!(body.get("tools").is_none());
+                        assert!(
+                            body["input"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .all(|item| { item["type"] != "additional_tools" })
+                        );
+                    } else {
+                        assert_eq!(body["tools"], json!([function]));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn api_requests_keep_own_instructions_and_drop_hosted_tools() {
@@ -929,5 +1014,25 @@ mod tests {
         let sse = b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"output\":[1]}}\n\n";
         assert_eq!(responses_json_from_sse(sse).unwrap()["output"], json!([1]));
         assert!(responses_json_from_sse(b"{\"id\":\"x\"}").is_none());
+        for boundary in ["\r\n\r\n", "\r\n\n", "\n\r\n"] {
+            let mixed = std::str::from_utf8(sse).unwrap().replace("\n\n", boundary);
+            assert_eq!(
+                responses_json_from_sse(mixed.as_bytes()).unwrap()["output"],
+                json!([1])
+            );
+            assert_eq!(
+                responses_json_from_sse(mixed.trim_end().as_bytes()).unwrap()["id"],
+                "r"
+            );
+        }
+        let failed = b"event: response.failed\r\ndata: {\"response\":{\"error\":{\"message\":\"blocked\"}}}\r\n\r\n";
+        let response = responses_json_from_sse(failed).unwrap();
+        assert_eq!(response["status"], "failed");
+        assert_eq!(response["error"]["message"], "blocked");
+        let incomplete =
+            b"event: response.incomplete\ndata: {\"service_tier\":\"priority\",\"response\":{}}";
+        let response = responses_json_from_sse(incomplete).unwrap();
+        assert_eq!(response["status"], "incomplete");
+        assert_eq!(response["service_tier"], "priority");
     }
 }

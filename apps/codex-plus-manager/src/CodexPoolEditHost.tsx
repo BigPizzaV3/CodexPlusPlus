@@ -22,7 +22,7 @@ import { ProviderFormDialog } from "./ProviderFormDialog";
 import { ProviderKeyList } from "./ProviderKeyList";
 import { ProviderTestDialog } from "./ProviderTestDialog";
 import { ProviderWindowsDialog, withUnlistedWindows, type WindowSyncPick } from "./ProviderWindowsDialog";
-import { ProviderModelsDialog, type ModelSyncPicks } from "./ProviderModelsDialog";
+import { ProviderModelsDialog, type ModelEditContext } from "./ProviderModelsDialog";
 import { ProviderReasoningDialog, type ReasoningSyncPick } from "./ProviderReasoningDialog";
 import { ProviderExtrasDialog, ProviderLimitsDialog, ProviderNewApiAccessField } from "./ProviderExtrasDialog";
 import { withUnlistedAutoCompact } from "./gateway-auto-compact-model";
@@ -158,9 +158,8 @@ export function PoolProviderEditHost({
     }
   };
 
-  const saveModels = async (models: string[], defaultModel: string, sync: ModelSyncPicks | null) => {
-    if (sync && !(await run(`sync-models:${entry.id}`, "apply_gateway_provider_models_sync", { id: entry.id, remove: sync.remove, add: sync.add }, t("从上游同步"), true))) return;
-    if (await run(`models:${entry.id}`, "save_gateway_provider_models", { id: entry.id, models, defaultModel }, t("保存模型列表"))) {
+  const saveModels = async (models: string[], defaultModel: string, edit: ModelEditContext) => {
+    if (await run(`models:${entry.id}`, "save_gateway_provider_models", { id: entry.id, models, defaultModel, edit }, t("保存模型列表"))) {
       closeAll();
     }
   };
@@ -258,11 +257,12 @@ export function PoolProviderEditHost({
       ) : null}
       {dialog.kind === "models" ? (
         <ProviderModelsDialog
+          key={entry.id}
           busy={busy !== null}
           entry={entry}
           noEnterAnimation={tabSwitched}
           onCancel={closeAll}
-          onSave={(models, defaultModel, sync) => void saveModels(models, defaultModel, sync)}
+          onSave={saveModels}
           renderTabs={renderTabs}
           syncOnOpen={dialog.syncOnOpen}
         />

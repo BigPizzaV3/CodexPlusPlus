@@ -158,10 +158,6 @@
         { value: "message", label: "当作普通消息发送" },
       ],
     });
-    if (answer?.value === "always") {
-      codexPlusShellCommandRemember();
-      return "run";
-    }
     return answer?.value || "cancel";
   }
 
@@ -171,8 +167,9 @@
       slot: "composer.above",
       order: 40,
       render: ({ container }) => {
-        const threadId = codexPlusCurrentSessionId();
-        const run = threadId ? codexPlusShellCommandRuns.get(threadId) : null;
+        const target = codexPlusComposerTarget(container.parentElement?.nextElementSibling);
+        const threadId = target?.threadId;
+        const run = target?.hostId === "local" ? codexPlusShellCommandRuns.get(threadId) : null;
         if (!run) return;
         container.appendChild(codexPlusShellCommandCard(run, () => {
           codexPlusShellCommandRuns.delete(threadId);
@@ -184,68 +181,105 @@
     // 每条命令单独订阅本机 app-server 的条目通知，命令结束（或超时、拓展卸载）就退订。
     // 不依赖拓展事件桥：它要靠资源文件名找通知分发器，新版 Codex 的资源名是纯哈希，可能装不上。
     const subscriptions = new Set();
+    const pending = new WeakSet();
+    let disposed = false;
+    const disposeHandle = (handle) => {
+      try { handle?.[Symbol.dispose]?.(); } catch {}
+    };
     const release = (entry) => {
       if (!subscriptions.delete(entry)) return;
       clearTimeout(entry.timer);
-      try {
-        entry.handle?.[Symbol.dispose]?.();
-      } catch {}
-      try {
-        entry.subscription?.[Symbol.dispose]?.();
-      } catch {}
+      disposeHandle(entry.handle);
+      if (entry.subscription !== entry.handle) disposeHandle(entry.subscription);
     };
-    ctx.on("dispose", () => [...subscriptions].forEach(release));
+    ctx.on("dispose", () => {
+      disposed = true;
+      subscriptions.forEach(release);
+    });
     const watch = async (client, threadId) => {
-      const entry = { subscription: null, handle: null, timer: 0 };
+      const entry = { subscription: null, handle: null, timer: 0, sent: false };
       subscriptions.add(entry);
       // thread/shellCommand 默认超时 1 小时，多等一分钟后放弃。
       entry.timer = setTimeout(() => release(entry), 61 * 60 * 1000);
-      entry.subscription = client.subscribe({
-        type: "notification",
-        key: { hostId: "local" },
-        methods: ["item/started", "item/completed"],
-        listener: ({ params }) => {
-          if (params?.threadId !== threadId) return;
-          const phase = params?.item?.status === "inProgress" ? "started" : "completed";
-          const run = codexPlusShellCommandApplyItem(codexPlusShellCommandRuns, threadId, params?.item, phase);
-          if (!run) return;
-          slot.refresh();
-          if (run.status !== "running") release(entry);
-        },
-      });
-      entry.handle = await entry.subscription;
-      return entry;
+      try {
+        entry.subscription = client.subscribe({
+          type: "notification",
+          key: { hostId: "local" },
+          methods: ["item/started", "item/completed"],
+          listener: ({ params }) => {
+            if (!subscriptions.has(entry) || !entry.sent || params?.threadId !== threadId) return;
+            const phase = params?.item?.status === "inProgress" ? "started" : "completed";
+            const run = codexPlusShellCommandApplyItem(codexPlusShellCommandRuns, threadId, params?.item, phase);
+            if (!run) return;
+            slot.refresh();
+            if (run.status !== "running") release(entry);
+          },
+        });
+        const handle = await entry.subscription;
+        if (!subscriptions.has(entry)) {
+          if (handle !== entry.subscription) disposeHandle(handle);
+          return null;
+        }
+        entry.handle = handle;
+        return entry;
+      } catch (error) {
+        release(entry);
+        throw error;
+      }
     };
 
     const run = async (editor, command) => {
-      const ref = typeof currentSessionRef === "function" ? currentSessionRef() : {};
-      const threadId = codexPlusCurrentSessionId();
-      if (!threadId) {
+      const target = codexPlusComposerTarget(editor);
+      if (!target?.threadId) {
         showToast("先发一条普通消息开始会话，再用 ! 运行命令", { type: "warn" });
         return;
       }
-      if (ref?.host_id && ref.host_id !== "local") {
+      if (target.hostId !== "local") {
         showToast("! 命令只支持本机会话", { type: "warn" });
         return;
       }
-      const choice = await codexPlusShellCommandConfirm(ctx, command);
-      if (choice === "message") {
-        // 原样交给 Codex 发出：点发送按钮，找不到就留在输入框里。
-        const button = typeof codexPlusDictationSendButton === "function" ? codexPlusDictationSendButton(editor) : null;
-        if (button) button.click();
-        return;
-      }
-      if (choice !== "run") return;
-      codexPlusClearComposer(editor);
-      codexPlusShellCommandRuns.set(threadId, { command, status: "running", itemId: "", output: "", exitCode: null, startedAt: Date.now() });
-      slot.refresh();
+      const { threadId, root } = target;
+      const original = editor.innerText;
+      const current = () => {
+        if (disposed || editor.innerText !== original) return false;
+        const next = codexPlusComposerTarget(editor);
+        return next?.root === root && next.threadId === threadId && next.hostId === "local";
+      };
+      let entry;
       try {
+        const choice = await codexPlusShellCommandConfirm(ctx, command);
+        if (!current()) return;
+        if (choice === "message") {
+          // 原样交给 Codex 发出：只点同一个输入框的发送按钮。
+          const button = typeof codexPlusDictationSendButton === "function" ? codexPlusDictationSendButton(editor) : null;
+          if (button && root.contains(button)) button.click();
+          return;
+        }
+        if (choice === "always") codexPlusShellCommandRemember();
+        else if (choice !== "run") return;
         const client = await codexPlusAppServerClient("local");
-        await watch(client, threadId);
+        if (!current() || !client || client.disposed === true) return;
+        const localClient = async () => {
+          if (typeof client.hostId === "string") return client.hostId === "local";
+          return typeof client.getHostId === "function" && await client.getHostId() === "local";
+        };
+        if (!(await localClient()) || !current()) return;
+        entry = await watch(client, threadId);
+        if (!subscriptions.has(entry)) return;
+        if (!(await localClient()) || !subscriptions.has(entry) || client.disposed === true || !current()) {
+          release(entry);
+          return;
+        }
+        entry.sent = true;
+        codexPlusShellCommandRuns.set(threadId, { command, status: "running", itemId: "", output: "", exitCode: null, startedAt: Date.now() });
         await client.sendRequest("thread/shellCommand", { threadId, command });
+        if (current()) codexPlusClearComposer(editor);
+        if (!disposed) slot.refresh();
       } catch (error) {
+        release(entry);
+        if (disposed) return;
         codexPlusShellCommandRuns.set(threadId, {
-          ...codexPlusShellCommandRuns.get(threadId),
+          command,
           status: "error",
           error: String(error?.message || error),
         });
@@ -261,6 +295,8 @@
       if (!command) return;
       event.preventDefault();
       event.stopImmediatePropagation();
-      void run(editor, command);
+      if (disposed || pending.has(editor)) return;
+      pending.add(editor);
+      void run(editor, command).finally(() => pending.delete(editor));
     }, { capture: true });
   }

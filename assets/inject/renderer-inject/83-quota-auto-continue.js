@@ -170,6 +170,8 @@
       for (const [id, entry] of Object.entries(raw.selected)) {
         if (!id || !entry || typeof entry !== "object") continue;
         selected[id] = {
+          selectionId: typeof entry.selectionId === "string" && entry.selectionId
+            ? entry.selectionId : `legacy-${Number(entry.selectedAtMs) || 0}`,
           selectedAtMs: Number(entry.selectedAtMs) || 0,
           waiting: entry.waiting && typeof entry.waiting === "object" && typeof entry.waiting.turnId === "string"
             ? {
@@ -213,6 +215,7 @@
     const maxConsecutive = deps.maxConsecutiveFailures || quotaAutoContinueMaxConsecutiveFailures;
     const ownerId = `qac-${Math.random().toString(36).slice(2, 10)}-${Date.now().toString(36)}`;
 
+    let selectionSeq = 0;
     let timer = null;
     let consecutivePollErrors = 0;
     let tickInFlight = false;
@@ -318,6 +321,7 @@
         const existing = state.selected[threadId];
         if (!existing) {
           state.selected[threadId] = {
+            selectionId: `${ownerId}-${++selectionSeq}`,
             selectedAtMs: deps.now(),
             waiting: null,
             consecutiveAutoContinues: 0,
@@ -330,6 +334,7 @@
         } else {
           if (title) existing.title = String(title).trim();
           if (existing.stopped) {
+            existing.selectionId = `${ownerId}-${++selectionSeq}`;
             existing.stopped = false;
             existing.stoppedReason = null;
             existing.consecutiveAutoContinues = 0;
@@ -355,6 +360,7 @@
         setSelected(threadId, true);
         return;
       }
+      existing.selectionId = `${ownerId}-${++selectionSeq}`;
       existing.stopped = false;
       existing.stoppedReason = null;
       existing.consecutiveAutoContinues = 0;
@@ -366,8 +372,8 @@
       sync();
     }
 
-    async function inspectThread(threadId, { forceTurns = false } = {}) {
-      const meta = await deps.readThreadMeta(threadId);
+    async function inspectThread(threadId, { forceTurns = false, prepareSend = false } = {}) {
+      const meta = await deps.readThreadMeta(threadId, prepareSend);
       if (!meta || meta.exists === false) {
         inspectCache.delete(threadId);
         return { eligible: false, exists: false, meta: null, turns: null, lastTurn: null, failureKind: "none" };
@@ -382,7 +388,7 @@
       if (!forceTurns && !busy && cached && cached.updatedAt !== null && meta.updatedAt !== null && cached.updatedAt === meta.updatedAt) {
         turns = cached.turns;
       } else {
-        turns = await deps.readThreadTurns(threadId);
+        turns = await deps.readThreadTurns(threadId, meta.client);
         if (!Array.isArray(turns)) turns = [];
         // updatedAt 只精确到秒，运行中的一轮可能在同一秒内失败；只缓存已经结束的结果。
         const settled = turns.length && ["completed", "failed", "interrupted"].includes(turns[turns.length - 1]?.status);
@@ -423,6 +429,7 @@
       let state = loadState();
       let entry = state.selected[threadId];
       if (!entry || entry.stopped) return;
+      const { selectionId } = entry;
 
       const info = await inspectThread(threadId, { forceTurns: false });
       if (!deps.isEnabled() || !deps.isCurrent()) return;
@@ -430,7 +437,7 @@
       // 重新读取存储避免覆盖用户同时做的取消操作。
       state = loadState();
       entry = state.selected[threadId];
-      if (!entry || entry.stopped) return;
+      if (entry?.selectionId !== selectionId || entry.stopped) return;
 
       if (info.meta?.title) entry.title = info.meta.title;
 
@@ -496,7 +503,7 @@
 
       state = loadState();
       entry = state.selected[threadId];
-      if (!entry || entry.stopped || state.handledTurnIds.includes(turnId)) return;
+      if (entry?.selectionId !== selectionId || entry.stopped || state.handledTurnIds.includes(turnId)) return;
 
       // 429 重试耗尽只有在后端同时报 limited（或本轮此前已被 limited 确认过）时才算额度失败。
       const confirmed = info.failureKind === "direct"
@@ -556,17 +563,17 @@
       // 刚自动继续过又失败，说明读数不可靠或只是部分模型受限：隔一段时间再试。
       if (entry.lastAutoContinuedAtMs && deps.now() - entry.lastAutoContinuedAtMs < minGapMs) return;
 
-      // 发送前最后一刻强制重读会话状态，核对所有安全边界。
-      const verify = await inspectThread(threadId, { forceTurns: true });
+      // 先恢复未加载会话、检查执行状态，再读最后一轮。落盘到发起请求之间不再等待。
+      const verify = await inspectThread(threadId, { forceTurns: true, prepareSend: true });
       if (!deps.isEnabled() || !deps.isCurrent()) return;
       if (!verify.eligible || !verify.exists || !verify.meta) return;
       if (verify.meta.archived || verify.meta.ephemeral || verify.meta.local === false
           || verify.meta.shared || verify.meta.canAcceptDirectInput === false) return;
-      if (!verify.lastTurn || verify.lastTurn.id !== turnId || verify.lastTurn.status !== "failed") return;
+      if (verify.lastTurn?.id !== turnId || verify.failureKind !== info.failureKind) return;
 
       const freshState = loadState();
       const freshEntry = freshState.selected[threadId];
-      if (!freshEntry || freshEntry.stopped || freshState.handledTurnIds.includes(turnId)) return;
+      if (freshEntry?.selectionId !== selectionId || freshEntry.stopped || freshState.handledTurnIds.includes(turnId)) return;
 
       // 发送前先把已处理的轮次 id 落盘：发送结果不明或抛错也绝不重发。
       freshState.handledTurnIds.push(turnId);
@@ -581,7 +588,9 @@
 
       const text = deps.continueText();
       try {
-        await deps.sendContinue(threadId, text, verify.meta);
+        await deps.sendContinue(threadId, text, { client: verify.meta.client, selectionId, turnId });
+        const latest = getEntry(threadId);
+        if (!deps.isEnabled() || !deps.isCurrent() || latest?.selectionId !== selectionId || latest.stopped) return;
         const displayTitle = freshEntry.title || `#${threadId.slice(-8)}`;
         deps.onToast?.(
           _quotaAutoTf(
@@ -714,7 +723,7 @@
   }
 
   // 临时读不到（刚启动、连接断开）一律抛出，由轮询退避重试；只有确实没有这个会话才返回 exists: false。
-  async function quotaAutoContinueReadThreadMeta(threadId) {
+  async function quotaAutoContinueReadThreadMeta(threadId, prepareSend = false) {
     const client = await quotaAutoContinueLocalClient();
     if (!client) throw new Error("本机会话服务不可用");
     let state = null;
@@ -734,26 +743,34 @@
       throw error;
     }
     if (!thread || thread.id !== threadId) return { exists: false };
-    const execution = typeof client.getThreadExecutionState === "function"
-      ? await client.getThreadExecutionState(threadId).catch(() => null)
-      : null;
     const archived = quotaAutoContinueArchived(thread) || state?.archived === true || state?.isArchived === true;
     const shared = state?.threadAccess === "shared" || thread.threadAccess === "shared";
     const local = (state?.hostId == null || state.hostId === "local")
       && (thread.hostId == null || thread.hostId === "local");
-    const running = state?.threadRuntimeStatus?.type === "active"
-      || thread.status?.type === "active"
-      || Boolean(execution?.activeTurnId)
-      || execution?.inProgress === true;
+    const active = state?.threadRuntimeStatus?.type === "active" || thread.status?.type === "active";
     const requests = [
       ...(Array.isArray(state?.requests) ? state.requests : []),
       ...(Array.isArray(thread?.requests) ? thread.requests : []),
     ];
     const hasPendingRequests = requests.some((req) => req && req.completed !== true);
+    if (prepareSend && thread.status?.type === "notLoaded" && local && !shared && !archived
+        && !thread.ephemeral && thread.canAcceptDirectInput !== false && !active && !hasPendingRequests) {
+      await client.sendRequest("thread/resume", { threadId, excludeTurns: true });
+    }
+    let execution = null;
+    if (typeof client.getThreadExecutionState === "function") {
+      try {
+        execution = await client.getThreadExecutionState(threadId);
+      } catch (error) {
+        if (prepareSend) throw error;
+      }
+    }
+    const running = active || Boolean(execution?.activeTurnId) || execution?.inProgress === true;
     const settings = state?.latestThreadSettings;
     const model = settings?.model ?? state?.latestModel ?? thread.model ?? "";
     const title = String(thread.name || state?.title || thread.preview || "").trim();
     return {
+      client: prepareSend ? client : null,
       exists: true,
       archived,
       ephemeral: thread.ephemeral === true,
@@ -770,8 +787,8 @@
     };
   }
 
-  async function quotaAutoContinueReadThreadTurns(threadId) {
-    const client = await quotaAutoContinueLocalClient();
+  async function quotaAutoContinueReadThreadTurns(threadId, preparedClient) {
+    const client = preparedClient || await quotaAutoContinueLocalClient();
     if (!client) throw new Error("本机会话服务不可用");
     const header = await codexPlusRemoteReadThread(client, threadId, false);
     let turns;
@@ -826,37 +843,10 @@
     };
   }
 
-  async function quotaAutoContinueSendContinue(threadId, text) {
-    if (!quotaAutoContinueEnabled() || !codexPlusInjectionStillCurrent()) {
-      throw new Error("自动继续已停用");
-    }
-    const client = await quotaAutoContinueLocalClient();
-    if (!client) throw new Error("本机会话服务不可用");
-    const state = await codexPlusRemoteConversation(client, threadId);
-    if (state?.archived === true || state?.isArchived === true || state?.threadRuntimeStatus?.type === "active") {
-      throw new Error("会话状态不允许发送");
-    }
-    if (Array.isArray(state?.requests) && state.requests.some((req) => req && req.completed !== true)) {
-      throw new Error("会话存在待处理请求");
-    }
-    const thread = await codexPlusRemoteReadThread(client, threadId, false);
-    if (!thread || thread.id !== threadId || thread.ephemeral || quotaAutoContinueArchived(thread)
-        || thread.canAcceptDirectInput === false
-        || thread.status?.type === "active") {
-      throw new Error("会话不可直接操作");
-    }
-    if (thread.status?.type === "notLoaded") {
-      // 沿用会话自己的模型和设置，只恢复加载状态。
-      await client.sendRequest("thread/resume", { threadId, excludeTurns: true });
-    }
-    const execution = typeof client.getThreadExecutionState === "function"
-      ? await client.getThreadExecutionState(threadId)
-      : null;
-    // 绝不 steer（往运行中的轮次插话），只允许 turn/start。
-    if (execution?.activeTurnId || execution?.inProgress) {
-      throw new Error("会话正在运行，不插话");
-    }
-    if (!quotaAutoContinueEnabled() || !codexPlusInjectionStillCurrent()) {
+  async function quotaAutoContinueSendContinue(threadId, text, { client, selectionId, turnId }) {
+    const entry = quotaAutoContinueController.getEntry(threadId);
+    if (!quotaAutoContinueEnabled() || !codexPlusInjectionStillCurrent()
+        || entry?.selectionId !== selectionId || entry.stopped || entry.lastAutoContinuedTurnId !== turnId) {
       throw new Error("自动继续已停用");
     }
     await client.sendRequest("turn/start", {

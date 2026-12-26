@@ -319,7 +319,9 @@
       onActivate: async ({ archived, resolve, row }) => {
         const ref = archived ? await resolve() : sessionRefFromRow(row);
         if (!ref?.session_id) {
-          showToast("导出失败：未找到归档会话 ID", null);
+          showToast(archived
+            ? codexPlusL("无法唯一确定归档会话，请打开目标会话后再导出。", "Open the chat to export it. The archived chat could not be uniquely identified.")
+            : "导出失败：未找到归档会话 ID", null);
           return;
         }
         await exportMarkdown(ref);

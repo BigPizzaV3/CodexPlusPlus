@@ -116,17 +116,22 @@ test("空池切到聚合后自定义供应商写入共享池；直连按协议�
     const { catalog, custom, commands, saved } = codex(aggregate);
     if (aggregate) assert.match(text(catalog()), /GitHub Copilot/);
     const draft = providerDraftFromEntry(entry("custom", { protocol }));
-    custom().onSubmit({ ...draft, keys: "fake" });
+    const form = custom();
+    assert.equal(form.codexDirect, !aggregate);
+    form.onSubmit({ ...draft, keys: "fake", localCompactionPromptAtEnd: true, maxOutputTokens: "8192" });
     await new Promise<void>(resolve => setImmediate(resolve));
     const creates = commands.filter(([name]) => name === "create_gateway_provider");
     if (shared) {
       assert.equal(saved.length, 0);
       assert.equal(creates.length, 1);
       assert.equal(creates[0][1].input.protocol, protocol);
+      assert.equal(creates[0][1].input.maxOutputTokens, 8192);
       assert.equal(creates[0][1].source, "custom");
     } else {
       assert.equal(creates.length, 0);
       assert.equal(saved[0].relayProfiles.at(-1).name, "custom");
+      assert.equal(saved[0].relayProfiles.at(-1).localCompactionPromptAtEnd, true);
+      assert.equal(saved[0].relayProfiles.at(-1).anthropicMaxTokens, 8192);
     }
   }
 });

@@ -61,7 +61,12 @@ impl Fixture {
         let path = self.rollout(id);
         if let Some(records) = rollout {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            let text: String = records.iter().map(|record| format!("{record}\n")).collect();
+            let text: String = records.iter().cloned().map(|mut record| {
+                if record["type"] == "session_meta" {
+                    record["payload"]["id"] = json!(id);
+                }
+                format!("{record}\n")
+            }).collect();
             fs::write(&path, text).unwrap();
         }
         Connection::open(self.state_db())
@@ -427,4 +432,136 @@ fn a_rollout_that_cannot_be_rewritten_leaves_that_session_untouched() {
     assert_eq!(fixture.cwd("t1"), "/old/proj", "rollout 没改成，索引也不改，两边保持一致");
     assert_eq!(fixture.catalog_cwd("t1"), "/old/proj");
     assert_eq!(fixture.cwd("t2"), "/new/place");
+}
+
+#[test]
+fn relocation_updates_two_files_and_retries_stale_local_catalog_without_touching_ssh() {
+    for request in [move_to(&["t1"], "/new"), remap("/old", "/new")] {
+        let f = Fixture::new();
+        f.thread(
+            "t1",
+            "/old",
+            false,
+            Some(&rollout_records("/old", "/old/pkg")),
+        );
+        let other_file = f.rollout("second").with_extension("jsonl.zst");
+        let compressed = zstd::encode_all(fs::File::open(f.rollout("t1")).unwrap(), 1).unwrap();
+        fs::write(&other_file, compressed).unwrap();
+        let other = f.home().join("sqlite/state_5.sqlite");
+        fs::copy(f.state_db(), &other).unwrap();
+        let other_db = Connection::open(&other).unwrap();
+        other_db
+            .execute(
+                "UPDATE threads SET rollout_path=?1",
+                [other_file.to_str().unwrap()],
+            )
+            .unwrap();
+        let catalog = Connection::open(f.catalog_db()).unwrap();
+        catalog
+            .execute_batch(
+                "INSERT INTO local_thread_catalog VALUES('ssh','t1','/old');
+            CREATE TRIGGER reject_move BEFORE UPDATE ON local_thread_catalog
+            BEGIN SELECT RAISE(ABORT,'catalog blocked'); END;",
+            )
+            .unwrap();
+        let preview = plan_session_relocation(f.home(), &request).unwrap();
+        assert_eq!(preview.items.len(), 1);
+        let first = apply_session_relocation(f.home(), &request, &f.backups()).unwrap();
+        assert_eq!(first.moved, 0);
+        assert_eq!(first.failures.len(), 1);
+        assert_eq!(f.cwd("t1"), "/old");
+        catalog.execute_batch("DROP TRIGGER reject_move").unwrap();
+        catalog
+            .execute_batch(
+                "CREATE TRIGGER revert_move AFTER UPDATE ON local_thread_catalog
+             WHEN NEW.cwd != OLD.cwd AND NEW.cwd = '/new'
+             BEGIN UPDATE local_thread_catalog SET cwd=OLD.cwd
+               WHERE thread_id=OLD.thread_id AND host_id=OLD.host_id; END;",
+            )
+            .unwrap();
+        let reverted = apply_session_relocation(f.home(), &request, &f.backups()).unwrap();
+        assert_eq!((reverted.moved, reverted.failures.len()), (0, 1));
+        assert_eq!(f.cwd("t1"), "/old");
+        catalog.execute_batch("DROP TRIGGER revert_move").unwrap();
+        let next = apply_session_relocation(f.home(), &request, &f.backups()).unwrap();
+        assert!(next.failures.is_empty(), "{next:?}");
+        assert_eq!((next.moved, next.rollouts_rewritten), (1, 2));
+        assert_eq!(f.cwd("t1"), "/new");
+        assert_eq!(
+            other_db
+                .query_row("SELECT cwd FROM threads", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "/new"
+        );
+        for raw in [
+            fs::read_to_string(f.rollout("t1")).unwrap(),
+            String::from_utf8(zstd::decode_all(fs::File::open(&other_file).unwrap()).unwrap())
+                .unwrap(),
+        ] {
+            let meta: Value = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
+            assert_eq!(meta["payload"]["cwd"], "/new");
+        }
+        // 模拟旧版程序中主库已改、仅目录投影提交失败。
+        catalog
+            .execute(
+                "UPDATE local_thread_catalog SET cwd='/old' WHERE host_id='local'",
+                [],
+            )
+            .unwrap();
+        let repaired = apply_session_relocation(f.home(), &request, &f.backups()).unwrap();
+        assert_eq!((repaired.moved, repaired.rollouts_rewritten), (1, 0));
+        for (host, expected) in [("local", "/new"), ("ssh", "/old")] {
+            assert_eq!(
+                catalog
+                    .query_row(
+                        "SELECT cwd FROM local_thread_catalog WHERE host_id=?1",
+                        [host],
+                        |row| row.get::<_, String>(0)
+                    )
+                    .unwrap(),
+                expected
+            );
+        }
+        assert!(
+            apply_session_relocation(f.home(), &request, &f.backups())
+                .unwrap()
+                .backup_dir
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn retry_fixes_only_stale_local_project_membership_and_keeps_remote_hints() {
+    let fixture = Fixture::new();
+    fixture.thread("t1", "/new", false, Some(&rollout_records("/new", "/new")));
+    fixture.write_state(json!({
+        "local-projects": {
+            "old":{"rootPaths":["/old"]}, "new":{"rootPaths":["/new"]}
+        },
+        "thread-project-assignments":{"t1":{"projectKind":"local","projectId":"old"}},
+        "thread-project-membership-host-ids":{"t1":"local","remote":"ssh"},
+        "thread-workspace-root-hints":{"ssh:t1":"/old", "remote":"/old"}
+    }));
+    let request = move_to(&["t1"], "/new");
+    let result = apply_session_relocation(fixture.home(), &request, &fixture.backups()).unwrap();
+    assert_eq!((result.moved, result.rollouts_rewritten), (1, 0));
+    assert_eq!(
+        fixture.state()["thread-project-assignments"]["t1"]["projectId"],
+        "new"
+    );
+    assert!(
+        plan_session_relocation(fixture.home(), &request)
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    let report =
+        apply_session_relocation(fixture.home(), &remap("/old", "/other"), &fixture.backups())
+            .unwrap();
+    assert!(report.failures.is_empty());
+    assert_eq!(
+        fixture.state()["thread-workspace-root-hints"],
+        json!({"ssh:t1":"/old", "remote":"/old"})
+    );
 }

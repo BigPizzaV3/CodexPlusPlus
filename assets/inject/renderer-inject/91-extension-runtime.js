@@ -48,6 +48,8 @@
   }
   /** 存活的拓展实例，供诊断查看。 */
   const codexPlusExtensionInstances = new Set();
+  /** 同一脚本的多个实例和 inject 子作用域共用一个后台，最后一个作用域和在途调用都结束后再停。 */
+  const codexPlusBackendLeases = new Map();
 
   /**
    * 拓展间服务。名字是一个扁平命名空间：ctx.provide(name, value) 提供，声明了 inject 的拓展
@@ -80,8 +82,7 @@
     const instances = [...codexPlusExtensionInstances].filter((ctx) => ctx.scriptKey === scriptKey && !ctx.disposed);
     if (!instances.length) return "reload";
     for (const ctx of instances) {
-      const merged = ctx.instance ? { ...nextConfig, ...(ctx.manifest?.instance?.config ?? ctx.manifest?.instances?.find?.((item) => item.id === ctx.instance.id)?.config ?? {}) } : nextConfig;
-      if (!ctx.__tryConfigUpdate(merged)) return "reload";
+      if (!ctx.__tryConfigUpdate(nextConfig)) return "reload";
     }
     const script = window.__codexPlusUserScripts?.scripts?.[scriptKey];
     if (script?.manifest) script.manifest = { ...script.manifest, config: nextConfig };
@@ -1307,9 +1308,6 @@
       return handles[0];
     }
     const instance = options.instance ?? null;
-    const manifest = instance
-      ? { ...packageManifest, instance: { id: String(instance.id), name: instance.name ?? String(instance.id) }, config: { ...(packageManifest?.config ?? {}), ...(instance.config ?? {}) } }
-      : packageManifest;
     const baseId = String(
       (typeof definition === "object" && definition?.id) || options.id || packageManifest?.id || scriptKey || "anonymous",
     );
@@ -1320,11 +1318,11 @@
     const runtime = window.__codexPlusUserScripts;
     const reloadable = !!scriptKey && runtime?.currentKey === scriptKey && typeof runtime.registerCleanup === "function";
     if (!inject.length) {
-      const ctx = codexPlusInstantiateExtension({ apply, scriptKey, manifest, extensionId, inject });
+      const ctx = codexPlusInstantiateExtension({ apply, scriptKey, instance, extensionId, inject, packageManifest });
       if (reloadable) runtime.registerCleanup(() => ctx.dispose());
       return ctx;
     }
-    const fiber = codexPlusCreateExtensionFiber({ apply, scriptKey, manifest, extensionId, inject, required });
+    const fiber = codexPlusCreateExtensionFiber({ apply, scriptKey, instance, extensionId, inject, required });
     if (reloadable) runtime.registerCleanup(() => fiber.dispose());
     return fiber;
   }
@@ -1333,8 +1331,19 @@
    * 声明了 inject 的拓展：依赖齐全才创建实例；依赖消失或换了提供者就卸载实例、回到挂起，
    * 提供者回来再重新应用。返回的句柄可以随时 dispose。
    */
-  function codexPlusCreateExtensionFiber({ apply, scriptKey, manifest, extensionId, inject, required = inject }) {
+  function codexPlusCreateExtensionFiber({ apply, scriptKey, instance, extensionId, inject, required = inject }) {
     let tokens = "";
+    let retiring;
+    const retire = (ctx = fiber.ctx) => {
+      fiber.ctx = null;
+      const pending = ctx?.dispose();
+      if (codexPlusIsThenable(pending)) {
+        retiring = pending.then(() => {
+          retiring = undefined;
+          fiber.check();
+        });
+      }
+    };
     // apply 里提供服务会触发全体复查，又回到这个句柄：正在检查时只记下「需要再查一次」。
     let checking = false;
     let recheck = false;
@@ -1365,13 +1374,13 @@
         }
       },
       update() {
+        if (retiring) return;
         const ready = required.every((name) => codexPlusServices.has(name));
         const current = inject.map((name) => codexPlusServices.get(name)?.token ?? "").join("|");
         if (fiber.ctx && (!ready || current !== tokens)) {
-          const ctx = fiber.ctx;
-          fiber.ctx = null;
           fiber.state = "pending";
-          ctx.dispose();
+          retire();
+          if (retiring) return;
         }
         if (!fiber.ctx && ready && fiber.state !== "disposed") {
           if (fiber.state === "failed" && current === failedTokens) return;
@@ -1379,7 +1388,8 @@
           failedTokens = null;
           fiber.state = "active";
           try {
-            fiber.ctx = codexPlusInstantiateExtension({ apply, scriptKey, manifest, extensionId, inject, fiber });
+            // 同步 apply 抛错时还来不及给 fiber.ctx 赋值，回滚也要经过同一条清理链。
+            fiber.ctx = codexPlusInstantiateExtension({ apply, scriptKey, instance, extensionId, inject, fiber, rollback: retire });
           } catch (error) {
             fiber.state = "failed";
             failedTokens = tokens;
@@ -1388,12 +1398,11 @@
         }
       },
       dispose() {
-        if (fiber.state === "disposed") return;
+        if (fiber.state === "disposed") return retiring;
         fiber.state = "disposed";
         codexPlusServiceFibers.delete(fiber);
-        const ctx = fiber.ctx;
-        fiber.ctx = null;
-        ctx?.dispose();
+        retire();
+        return retiring;
       },
     };
     codexPlusServiceFibers.add(fiber);
@@ -1402,9 +1411,18 @@
   }
 
   /** 创建并应用一个拓展实例。inject 里的服务挂到 ctx 上；fiber 是它所属的生命周期句柄（可无）。 */
-  function codexPlusInstantiateExtension({ apply, scriptKey, manifest, extensionId, inject = [], fiber = null }) {
+  function codexPlusInstantiateExtension({
+    apply, scriptKey, instance, extensionId, inject = [], fiber = null,
+    packageManifest = codexPlusExtensionManifest(scriptKey), rollback = (ctx) => ctx.dispose(),
+  }) {
+    // 依赖恢复时重新取包配置，避免 fiber 带回 onConfigUpdate 之前的快照。
+    const manifest = instance
+      ? { ...packageManifest, instance: { id: String(instance.id), name: instance.name ?? String(instance.id) }, config: { ...(packageManifest?.config ?? {}), ...(instance.config ?? {}) } }
+      : packageManifest;
     const disposers = [];
+    const pendingDisposals = new Set();
     let disposed = false;
+    let disposal;
 
     /** 登记一个撤销函数，返回「提前撤销」。实例已卸载时立刻执行。 */
     const track = (dispose) => {
@@ -1413,7 +1431,11 @@
       const entry = () => {
         if (!active) return;
         active = false;
-        dispose();
+        const result = dispose();
+        if (!codexPlusIsThenable(result)) return;
+        const pending = Promise.resolve(result).catch((error) => ctx.fail(error)).finally(() => pendingDisposals.delete(pending));
+        pendingDisposals.add(pending);
+        return pending;
       };
       if (disposed) {
         runCodexPlusExtensionCallback(scriptKey, `${extensionId}.dispose`, entry);
@@ -1423,7 +1445,7 @@
       return () => {
         const index = disposers.indexOf(entry);
         if (index >= 0) disposers.splice(index, 1);
-        entry();
+        return entry();
       };
     };
 
@@ -1511,25 +1533,33 @@
     const configHandlers = new Set();
     // 常驻后台：call 调方法（首次调用时 Codex++ 启动后台进程），on 订阅后台 emit 的事件（长轮询，
     // 随实例卸载停止；on 本身不启动后台）。走内部桥接路由，不经拓展路由白名单，key 固定为本脚本。
-    // 用过后台的实例卸载时通知 Codex++ 停掉它；带实例标识，热重载时不会误停新实例拉起的后台。
+    // 同一脚本在这一代内核共用实例标识；旧代的 stop 不会命中新代拉起的后台。
     const backendHandlers = new Map();
-    const backendInstance = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-    let backendPolling = false;
-    let backendStopTracked = false;
-    const trackBackendStop = () => {
-      if (backendStopTracked) return;
-      backendStopTracked = true;
-      track(() => {
-        void backendBridge("/extensions/backend/stop", {}).catch(() => {});
-      });
+    const leaseKey = scriptKey || extensionId;
+    const lease = codexPlusBackendLeases.get(leaseKey) || {
+      instance: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+      owners: 0, pending: 0, used: false,
     };
-    const backendBridge = (path, payload) => {
+    codexPlusBackendLeases.set(leaseKey, lease);
+    lease.owners += 1;
+    let backendPolling = false;
+    let backendReleased = false;
+    const stopBackendIfUnused = () => {
+      if (lease.owners || lease.pending || codexPlusBackendLeases.get(leaseKey) !== lease) return;
+      codexPlusBackendLeases.delete(leaseKey);
+      if (lease.used) void backendBridge("/extensions/backend/stop", {}).catch(() => {});
+    };
+    const releaseBackend = () => {
+      backendReleased = true;
+      lease.owners -= 1;
+      stopBackendIfUnused();
+    };
+    const backendBridge = async (path, payload) => {
       const bridge = window.__codexSessionDeleteBridge;
-      if (typeof bridge !== "function") return Promise.reject(new Error("Codex 页面尚未连接，请稍后重试"));
-      return Promise.resolve(bridge(path, { key: scriptKey, instance: backendInstance, ...payload })).then((result) => {
-        if (result?.status === "failed" || result?.error) throw new Error(result.message || result.error || `${path} 调用失败`);
-        return result;
-      });
+      if (typeof bridge !== "function") throw new Error("Codex 页面尚未连接，请稍后重试");
+      const result = await bridge(path, { key: scriptKey, instance: lease.instance, ...payload });
+      if (result?.status === "failed" || result?.error) throw new Error(result.message || result.error || `${path} 调用失败`);
+      return result;
     };
     const pollBackendEvents = async () => {
       if (backendPolling) return;
@@ -1569,10 +1599,17 @@
       listModels: () => backendBridge("/extensions/llm/models", {}).then((result) => result.result),
     });
     const backend = {
-      call(method, params = null, callOptions = {}) {
+      async call(method, params = null, callOptions = {}) {
+        if (backendReleased) throw new Error("拓展实例已卸载");
         const timeoutMs = Number.isFinite(callOptions.timeout) ? Number(callOptions.timeout) : undefined;
-        trackBackendStop();
-        return backendBridge("/extensions/backend/call", { method: String(method), params, timeoutMs }).then((result) => result.result);
+        lease.used = true;
+        lease.pending += 1;
+        try {
+          return (await backendBridge("/extensions/backend/call", { method: String(method), params, timeoutMs })).result;
+        } finally {
+          lease.pending -= 1;
+          stopBackendIfUnused();
+        }
       },
       on(event, handler) {
         if (typeof handler !== "function") throw new Error("后台事件处理器必须是函数");
@@ -1608,7 +1645,7 @@
       /** 内核用：问本实例能否原地接住新配置。 */
       __tryConfigUpdate(next) {
         if (!configHandlers.size) return false;
-        const frozen = Object.freeze({ ...(next && typeof next === "object" ? next : {}) });
+        const frozen = Object.freeze({ ...(next && typeof next === "object" ? next : {}), ...(instance?.config ?? {}) });
         for (const handler of [...configHandlers]) {
           const result = runCodexPlusExtensionCallback(scriptKey, `${extensionId}.onConfigUpdate`, () => handler(frozen, config));
           if (!result.ok || result.value !== true) return false;
@@ -1650,7 +1687,7 @@
       inject(deps, apply) {
         if (typeof apply !== "function") throw new Error("inject 需要 apply(ctx) 函数");
         const child = codexPlusCreateExtensionFiber({
-          apply, scriptKey, manifest, extensionId, inject: codexPlusNormalizeInject(deps), required: codexPlusRequiredInject(deps),
+          apply, scriptKey, instance, extensionId, inject: codexPlusNormalizeInject(deps), required: codexPlusRequiredInject(deps),
         });
         track(() => child.dispose());
         return child;
@@ -1662,17 +1699,15 @@
         const result = fn();
         if (!codexPlusIsThenable(result)) return track(result);
         // 异步 effect：等它给出撤销函数；实例先卸载了就在拿到时立刻撤销。
-        let cancelled = false;
         let dispose = null;
-        Promise.resolve(result).then((value) => {
-          if (typeof value !== "function") return;
-          if (cancelled) runCodexPlusExtensionCallback(scriptKey, `${extensionId}.dispose`, value);
-          else dispose = value;
-        }, (error) => ctx.fail(error));
-        return track(() => {
-          cancelled = true;
-          dispose?.();
+        let pending = Promise.resolve(result).then((value) => {
+          if (typeof value === "function") dispose = value;
+          pending = null;
+        }, (error) => {
+          pending = null;
+          ctx.fail(error);
         });
+        return track(() => pending ? pending.then(() => dispose?.()) : dispose?.());
       },
 
       registerRowAction(definition, itemOptions) {
@@ -1758,7 +1793,7 @@
           readyHandlers.add(handler);
           return track(() => readyHandlers.delete(handler));
         }
-        if (event === "dispose") return track(() => runCodexPlusExtensionCallback(scriptKey, `${extensionId}.dispose`, handler));
+        if (event === "dispose") return track(() => runCodexPlusExtensionCallback(scriptKey, `${extensionId}.dispose`, handler).value);
         const listener = { handler, scriptKey };
         if (!codexPlusExtensionListeners.has(event)) codexPlusExtensionListeners.set(event, new Set());
         codexPlusExtensionListeners.get(event).add(listener);
@@ -1854,7 +1889,7 @@
 
       /** 卸载：按注册逆序撤销，单项撤销抛错只记录、不中断其余撤销。 */
       dispose() {
-        if (disposed) return;
+        if (disposed) return disposal;
         disposed = true;
         for (const entry of disposers.splice(0).reverse()) {
           runCodexPlusExtensionCallback(scriptKey, `${extensionId}.dispose`, entry);
@@ -1862,6 +1897,14 @@
         codexPlusExtensionInstances.delete(ctx);
         codexPlusEmitExtensionEvent("extension/dispose", [info]);
         if (typeof scheduleCodexPlusExtensionsChanged === "function") scheduleCodexPlusExtensionsChanged();
+        // prepareReload 靠返回的 Promise 判断是否需要整页刷新。同步清理仍允许直接重载脚本。
+        if (pendingDisposals.size) {
+          disposal = Promise.all([...pendingDisposals]).then(() => {
+            releaseBackend();
+            disposal = undefined;
+          });
+        } else releaseBackend();
+        return disposal;
       },
     };
 
@@ -1883,7 +1926,7 @@
     try {
       result = apply(ctx);
     } catch (error) {
-      ctx.dispose();
+      rollback(ctx);
       throw error;
     }
     // apply 完成（异步 apply 等它 resolve）后才算应用好：发 extension/apply，再调本实例的 ready 监听器。

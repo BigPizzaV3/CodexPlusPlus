@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { bodyEnabledState, editedEnabledState, mcpCount, mcpOn, mcpPresent, mergeMcpRows } from "./agent-mcp-model.ts";
+import { setContextEntryEnabled } from "./context-config-text.ts";
 import { readAppSource } from "./app-source.test-helper.ts";
 
 const entry = (id: string, enabled = true, tomlBody = `command = "${id}"\n`) => ({ id, enabled, tomlBody });
@@ -46,7 +47,7 @@ test("MCP 页按统一管理清单读写，路径与配置命令均已注册", a
   // 删除确认用危险样式，不用品牌主色。
   assert.match(page, /<Action danger disabled=\{busy\}[\s\S]*?>\{t\("确认删除"\)\}<\/Action>/);
   assert.match(page, /invoke<Result & \{ config\?: AgentMcpConfig; backupPath\?: string \}>\("save_agent_mcp"/);
-  assert.match(page, /const base = enabledBody\(body, true\);/, "编辑时先统一成启用，避免写到 Claude 被当成移除");
+  assert.match(page, /enabled: options\?\.enabled, toggleOnly: options\?\.toggleOnly/);
   for (const command of ["load_agent_mcp", "save_agent_mcp", "list_management_agents", "save_management_agent_paths"]) assert.ok(lib.includes(`agent_mcp_commands::${command}`), command);
 });
 
@@ -56,6 +57,32 @@ test("表体的启停只认根字段，子表里的 enabled 不算", () => {
   assert.equal(bodyEnabledState("enabled = true # 注释\n"), true);
   assert.equal(bodyEnabledState("command = \"x\"\n"), undefined);
   assert.equal(bodyEnabledState("command = \"x\"\n[env]\nenabled = false\n"), undefined);
+});
+
+test("启停只修改根开关，保留多行字符串、数组、子表和行内注释", () => {
+  const prefix = [
+    'command = "local"',
+    'description = """',
+    "enabled = false",
+    "disabled = true",
+    "[metadata]",
+    '"""',
+    'args = [',
+    '  "enabled = false",',
+    ']',
+    "# enabled = false",
+  ].join("\n");
+  const nested = "[tools.search]\nenabled = false # 工具\ndisabled = true\n";
+  const original = prefix + '\n"enabled" = true # 服务\n' + nested;
+  assert.equal(bodyEnabledState(original), true);
+  assert.equal(bodyEnabledState(prefix + "\n" + nested), undefined);
+  const disabled = setContextEntryEnabled(original, false);
+  assert.equal(disabled, prefix + '\n"enabled" = false # 服务\n' + nested);
+  assert.equal(setContextEntryEnabled(disabled, true), original);
+  assert.equal(bodyEnabledState("enabled = true\ndisabled = true\n"), false);
+  const legacy = setContextEntryEnabled("disabled = true # 历史\n" + nested, true);
+  assert.equal(bodyEnabledState(legacy), true);
+  assert.ok(legacy.endsWith("disabled = false # 历史\n" + nested));
 });
 
 test("#3115：编辑器里把插件改成 enabled = false 要生效，没动启停行时沿用原状态", () => {
@@ -72,7 +99,7 @@ test("#3115：保存时 Codex 以编辑器里改过的启停为准，不再一�
   const { readFileSync } = await import("node:fs");
   const page = readFileSync(new URL("./ManagementPages.tsx", import.meta.url), "utf8");
   assert.match(page, /const edited = editedEnabledState\(editor\.row\?\.body, body\);/);
-  assert.match(page, /agent === "codex" && edited !== undefined\s*\? enabledBody\(base, edited\)/);
+  assert.match(page, /agent === "codex" && edited !== undefined \? edited : previous\?\.enabled \?\? true/);
 });
 
 test("#3115：「切换时保留」在连接页对直连和网关都可见，不再藏在直连供应商编辑里", async () => {

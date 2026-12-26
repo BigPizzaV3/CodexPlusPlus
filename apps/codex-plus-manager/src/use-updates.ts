@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { type RefObject, useEffect, useRef, useState } from "react";
 import type {
   SettingsResult,
   TaskProgress,
@@ -11,11 +11,14 @@ import { isSuccessStatus, normalizeSettings, stringifyError } from "./app-shared
 import { listen } from "@tauri-apps/api/event";
 import type { UpdateProgressEvent } from "./app-support";
 import type { AppCore } from "./app-core";
+import { rebaseSettingsReceipt } from "./settings-rebase";
 
-export type UpdatesDeps = Pick<AppCore, "settings" | "call" | "showNotice" | "setSettings" | "setSettingsForm" | "run">;
+export type UpdatesDeps = Pick<AppCore, "settings" | "call" | "showNotice" | "setSettings" | "setSettingsForm" | "run"> & {
+  settingsRef: RefObject<SettingsResult | null>;
+};
 
 /** 应用更新：检查、后台下载、安装与更新提示。 */
-export function useUpdates({ settings, call, showNotice, setSettings, setSettingsForm, run }: UpdatesDeps) {
+export function useUpdates({ settings, settingsRef, call, showNotice, setSettings, setSettingsForm, run }: UpdatesDeps) {
   const [update, setUpdate] = useState<UpdateResult | null>(null);
   const [updatePrompt, setUpdatePrompt] = useState<UpdateResult | null>(null);
   const updateNotifications = useRef(new UpdateNotifications());
@@ -96,7 +99,7 @@ export function useUpdates({ settings, call, showNotice, setSettings, setSetting
   };
 
   // 「跳过此版本」：本次会话立即生效，并只把这一个键写进 settings.json；
-  // 写完只合并该键和版本号，别处没保存的草稿保持不动。
+  // 回执可能还包含刚轮换的凭据，保留其它本地编辑。
   const skipUpdateVersion = async (version: string) => {
     updateNotifications.current.skipVersion(version);
     setUpdatePrompt(null);
@@ -107,8 +110,13 @@ export function useUpdates({ settings, call, showNotice, setSettings, setSetting
         return;
       }
       const fresh = normalizeSettings(result.settings);
+      const observed = settingsRef.current?.settings;
+      const previous = normalizeSettings(settings?.settings ?? observed ?? result.settings);
       setSettings(result);
-      setSettingsForm((current) => ({ ...current, updateSkippedVersion: fresh.updateSkippedVersion, revision: fresh.revision }));
+      setSettingsForm((current) => ({
+        ...rebaseSettingsReceipt(normalizeSettings(current), previous, fresh, observed && normalizeSettings(observed)),
+        updateSkippedVersion: fresh.updateSkippedVersion,
+      }));
     } catch (error) {
       showNotice(t("跳过此版本"), stringifyError(error), "failed");
     }

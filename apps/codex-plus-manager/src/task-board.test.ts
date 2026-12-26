@@ -281,3 +281,187 @@ test("关页、窗口隐藏或仅剩终态时，不定时扫描会话库", async
   await Promise.all([poll(), poll()]);
   assert.deepEqual(actions, ["taskFiles", "list"]);
 });
+
+async function taskEditor(post: (request: { action: string; patch?: Record<string, string> }) => Promise<object>) {
+  class Control {
+    dataset: Record<string, string> = { codexTaskField: "body" };
+    value = "";
+    title = "";
+    matches() { return true; }
+    closest(selector: string) { return selector === "[data-codex-task-action]" ? this : null; }
+    getAttribute() { return this.dataset.codexTaskAction || "start"; }
+  }
+  const input = new Control();
+  const aside = { dataset: { taskId: "1" }, contains: (el: unknown) => el === input, querySelectorAll: () => [input] };
+  const buttons: Control[] = [];
+  const copied: string[] = [];
+  const banner = {
+    hidden: true,
+    set textContent(_text: string) { buttons.length = 0; },
+    append(_text: string, button: Control) { buttons.push(button); },
+  };
+  let answer: { value: string; text: string } | null = null;
+  const prompts: string[] = [];
+  let navigations = 0;
+  const doc = {
+    activeElement: null as Control | null,
+    createElement: () => new Control(),
+    querySelector(selector: string) {
+      if (selector === "[data-codex-task-banner]") return banner;
+      if (selector === "[data-codex-task-detail]") return aside;
+      return selector === "[data-codex-task-main]" ? {} : null;
+    },
+    querySelectorAll() { navigations++; return []; },
+  };
+  const source = await read(shardPath);
+  const editor = new Function("document", "Element", "postJson", "showToast", "escapeHtml", "codexPlusAsk", "navigator", "markCodexPlusExtensionNode", source + `
+    renderCodexPlusTaskMain = () => {};
+    return {
+      state: codexPlusTaskBoardState, render: renderCodexPlusTaskDetail, poll: codexPlusTaskPoll,
+      input: codexPlusTaskEditField, blur: codexPlusTaskCommitField, click: codexPlusTaskHandleClick,
+      retry: codexPlusTaskRetryEdit
+    };`)(
+    doc, Control, (_url: string, request: Parameters<typeof post>[0]) => post(request), () => {}, String,
+    async (question: { input: { default: string } }) => { prompts.push(question.input.default); return answer; },
+    { clipboard: { writeText: async (text: string) => { copied.push(text); } } },
+    (button: Control) => button,
+  );
+  editor.state.selectedId = 1;
+  editor.state.data = { tasks: [task(1, { body: "原文" })], runs: [] };
+  editor.render();
+  doc.activeElement = input;
+  return {
+    editor, input, buttons, copied, banner, prompts, navigations: () => navigations,
+    type(value: string) { input.value = value; editor.input(input); },
+    blur() { doc.activeElement = null; editor.blur(input); },
+    resolve(value: typeof answer) { answer = value; return editor.retry("1:body"); },
+    start: () => editor.click({ target: new Control(), currentTarget: { isConnected: true } }),
+  };
+}
+
+test("正文聚焦时轮询到外部修改，未输入就失焦只刷新输入框", async () => {
+  const requests: string[] = [];
+  const { editor, blur, input } = await taskEditor(async ({ action }) => {
+    requests.push(action);
+    return { status: "ok", tasks: [task(1, { body: "外部修改" })], runs: [] };
+  });
+  await editor.poll();
+  assert.equal(input.value, "原文");
+  blur();
+  await editor.state.lastWrite;
+  assert.equal(input.value, "外部修改");
+  assert.deepEqual(requests, ["list"]);
+});
+
+test("保存失败后保留正文和编辑基线，开始按钮不会拿旧文件创建草稿", async () => {
+  const requests: string[] = [];
+  const patches: unknown[] = [];
+  const { editor, input, type, blur, start } = await taskEditor(async ({ action, patch }) => {
+    requests.push(action);
+    if (action === "update") {
+      patches.push(patch);
+      return { status: "failed", message: "冲突" };
+    }
+    return { status: "ok", tasks: [task(1, { body: "别人已保存" })], runs: [] };
+  });
+  await editor.poll();
+  type("我的草稿");
+  blur();
+  await start();
+  assert.deepEqual(requests, ["list", "update", "list"]);
+  assert.deepEqual(patches, [{ expectedBody: "原文", body: "我的草稿" }]);
+  assert.equal(input.value, "我的草稿");
+  assert.equal(editor.state.data.tasks[0].body, "别人已保存");
+  assert.equal(editor.state.drafts.size, 1);
+});
+
+test("正文写入期间继续编辑再改回原值，后一笔使用前一笔保存的基线", async () => {
+  const patches: unknown[] = [];
+  const { editor, input, type, blur } = await taskEditor(async ({ patch }) => {
+    patches.push(patch);
+    return { status: "ok", tasks: [task(1, { body: patch?.body })], runs: [] };
+  });
+  type("第一笔");
+  blur();
+  type("原文");
+  blur();
+  await editor.state.lastWrite;
+  assert.deepEqual(patches, [
+    { expectedBody: "原文", body: "第一笔" },
+    { expectedBody: "第一笔", body: "原文" },
+  ]);
+  assert.equal(input.value, "原文");
+  assert.equal(editor.state.drafts.size, 0);
+});
+
+test("第一笔写入到列表重读之间出现外部修改，后一笔只使用自己的写入回执", async () => {
+  const patches: unknown[] = [];
+  const { editor, type, blur, input } = await taskEditor(async ({ action, patch }) => {
+    if (action === "update") {
+      patches.push(patch);
+      if (patches.length === 2) return { status: "failed", message: "冲突" };
+    }
+    return { status: "ok", savedFields: { body: "我的第一笔" }, tasks: [task(1, { body: "外部修改" })], runs: [] };
+  });
+  type("\n我的第一笔");
+  blur();
+  type("我的第二笔");
+  blur();
+  await editor.state.lastWrite;
+  assert.deepEqual(patches[1], { expectedBody: "我的第一笔", body: "我的第二笔" });
+  assert.equal(input.value, "我的第二笔");
+  assert.equal(editor.state.data.tasks[0].body, "外部修改");
+});
+
+test("任务冲突可取消、使用磁盘版本或在最新基线上保存修改", async () => {
+  for (const choice of ["file", "save"]) {
+    const patches: unknown[] = [];
+    const f = await taskEditor(async ({ action, patch }) => {
+      if (action === "update") {
+        patches.push(patch);
+        if (patches.length === 1) return { status: "failed", message: "冲突" };
+      }
+      return { status: "ok", tasks: [task(1, { body: patch?.body || "外部修改" })], runs: [] };
+    });
+    f.type("草稿");
+    f.blur();
+    await f.editor.state.lastWrite;
+    assert.equal(f.buttons[0].dataset.codexTaskAction, "retryEdit");
+    await f.resolve(null);
+    assert.equal(f.input.value, "草稿");
+    assert.equal(f.editor.state.drafts.size, 1);
+    await f.resolve({ value: choice, text: "合并编辑" });
+    await f.editor.state.lastWrite;
+    assert.deepEqual(f.prompts, ["草稿", "草稿"]);
+    assert.equal(f.editor.state.drafts.size, 0);
+    assert.equal(f.input.value, choice === "save" ? "合并编辑" : "外部修改");
+    if (choice === "save") assert.deepEqual(patches[1], { expectedBody: "外部修改", body: "合并编辑" });
+    else assert.equal(patches.length, 1);
+  }
+});
+
+test("准备草稿期间正文再次保存成功时，旧的准备结果不会触发导航", async () => {
+  let finishDraft!: (response: object) => void;
+  const f = await taskEditor(async ({ action, patch }) => {
+    if (action === "prepareDraft") return new Promise<object>(resolve => { finishDraft = resolve; });
+    return { status: "ok", tasks: [task(1, { body: patch?.body })], runs: [] };
+  });
+  const starting = f.start();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  f.type("准备期间的新正文");
+  f.blur();
+  await f.editor.state.lastWrite;
+  finishDraft({ status: "ok", prompt: "旧正文" });
+  await starting;
+  assert.equal(f.navigations(), 0);
+});
+
+test("已超限的文件在警告条提供可复制的原始路径", async () => {
+  const paths = ["/tasks/1.md", "/tasks/2.md"];
+  const f = await taskEditor(async () => ({ status: "ok", tasks: [], runs: [], oversizedFiles: paths }));
+  await f.editor.poll();
+  assert.equal(f.banner.hidden, false);
+  assert.equal(f.buttons[0].dataset.codexTaskAction, "copyOversizedPaths");
+  await f.editor.click({ target: f.buttons[0] });
+  assert.deepEqual(f.copied, [paths.join("\n")]);
+});

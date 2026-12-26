@@ -175,13 +175,40 @@
     codexPlusDshSlotEntries.get(entry.name).add(entry);
     codexPlusDshSlotsChanged();
     return () => {
-      codexPlusDshSlotEntries.get(entry.name)?.delete(entry);
+      const entries = codexPlusDshSlotEntries.get(entry.name);
+      if (!entries?.delete(entry)) return;
+      if (!entries.size) codexPlusDshSlotEntries.delete(entry.name);
       codexPlusDshSlotsChanged();
     };
   }
 
   function codexPlusDshEntriesOf(name) {
     return [...(codexPlusDshSlotEntries.get(name) ?? [])].sort((left, right) => left.order - right.order);
+  }
+
+  // 同名贡献后注册的优先。回滚时恢复上一份，跳过期间已被其他模块撤销的条目。
+  const codexPlusDshRemovedEntries = new WeakMap();
+  function codexPlusDshRegisterValue(registry, key, value, refresh) {
+    const isMap = registry instanceof Map;
+    const current = () => isMap ? registry.get(key) : registry[key];
+    const publish = (entry) => {
+      if (isMap) {
+        if (entry) registry.set(key, entry);
+        else registry.delete(key);
+      } else if (entry) registry[key] = entry;
+      else delete registry[key];
+      refresh?.();
+    };
+    let previous = current();
+    publish(value);
+    return () => {
+      if (current() !== value) {
+        codexPlusDshRemovedEntries.set(value, previous);
+        return;
+      }
+      while (codexPlusDshRemovedEntries.has(previous)) previous = codexPlusDshRemovedEntries.get(previous);
+      publish(previous);
+    };
   }
 
   /** 一个可订阅的快照（dsh 的 ObservableSnapshot），给 useSyncExternalStore 用。 */
@@ -192,8 +219,9 @@
     return {
       getSnapshot: () => value,
       subscribe(listener) {
+        const first = !listeners.size;
         listeners.add(listener);
-        if (listeners.size === 1 && typeof start === "function") stop = start((next) => {
+        if (first && typeof start === "function") stop = start((next) => {
           value = next;
           for (const item of [...listeners]) {
             try { item(); } catch {}
@@ -214,6 +242,116 @@
         }
       },
     };
+  }
+
+  /** 一个配套拓展可加载多个前端模块。各自记录撤销函数，失败时只回滚这一份。 */
+  function codexPlusDshModuleScope(ctx, fail) {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const disposers = new Set();
+    let pending = [];
+    let running;
+    const report = (error) => fail(`清理出错：${error?.message || error}`);
+    const cleanup = (list) => {
+      const tasks = [];
+      for (const dispose of list.reverse()) {
+        try {
+          const result = dispose();
+          if (result && typeof result.then === "function") tasks.push(Promise.resolve(result).catch(report));
+        } catch (error) { report(error); }
+      }
+      if (tasks.length) return Promise.all(tasks);
+    };
+    const track = (dispose) => {
+      if (typeof dispose !== "function") return () => {};
+      if (signal.aborted) {
+        void cleanup([dispose]);
+        return () => {};
+      }
+      const revoke = () => {
+        if (disposers.delete(revoke)) return dispose();
+      };
+      disposers.add(revoke);
+      return revoke;
+    };
+    const release = ctx.effect(() => () => {
+      if (signal.aborted) return;
+      controller.abort();
+      pending = null;
+      const tasks = [...disposers];
+      // 拓展整体卸载时向 prepareReload 传递仍在进行的初始化。单模块超时回滚则不再等它。
+      if (ctx.disposed && running) {
+        const task = running;
+        tasks.push(() => task);
+      }
+      return cleanup(tasks);
+    });
+    const effect = (callback) => {
+      if (signal.aborted || ctx.disposed) return () => {};
+      const result = callback();
+      if (result && typeof result.then === "function") {
+        let cancelled = false;
+        let settled = false;
+        let dispose;
+        const task = Promise.resolve(result).then((value) => {
+          if (typeof value !== "function") return;
+          if (cancelled || signal.aborted) return value();
+          dispose = value;
+        }).finally(() => { settled = true; });
+        // apply 自身抛错时同样接住未完成的初始化，迟到的撤销函数仍会执行。
+        task.catch((error) => { if (!pending) report(error); });
+        pending?.push(task);
+        return track(() => {
+          cancelled = true;
+          if (!settled && !dispose && ctx.disposed) return task;
+          return dispose?.();
+        });
+      }
+      if (result && typeof result.next === "function" && typeof result[Symbol.iterator] === "function") {
+        const group = [];
+        const revoke = track(() => cleanup(group.splice(0)));
+        for (const dispose of result) if (typeof dispose === "function") group.push(dispose);
+        return revoke;
+      }
+      return track(result);
+    };
+    const start = async (apply) => {
+      let timer;
+      let cancel;
+      const interrupted = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("apply 超过 15 秒未完成")), 15000);
+        cancel = () => reject(new Error("拓展实例已卸载"));
+        signal.addEventListener("abort", cancel, { once: true });
+      });
+      const run = async () => {
+        try {
+          const result = await apply();
+          if (typeof result === "function") {
+            if (signal.aborted) return result();
+            track(result);
+          }
+          while (pending?.length) await Promise.all(pending.splice(0));
+          pending = null;
+        } catch (error) {
+          // 自己回滚时保留原错误，等待异步清理也计入本模块的启动期限。
+          signal.removeEventListener("abort", cancel);
+          await release();
+          throw error;
+        }
+      };
+      try {
+        running = run();
+        await Promise.race([running, interrupted]);
+      } catch (error) {
+        void release();
+        throw error;
+      } finally {
+        running = undefined;
+        clearTimeout(timer);
+        signal.removeEventListener("abort", cancel);
+      }
+    };
+    return { signal, effect, start };
   }
 
   async function codexPlusRunDshClient(ctx, modules, options = {}) {
@@ -297,14 +435,12 @@
     // 当前会话：轮询 Codex 当前打开的会话 id（切会话没有事件可听），变了才通知订阅者。
     const selection = codexPlusDshSnapshotStore({ sessionId: codexPlusCurrentSessionId() || undefined }, (set) => {
       if (!stillActive()) return () => {};
-      let last = codexPlusCurrentSessionId() || undefined;
-      return startManagedInterval(() => {
+      const sync = () => {
         const next = codexPlusCurrentSessionId() || undefined;
-        if (next !== last) {
-          last = next;
-          set({ sessionId: next });
-        }
-      }, 800);
+        if (next !== selection.getSnapshot().sessionId) set({ sessionId: next });
+      };
+      sync();
+      return startManagedInterval(sync, 800);
     });
     const uiWorkspace = { selection, clearMain() {} };
     // 会话运行状态：拓展内核的 agent/status（running / idle / aborted）按会话记下来，给 useSessionStatus。
@@ -354,43 +490,72 @@
          * 流式调用（如 typert 的 stream 方法）：后台在插件常驻进程里打开流，这里分批拉取；uplink 的值逐个送上去。
          * signal 取消或迭代提前结束时关掉流。
          */
-        open(channel, endpoint, payload, signal, uplink) {
+        open(channel, endpoint, payload, signal, uplink, finishUplink) {
           return (async function* () {
-            const opened = await ctx.backend.call("rpcOpen", { channel, endpoint, payload }, { timeout: 120000 });
-            if (!opened?.ok) {
-              const failure = opened?.error || { code: "EMPTY", message: "插件没有打开这个流" };
-              throw Object.assign(new Error(failure.message), { code: failure.code, details: failure.details });
+            if (signal?.aborted || !stillActive()) {
+              finishUplink?.();
+              return;
             }
-            const id = opened.id;
+            const opening = Promise.resolve(ctx.backend.call("rpcOpen", { channel, endpoint, payload }, { timeout: 120000 }));
+            let opened;
             let closed = false;
+            let closing;
+            let revoke;
+            const active = () => !closed && !signal?.aborted && stillActive();
+            const closeOpened = (stream) => {
+              if (stream?.ok) return ctx.backend.call("rpcClose", { id: stream.id });
+            };
             const close = () => {
-              if (closed) return;
+              if (closed) return closing;
               closed = true;
-              ctx.backend.call("rpcClose", { id }).catch(() => {});
+              finishUplink?.();
+              // 取消时可能还没有流 id；销毁实例也要等迟到的 id 关闭后再释放后台。
+              closing = (opened ? Promise.resolve(closeOpened(opened)) : opening.then(closeOpened)).catch(() => {});
+              // 取消后消费者未必再调用 next()，立即解绑销毁回调。
+              revoke?.();
+              return closing;
             };
             signal?.addEventListener?.("abort", close, { once: true });
-            if (uplink && typeof uplink[Symbol.asyncIterator] === "function") {
-              void (async () => {
-                for await (const item of uplink) {
-                  if (closed) return;
-                  await ctx.backend.call("rpcPush", { id, items: [item] });
-                }
-                if (!closed) await ctx.backend.call("rpcPush", { id, items: [], end: true });
-              })().catch(() => {});
-            }
+            revoke = ctx.on("dispose", close);
             try {
-              while (!closed) {
+              opened = await opening;
+              if (!active()) return;
+              if (!opened?.ok) {
+                const failure = opened?.error || { code: "EMPTY", message: "插件没有打开这个流" };
+                throw Object.assign(new Error(failure.message), { code: failure.code, details: failure.details });
+              }
+              const id = opened.id;
+              if (uplink && typeof uplink[Symbol.asyncIterator] === "function") {
+                void (async () => {
+                  for await (const item of uplink) {
+                    if (!active()) return;
+                    await ctx.backend.call("rpcPush", { id, items: [item] });
+                    if (!active()) return;
+                  }
+                  if (active()) await ctx.backend.call("rpcPush", { id, items: [], end: true });
+                })().catch(() => {});
+              }
+              while (active()) {
                 const batch = await ctx.backend.call("rpcPull", { id, waitMs: 1000 }, { timeout: 30000 });
-                for (const item of batch?.items || []) yield item;
+                if (!active()) return;
+                for (const item of batch?.items || []) {
+                  if (!active()) return;
+                  yield item;
+                }
+                if (!active()) return;
                 if (batch?.error) throw Object.assign(new Error(batch.error.message), { code: batch.error.code, details: batch.error.details });
                 if (batch?.done) {
                   closed = true;
+                  finishUplink?.();
                   return;
                 }
               }
+            } catch (error) {
+              if (active()) throw error;
             } finally {
               signal?.removeEventListener?.("abort", close);
-              close();
+              void close();
+              revoke?.();
             }
           })();
         },
@@ -492,14 +657,13 @@
       keyTarget.addEventListener("keyup", keyup, true);
       for (const type of ["compositionstart", "compositionend", "focusin", "pointerdown"]) document.addEventListener(type, reset, true);
       globalThis.addEventListener?.("blur", blur);
-      keyboard = () => {
+      keyboard = ctx.effect(() => () => {
         keyTarget.removeEventListener?.("keydown", keydown, true);
         keyTarget.removeEventListener?.("keyup", keyup, true);
         for (const type of ["compositionstart", "compositionend", "focusin", "pointerdown"]) document.removeEventListener?.(type, reset, true);
         globalThis.removeEventListener?.("blur", blur);
         keyboard = null;
-      };
-      ctx.effect(() => () => keyboard?.());
+      });
     };
     const shortcutsService = {
       runtime: "web",
@@ -515,19 +679,18 @@
         const normalized = codexPlusDshNormalizeBinding(binding, mac);
         const id = String(command?.id || "");
         const label = typeof command?.label === "function" ? command.label() : id;
-        catalogRows.set(id, { id, label, aliases: command?.aliases ?? [], keys: codexPlusDshBindingKeys(normalized, mac), aria: normalized && !normalized.secondCode ? codexPlusDshShortcutKey(binding) : undefined, binding: normalized, modified: false, conflicts: [], issue: normalized ? null : "unsupported-key" });
-        refreshCatalog();
-        const removeRow = () => {
-          catalogRows.delete(id);
-          refreshCatalog();
-        };
+        const removeRow = codexPlusDshRegisterValue(catalogRows, id, {
+          id, label, aliases: command?.aliases ?? [], keys: codexPlusDshBindingKeys(normalized, mac),
+          aria: normalized && !normalized.secondCode ? codexPlusDshShortcutKey(binding) : undefined,
+          binding: normalized, modified: false, conflicts: [], issue: normalized ? null : "unsupported-key",
+        }, refreshCatalog);
         if (normalized?.secondCode) {
           // 双键组合：Codex++ 的快捷键只认一个键，由这里的键盘监听匹配。
-          const entry = { command, binding: normalized };
-          chordCommands.set(id, entry);
+          const removeChord = codexPlusDshRegisterValue(chordCommands, id, { command, binding: normalized });
           installKeyboard();
           return () => {
-            if (chordCommands.get(id) === entry) chordCommands.delete(id);
+            removeChord();
+            if (!chordCommands.size && !fixedListeners.size) keyboard?.();
             removeRow();
           };
         }
@@ -558,18 +721,19 @@
       registerFixed(command) {
         const id = String(command?.id || "");
         const bindings = (Array.isArray(command?.bindings) ? command.bindings : []).map((binding) => codexPlusDshNormalizeBinding(binding, mac)).filter(Boolean);
-        fixedRows.set(id, { id, label: typeof command?.label === "function" ? command.label() : id, keys: Array.isArray(command?.keys) ? command.keys : [], bindings, group: command?.group ?? "application" });
-        refreshFixed();
-        return () => {
-          fixedRows.delete(id);
-          refreshFixed();
-        };
+        return codexPlusDshRegisterValue(fixedRows, id, {
+          id, label: typeof command?.label === "function" ? command.label() : id,
+          keys: Array.isArray(command?.keys) ? command.keys : [], bindings, group: command?.group ?? "application",
+        }, refreshFixed);
       },
       observeFixedInput(listener) {
         if (typeof listener !== "function") return () => {};
         fixedListeners.add(listener);
         installKeyboard();
-        return () => fixedListeners.delete(listener);
+        return () => {
+          fixedListeners.delete(listener);
+          if (!chordCommands.size && !fixedListeners.size) keyboard?.();
+        };
       },
       describeBinding: (binding) => {
         const normalized = codexPlusDshNormalizeBinding(binding, mac);
@@ -660,11 +824,22 @@
     }
     const mount = (container, Component, props) => {
       const root = reactDomClient.createRoot(container);
-      root.render(React.createElement(Boundary, null, React.createElement(Component, props)));
       // React 不允许在渲染过程中同步卸载另一棵树：挪到微任务里。
-      return () => queueMicrotask(() => {
-        try { root.unmount(); } catch {}
-      });
+      let mounted = true;
+      const unmount = () => {
+        if (!mounted) return;
+        mounted = false;
+        queueMicrotask(() => {
+          try { root.unmount(); } catch {}
+        });
+      };
+      try {
+        root.render(React.createElement(Boundary, null, React.createElement(Component, props)));
+      } catch (error) {
+        unmount();
+        throw error;
+      }
+      return unmount;
     };
     // 子插槽与 factory 的渲染：订阅跨包登记表，登记变化时重画；每个条目各自的错误边界。
     const useSlotRevision = () => React.useSyncExternalStore((listener) => {
@@ -764,15 +939,21 @@
         fail,
         element: (extra, key) => React.createElement(Boundary, { key }, React.createElement(Component, props(extra))),
       };
-      const unregister = ctx.effect(() => codexPlusDshAddSlotEntry(entry));
+      const unregister = codexPlusDshAddSlotEntry(entry);
       if (!target) {
         unmappedNames.add(name);
         return unregister;
       }
-      const dispose = mapToCodex(target, { name, Component, options, order, props, label, id });
+      let dispose;
+      try {
+        dispose = mapToCodex(target, { name, Component, options, order, props, label, id });
+      } catch (error) {
+        unregister();
+        throw error;
+      }
       return () => {
         unregister();
-        dispose?.();
+        return dispose?.();
       };
     };
     const mapToCodex = (target, { name, Component, options, order, props, label, id }) => {
@@ -856,10 +1037,8 @@
           fail(`插槽 ${key} 的注册出错：${error?.message || error}`);
           return () => {};
         }
-        const disposers = typeof result === "function" ? [result] : result && typeof result[Symbol.iterator] === "function" ? [...result] : [];
-        return ctx.effect(() => () => disposers.forEach((dispose) => {
-          try { dispose?.(); } catch {}
-        }));
+        // 交给所属模块的 effect 统一处理单个或一组撤销函数。
+        return typeof result?.[Symbol.iterator] === "function" ? result[Symbol.iterator]() : result;
       },
       entries: () => [...codexPlusDshSlotEntries.values()].flatMap((set) => [...set]).map(({ id, name, key, order }) => ({ id, name, key, order })),
       entriesOfSlot: (key) => codexPlusDshEntriesOf(String(key)).map(({ id, name, key: entryKey, order }) => ({ id, name, key: entryKey, order })),
@@ -868,7 +1047,7 @@
       onEntryError: () => () => {},
       subscribe(listener) {
         codexPlusDshSlotListeners.add(listener);
-        return ctx.effect(() => () => codexPlusDshSlotListeners.delete(listener));
+        return () => codexPlusDshSlotListeners.delete(listener);
       },
       // factory：别的插件经 renderFactorySlot(name, props, { slots }) 渲染，useFactorySlot 取局部子插槽。
       registerFactory(options = {}, Component) {
@@ -894,17 +1073,12 @@
             ...standardProps(codexPlusCurrentSessionId() || undefined), t, store, ...face, ...extra,
           })),
         };
-        codexPlusDshFactories.set(name, factory);
-        codexPlusDshSlotsChanged();
-        return ctx.effect(() => () => {
-          if (codexPlusDshFactories.get(name) === factory) codexPlusDshFactories.delete(name);
-          codexPlusDshSlotsChanged();
-        });
+        return codexPlusDshRegisterValue(codexPlusDshFactories, name, factory, codexPlusDshSlotsChanged);
       },
     };
     // typert 的前端半边（dsh 的 ctx.remote）：ctx.remote.<namespace>.<method>(...) 经 connection.rpc 的 /api 通道调宿主半边
     // 登记的类型化方法；stream 方法返回可迭代的句柄（send / end / dispose）。描述清单向宿主要一次，$mount 可以再补。
-    const remoteNamespaces = {};
+    const remoteNamespaces = new Map();
     const remoteFailure = (result) => Object.assign(new Error(result?.error?.message || "调用失败"), { code: result?.error?.code, details: result?.error?.details });
     const remotePayload = (descriptor, args) => {
       if (!descriptor?.parameters) return { positional: args };
@@ -914,11 +1088,11 @@
       });
       return { args: named };
     };
-    const remoteMethod = (namespace, method, descriptor) => {
+    const remoteMethod = (namespace, method, descriptor, rpc) => {
       const endpoint = `${namespace}/${method}`;
       if (descriptor?.mode !== "stream") {
         return async (...args) => {
-          const result = await connection.rpc.call("/api", endpoint, remotePayload(descriptor, args));
+          const result = await rpc.call("/api", endpoint, remotePayload(descriptor, args));
           if (!result?.ok) throw remoteFailure(result);
           return result.value;
         };
@@ -943,113 +1117,152 @@
             await new Promise((done) => { wake = done; });
           }
         })() : undefined;
-        const items = connection.rpc.open("/api", endpoint, remotePayload(descriptor, args), controller.signal, uplink);
+        const end = () => {
+          ended = true;
+          resume();
+        };
+        const items = rpc.open("/api", endpoint, remotePayload(descriptor, args), controller.signal, uplink, end);
         return {
           [Symbol.asyncIterator]: () => items[Symbol.asyncIterator](),
           send(item) {
+            if (ended) return;
             queue.push(item);
             resume();
           },
-          end() {
-            ended = true;
-            resume();
-          },
+          end,
           dispose() {
             controller.abort();
-            ended = true;
-            resume();
+            end();
           },
         };
       };
     };
     const addRemoteDescriptor = (descriptor) => {
       if (!descriptor?.namespace || !descriptor?.method) return;
-      const namespace = (remoteNamespaces[descriptor.namespace] ||= {});
-      namespace[descriptor.method] = remoteMethod(descriptor.namespace, descriptor.method, {
+      const { namespace, method } = descriptor;
+      const methods = remoteNamespaces.get(namespace) || Object.create(null);
+      const entry = {
         mode: descriptor.mode,
         uplink: Boolean(descriptor.uplink),
         parameters: (descriptor.parameters || []).map((parameter) => ({ wire: parameter.wire, optional: Boolean(parameter.optional || parameter.acceptsUndefined) })),
+      };
+      remoteNamespaces.set(namespace, methods);
+      return codexPlusDshRegisterValue(methods, method, entry, () => {
+        if (!Object.keys(methods).length) remoteNamespaces.delete(namespace);
       });
-      services[`remote.${descriptor.namespace}`] = namespace;
-    };
-    const remote = new Proxy({
-      async $mount(contribution) {
-        for (const descriptor of contribution?.descriptors || []) addRemoteDescriptor(descriptor);
-        return async () => {};
-      },
-      // 宿主转发的事件：对上 Codex++ 拓展内核的同名事件（agent/status 等）。
-      $on: (event, listener) => ctx.on(String(event), listener),
-    }, {
-      get(target, key) {
-        if (key in target) return target[key];
-        if (typeof key !== "string" || key === "then") return undefined;
-        // 没有描述的 namespace 也能调：按位置传参，由宿主半边按它登记的描述对上参数。
-        return remoteNamespaces[key] || new Proxy({}, {
-          get: (_inner, method) => (typeof method === "string" && method !== "then" ? remoteMethod(key, method) : undefined),
-        });
-      },
-    });
-
-    const services = {
-      slots, locale: localeService, sessions: clientSessions, workspaces: { list: workspaceList }, uiWorkspace,
-      shortcuts: shortcutsService, commandUi, theme: themeService, inputTriggers, connection, remote,
     };
     // Cordis 的 ready / dispose 只对本插件包：ready 在全部 apply 跑完后发，dispose 随拓展卸载。
-    const readyHandlers = [];
+    const readyHandlers = new Set();
     let ready = false;
-    const clientCtx = new Proxy({
-      get: (name) => services[name],
-      effect(callback) {
-        const result = callback();
-        if (typeof result === "function") return ctx.effect(() => result);
-        if (result && typeof result.next === "function") {
-          // generator effect：yield 出来的撤销函数随拓展卸载。
-          const disposers = [];
-          for (let step = result.next(); !step.done; step = result.next()) if (typeof step.value === "function") disposers.push(step.value);
-          return ctx.effect(() => () => disposers.reverse().forEach((dispose) => {
-            try { dispose(); } catch {}
-          }));
-        }
-        return () => {};
-      },
-      on(event, handler) {
-        if (event === "ready") {
-          if (ready) queueMicrotask(() => handler());
-          else readyHandlers.push(handler);
-          return () => {
-            const index = readyHandlers.indexOf(handler);
-            if (index >= 0) readyHandlers.splice(index, 1);
-          };
-        }
-        if (event === "dispose") return ctx.effect(() => handler);
-        return ctx.on(String(event), handler);
-      },
-      emit: (event, ...args) => ctx.emit(String(event), ...args),
-      // 可选依赖的激活写法：依赖都在才调用；Codex 里没有的服务不调用，也不算错（Cordis 同样只是不激活）。
-      inject(names, callback) {
-        const list = Array.isArray(names) ? names : Object.keys(names || {});
-        const missing = list.filter((item) => !(item in services));
-        if (missing.length) {
-          console.info(`[dsh ${packageName}] ctx.inject 的 ${missing.join("、")} 在 Codex 里没有，这一段不激活`);
-          return () => {};
-        }
-        return clientCtx.effect(() => callback(clientCtx));
-      },
-      setTimeout: (handler, delay) => ctx.setTimeout(handler, delay),
-      setInterval: (handler, delay) => ctx.setInterval(handler, delay),
-      logger: Object.assign((scope) => console.info.bind(console, `[dsh ${packageName}:${scope}]`), {
-        info: console.info.bind(console, `[dsh ${packageName}]`),
-        warn: console.warn.bind(console, `[dsh ${packageName}]`),
-        error: console.error.bind(console, `[dsh ${packageName}]`),
-        debug: () => {},
-      }),
-    }, {
-      get(target, key) {
-        if (key in target) return target[key];
-        if (typeof key === "string" && key in services) return services[key];
-        return undefined;
-      },
-    });
+    const createClientContext = (scope) => {
+      // 服务数据按包共享，注册和订阅的撤销句柄只归调用模块。
+      const scoped = (service, names) => {
+        const result = { ...service };
+        for (const name of names) result[name] = (...args) => scope.effect(() => service[name](...args));
+        return result;
+      };
+      const store = (snapshot) => scoped(snapshot, ["subscribe"]);
+      const rpc = {
+        ...connection.rpc,
+        open(channel, endpoint, payload, signal, uplink, finishUplink) {
+          const lifetime = signal ? AbortSignal.any([signal, scope.signal]) : scope.signal;
+          return connection.rpc.open(channel, endpoint, payload, lifetime, uplink, finishUplink);
+        },
+      };
+      const namespaces = new Map();
+      const remote = new Proxy({
+        async $mount(contribution) {
+          const revoke = scope.effect(function* () {
+            for (const descriptor of contribution?.descriptors || []) yield addRemoteDescriptor(descriptor);
+          });
+          return async () => revoke();
+        },
+        $on: (event, listener) => scope.effect(() => ctx.on(String(event), listener)),
+      }, {
+        get(target, name) {
+          if (name in target) return target[name];
+          if (typeof name !== "string" || name === "then") return undefined;
+          if (!namespaces.has(name)) {
+            namespaces.set(name, new Proxy(remoteNamespaces.get(name) || {}, {
+              get(_methods, method) {
+                if (typeof method !== "string" || method === "then") return undefined;
+                // 未提供描述的 namespace 仍可按位置传参。
+                const methods = remoteNamespaces.get(name);
+                if (methods && !methods[method]) return undefined;
+                return remoteMethod(name, method, methods?.[method], rpc);
+              },
+            }));
+          }
+          return namespaces.get(name);
+        },
+      });
+      const services = {
+        slots: scoped(slots, ["register", "inject", "subscribe", "registerFactory"]),
+        locale: scoped(localeService, ["register", "subscribe"]),
+        sessions: { ...clientSessions, list: store(sessionList) },
+        workspaces: { list: store(workspaceList) },
+        uiWorkspace: { ...uiWorkspace, selection: store(selection) },
+        shortcuts: {
+          ...scoped(shortcutsService, ["register", "registerFixed", "observeFixedInput"]),
+          catalog: store(shortcutCatalog), fixedCatalog: store(fixedCatalog), config: store(shortcutsService.config),
+        },
+        commandUi: scoped(commandUi, ["register"]),
+        theme: scoped(themeService, ["register"]),
+        inputTriggers,
+        connection: { ...connection, rpc, generation: store(connection.generation), state: store(connectionState) },
+        remote,
+      };
+      const serviceFor = (name) => {
+        if (typeof name !== "string") return undefined;
+        if (name.startsWith("remote.") && remoteNamespaces.has(name.slice(7))) return remote[name.slice(7)];
+        return services[name];
+      };
+      const clientCtx = new Proxy({
+        get: serviceFor,
+        effect: scope.effect,
+        on(event, handler) {
+          if (event === "ready") {
+            return scope.effect(() => {
+              const run = () => {
+                if (readyHandlers.delete(run) && !scope.signal.aborted && stillActive()) return handler();
+              };
+              readyHandlers.add(run);
+              if (ready) queueMicrotask(run);
+              return () => readyHandlers.delete(run);
+            });
+          }
+          if (event === "dispose") return scope.effect(() => handler);
+          return scope.effect(() => ctx.on(String(event), handler));
+        },
+        emit: (event, ...args) => ctx.emit(String(event), ...args),
+        inject(names, callback) {
+          const list = Array.isArray(names) ? names : Object.keys(names || {});
+          const missing = list.filter((item) => !serviceFor(item));
+          if (missing.length) {
+            console.info(`[dsh ${packageName}] ctx.inject 的 ${missing.join("、")} 在 Codex 里没有，这一段不激活`);
+            return () => {};
+          }
+          return scope.effect(() => callback(clientCtx));
+        },
+        setTimeout(handler, delay) {
+          const cancel = scope.effect(() => ctx.setTimeout(() => {
+            cancel();
+            handler();
+          }, delay));
+          return cancel;
+        },
+        setInterval: (handler, delay) => scope.effect(() => ctx.setInterval(handler, delay)),
+        logger: Object.assign((name) => console.info.bind(console, `[dsh ${packageName}:${name}]`), {
+          info: console.info.bind(console, `[dsh ${packageName}]`),
+          warn: console.warn.bind(console, `[dsh ${packageName}]`),
+          error: console.error.bind(console, `[dsh ${packageName}]`),
+          debug: () => {},
+        }),
+      }, {
+        get: (target, key) => key in target ? target[key] : serviceFor(key),
+      });
+      return clientCtx;
+    };
 
     const builtinModules = {
       react: React,
@@ -1090,14 +1303,16 @@
       const inject = Array.isArray(plugin?.inject)
         ? plugin.inject
         : Object.entries(plugin?.inject || {}).filter(([, spec]) => spec?.required !== false).map(([name]) => name);
-      const missing = inject.filter((name) => !(name in services));
-      if (missing.length) {
-        fail(`${entry?.id || packageName} 依赖 ${missing.join("、")}，Codex 里没有这些前端服务，不加载`);
-        continue;
-      }
       try {
-        await apply(clientCtx, options.config ?? {});
+        const scope = codexPlusDshModuleScope(ctx, fail);
+        await scope.start(() => {
+          const clientCtx = createClientContext(scope);
+          const missing = inject.filter((name) => !clientCtx.get(name));
+          if (missing.length) throw new Error(`依赖 ${missing.join("、")}，Codex 里没有这些前端服务，不加载`);
+          return apply(clientCtx, options.config ?? {});
+        });
       } catch (error) {
+        if (!stillActive()) return;
         fail(`${entry?.id || packageName} 的 apply 出错：${error?.stack || error?.message || error}`);
       }
     }
@@ -1106,11 +1321,11 @@
     // 对不上 Codex++ 位置的插槽：给页面一点时间画出父组件，仍没人渲染才记一条说明。
     if (unmappedNames.size) {
       ctx.setTimeout(() => {
-        const orphaned = [...unmappedNames].filter((name) => !codexPlusDshRequestedSlots.has(name));
+        const orphaned = [...unmappedNames].filter((name) => codexPlusDshSlotEntries.has(name) && !codexPlusDshRequestedSlots.has(name));
         if (orphaned.length) fail(`插槽 ${orphaned.join("、")} 在 Codex 里没有对应位置，也没有别的 dsh 组件渲染它，不会显示`);
       }, 3000);
     }
-    for (const handler of readyHandlers.splice(0)) {
+    for (const handler of [...readyHandlers]) {
       try {
         await handler();
       } catch (error) {

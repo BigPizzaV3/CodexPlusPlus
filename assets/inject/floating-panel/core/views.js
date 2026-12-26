@@ -447,7 +447,17 @@
   }
 
   function attachNextEvents() {
+    const snapshot = state.promptContext && Object.freeze({ ...state.promptContext });
+    const epoch = state.stepwiseEpoch;
     state.panel.querySelectorAll(".csw-row").forEach((button) => {
+      const index = Number(button.dataset.index);
+      const prompt = state.prompts[index]?.prompt;
+      const select = (detail) => {
+        if (!button.isConnected || !contextMatches(snapshot) || !contextMatches(state.promptContext)
+          || epoch !== state.stepwiseEpoch || state.prompts[index]?.prompt !== prompt) return;
+        showPromptPreview(button, true);
+        selectPrompt(button, promptClickSubmits(detail));
+      };
       button.addEventListener("pointerenter", () => schedulePromptPreview(button));
       button.addEventListener("pointerleave", cancelScheduledPromptPreview);
       button.addEventListener("focus", () => showPromptPreview(button, true));
@@ -456,18 +466,14 @@
           event.preventDefault();
           if (state.promptClickTimer) window.clearTimeout(state.promptClickTimer);
           state.promptClickTimer = 0;
-          showPromptPreview(button, true);
-          selectPrompt(button, promptClickSubmits(event.detail));
+          select(event.detail);
           return;
         }
 
         if (state.promptClickTimer) window.clearTimeout(state.promptClickTimer);
-        const generation = state.runtimeGeneration;
         state.promptClickTimer = window.setTimeout(() => {
           state.promptClickTimer = 0;
-          if (!isCurrentRuntime(generation) || !button.isConnected) return;
-          showPromptPreview(button, true);
-          selectPrompt(button, promptClickSubmits(1));
+          select(1);
         }, PROMPT_CLICK_DELAY_MS);
       });
       button.addEventListener("dblclick", (event) => event.preventDefault());

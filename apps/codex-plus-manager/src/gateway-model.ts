@@ -123,6 +123,7 @@ export type GatewayPoolEntry = {
   protocol: "responses" | "chatCompletions" | "anthropicMessages" | "gemini";
   official: boolean;
   models: string[];
+  defaultModel?: string;
   nonNativeModels?: string[];
   keyCount: number;
   /** 后端旧版没有这两个字段（直连模式里挑出来的供应商列表）。 */
@@ -248,6 +249,8 @@ export type CredentialSettings = {
 /** 一个 Key 或登录账号（打码）。`id` 是凭据标识：第一个账号是 primary / official。 */
 export type CredentialView = {
   id: string;
+  /** 后端生成的编辑版本，同一槽位更换凭据或修改设置后失效。 */
+  revision?: string;
   kind: "account" | "key";
   label: string;
   /** 用户给 API Key 填写的备注名（#3367）。 */
@@ -2156,8 +2159,19 @@ export function providerInput(draft: ProviderDraft) {
     price: priceFromDraft(draft),
     modelPrices: draft.modelPrices ?? null,
     proxy: draft.proxy.trim(),
-    stripImageGenerationTool: draft.stripImageGenerationTool === true,
     ...(draft.subscriptionPolicy !== undefined ? { subscriptionPolicy: draft.subscriptionPolicy } : {}),
+    ...providerRelayOptions(draft),
+    ...(draft.maxOutputTokens !== undefined
+      ? { maxOutputTokens: parsedMaxOutput && Number.isFinite(parsedMaxOutput) ? parsedMaxOutput : 0 }
+      : {}),
+    ...(draft.customHeaders !== undefined ? { customHeaders: providerHeaderInputs(draft.customHeaders) } : {}),
+  };
+}
+
+/** 直连和共享池从同一表单创建供应商时使用相同的协议选项。 */
+export function providerRelayOptions(draft: ProviderDraft) {
+  return {
+    stripImageGenerationTool: draft.stripImageGenerationTool === true,
     stripResponsesImageDetail: draft.stripResponsesImageDetail === true,
     stripResponsesOutputEncryptedContent: draft.stripResponsesOutputEncryptedContent === true,
     imageCompress: imageCompressionForProtocol(draft.imageCompress, draft.protocol),
@@ -2166,10 +2180,6 @@ export function providerInput(draft: ProviderDraft) {
     localCompactionPromptAtEnd: draft.localCompactionPromptAtEnd === true,
     multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",
     compactionModel: draft.compactionModel?.trim() ?? "",
-    ...(draft.maxOutputTokens !== undefined
-      ? { maxOutputTokens: parsedMaxOutput && Number.isFinite(parsedMaxOutput) ? parsedMaxOutput : 0 }
-      : {}),
-    ...(draft.customHeaders !== undefined ? { customHeaders: providerHeaderInputs(draft.customHeaders) } : {}),
   };
 }
 

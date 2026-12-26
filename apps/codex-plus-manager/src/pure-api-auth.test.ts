@@ -12,6 +12,7 @@ import { aggregateMemberCandidates, isAggregateProfile, isOfficialLoginMemberPro
 import { relayProfileWithNormalizedApiKeys, relayProfileWithUpdatedApiKey } from "./provider-api-keys.ts";
 import { resolveProviderName, tomlSectionStringValue } from "./provider-name.ts";
 import { readAppSource } from "./app-source.test-helper.ts";
+import { tomlSyntaxLines as tomlStructureMask } from "./context-config-text.ts";
 
 // 执行 App 中实际使用的配置 helper，避免把另一份实现复制进测试。
 const source = readAppSource() + "\n" + readFileSync(new URL("./relay-profile-editing.ts", import.meta.url), "utf8")
@@ -32,7 +33,6 @@ const names = new Set([
   "isAggregateRelayProfile",
   "tomlQuotedValue", "tomlDottedKeyPath", "tomlKeyPathName", "codexProviderSectionName",
   "tomlKeyAssignment", "tomlInlineComment",
-  "tomlStructureMask",
 ]);
 const helpers = app.statements.filter((node) =>
   ts.isFunctionDeclaration(node) && node.name && names.has(node.name.text));
@@ -42,6 +42,7 @@ const code = ts.transpileModule(helpers.map((node) => node.getText(app).replace(
 }).outputText;
 const context = vm.createContext({
   exports: {},
+  tomlStructureMask,
   PROTOCOL_PROXY_BASE_URL: "http://127.0.0.1:57321/v1",
   CHAT_UPSTREAM_BASE_URL_KEY: "codex_plus_chat_base_url",
   requiresLocalForwarding, normalizeRelayModelRoutes, sessionProviderForProtocol, modelSlugFromRowName, suffixWindowString,

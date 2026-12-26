@@ -56,12 +56,12 @@ export function isVersionSkipped(candidate: string, skipped: string): boolean {
   const a = prerelease(candidate);
   const b = prerelease(skipped);
   if (!a || !b) return !b;
-  const identifiers = (value: string) => value.split(".").map(part => /^\d+$/.test(part) ? Number(part) : part);
+  const identifiers = (value: string) => value.split(".").map(part => /^\d+$/.test(part) ? BigInt(part) : part);
   const from = identifiers(a);
   const to = identifiers(b);
   for (let index = 0; index < Math.min(from.length, to.length); index++) {
     if (from[index] === to[index]) continue;
-    if (typeof from[index] !== typeof to[index]) return typeof from[index] === "number";
+    if (typeof from[index] !== typeof to[index]) return typeof from[index] === "bigint";
     return from[index] < to[index];
   }
   return from.length <= to.length;

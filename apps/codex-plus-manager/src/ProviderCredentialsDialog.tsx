@@ -24,6 +24,7 @@ import {
   type GatewayPoolEntry,
 } from "./gateway-model";
 import { Avatar, QuotaWindows, Switch } from "./gateway-ui";
+import { hasCredentialOverrides } from "./ProviderCredentials";
 import { useModalShell } from "./use-modal-shell";
 
 /** 跟全局 Key 策略时的选项值。 */
@@ -32,6 +33,11 @@ type RotationChoice = CredentialRotation | typeof FOLLOW_GLOBAL;
 
 /** 每个凭据在表单里的样子：数字都先当文字编辑。 */
 type Draft = { disabled: boolean; weight: string; models: string; cap: string };
+
+/** primary / official 会在移除账号后被复用。旧载荷没有编辑版本时也避免串用不同标签和设置。 */
+function draftKey(item: CredentialView): string {
+  return item.revision ?? JSON.stringify([item.kind, item.id, item.label, item.settings]);
+}
 
 function draftOf(settings: CredentialSettings): Draft {
   return {
@@ -78,9 +84,10 @@ function settingsSummary(settings: CredentialSettings, weighted: boolean): strin
 }
 
 export type CredentialChanges = {
-  /** undefined：分法没改；null：改回跟全局。 */
-  rotation: CredentialRotation | null | undefined;
-  settings: Array<{ id: string; settings: CredentialSettings }>;
+  /** 编辑前的全部凭据版本，按后端返回的顺序提交。 */
+  expected: string[];
+  rotation: CredentialRotation | null;
+  settings: Record<string, CredentialSettings>;
   /** 拖动后的先后（全部凭据 id）；没拖过为 undefined。 */
   order?: string[];
 };
@@ -135,20 +142,18 @@ export function ProviderCredentialsDialog({
 }) {
   const credentials: CredentialView[] = entry.credentials ?? [];
   const accounts = Boolean(entry.account);
-  // 只有一个时没什么可分的：只列出来，能再加。
   const several = credentials.length > 1;
   const initialRotation: RotationChoice = entry.rotationSet && entry.rotation ? entry.rotation : FOLLOW_GLOBAL;
-  const [rotation, setRotation] = useState<RotationChoice>(initialRotation);
-  const [drafts, setDrafts] = useState<Record<string, Draft>>(() => Object.fromEntries(credentials.map((item) => [item.id, draftOf(item.settings)])));
+  const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [expanded, setExpanded] = useState<string | null>(null);
-  const initialOrder = credentials.map((item) => item.id);
-  const [order, setOrder] = useState<string[]>(initialOrder);
-  // 登录、移除后列表会变：新来的排在最后，已不在的去掉。
-  const ordered = [
-    ...order.map((id) => credentials.find((item) => item.id === id)).filter((item): item is CredentialView => Boolean(item)),
-    ...credentials.filter((item) => !order.includes(item.id)),
-  ];
-  const orderChanged = ordered.map((item) => item.id).join("\n") !== initialOrder.join("\n");
+  const [allocation, setAllocation] = useState<{ version: string; rotation?: RotationChoice; order?: string[] }>();
+  // 分配方式和顺序属于整张列表。增删、晋升、外部改序后只保留未变账号自己的草稿。
+  const version = JSON.stringify([initialRotation, credentials.map(draftKey)]);
+  const current = allocation?.version === version ? allocation : undefined;
+  const rotation = current?.rotation ?? initialRotation;
+  const byVersion = new Map(credentials.map((item) => [draftKey(item), item]));
+  const ordered = current?.order?.map((key) => byVersion.get(key)!) ?? credentials;
+  const orderChanged = ordered.some((item, index) => item.id !== credentials[index].id);
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
@@ -157,11 +162,17 @@ export function ProviderCredentialsDialog({
     const ids = ordered.map((item) => item.id);
     const from = ids.indexOf(String(event.active.id));
     const to = event.over ? ids.indexOf(String(event.over.id)) : -1;
-    if (from >= 0 && to >= 0 && from !== to) setOrder(arrayMove(ids, from, to));
+    if (from >= 0 && to >= 0 && from !== to) {
+      setAllocation({ ...current, version, order: arrayMove(ordered.map(draftKey), from, to) });
+    }
   };
   const globalRotation: CredentialRotation = globalRoundRobin ? "rotate" : "inOrder";
   const weighted = (rotation === FOLLOW_GLOBAL ? globalRotation : rotation) === "weighted";
-  const parsed = ordered.map((item) => ({ item, settings: settingsFromDraft(drafts[item.id] ?? draftOf(item.settings)) }));
+  const parsed = ordered.map((item) => {
+    const key = draftKey(item);
+    const draft = drafts[key] ?? draftOf(item.settings);
+    return { item, key, draft, settings: drafts[key] ? settingsFromDraft(draft) : item.settings };
+  });
   const invalidWeight = parsed.some(({ settings }) => Number.isNaN(settings.weight));
   const invalidCap = parsed.some(({ settings }) => Number.isNaN(settings.usedPercentLimit));
   const allDisabled = parsed.length > 0 && parsed.every(({ settings }) => settings.disabled);
@@ -169,10 +180,15 @@ export function ProviderCredentialsDialog({
     : invalidCap ? t("额度上限要填 1–100 的整数，留空表示不限")
     : allDisabled ? t("至少要留一个不停用；整家不用请关掉这家供应商") : "";
   const changed = parsed.filter(({ item, settings }) => !sameSettings(item.settings, settings));
+  // 从多个删到一个时，保留账号可能还有未提交的修改，需允许恢复启用或清空草稿。
+  const editable = several || parsed.some(({ item, key }) => hasCredentialOverrides(item.settings) || drafts[key]);
   const dirty = rotation !== initialRotation || changed.length > 0 || orderChanged;
   const titleId = useId();
   const { backdropProps, dialogProps, requestClose } = useModalShell<HTMLFormElement>({ onClose: onCancel, dirty, labelledBy: titleId });
-  const update = (id: string, patch: Partial<Draft>) => setDrafts((current) => ({ ...current, [id]: { ...(current[id] ?? draftOf({})), ...patch } }));
+  const update = (item: CredentialView, patch: Partial<Draft>) => {
+    const key = draftKey(item);
+    setDrafts((current) => ({ ...current, [key]: { ...(current[key] ?? draftOf(item.settings)), ...patch } }));
+  };
   const choices: Array<{ value: RotationChoice; label: string; hint: string }> = [
     { value: FOLLOW_GLOBAL, label: t("跟随全局"), hint: tf("现在是「{0}」，跟本地服务的 Key 策略走", [t(credentialRotationLabel(globalRotation))]) },
     ...CREDENTIAL_ROTATIONS.map((value) => ({ value, label: t(credentialRotationLabel(value)), hint: t(credentialRotationDescription(value)) })),
@@ -185,10 +201,11 @@ export function ProviderCredentialsDialog({
         className="gw-modal pcd-modal"
         onSubmit={(event) => {
           event.preventDefault();
-          if (error || !dirty) return;
+          if (busy || error || !dirty) return;
           onSave({
-            rotation: rotation === initialRotation ? undefined : rotation === FOLLOW_GLOBAL ? null : rotation,
-            settings: changed.map(({ item, settings }) => ({ id: item.id, settings })),
+            expected: credentials.map((item) => item.revision ?? ""),
+            rotation: rotation === FOLLOW_GLOBAL ? null : rotation,
+            settings: Object.fromEntries(changed.map(({ item, settings }) => [item.id, settings])),
             order: orderChanged ? ordered.map((item) => item.id) : undefined,
           });
         }}
@@ -211,7 +228,7 @@ export function ProviderCredentialsDialog({
               <h4>{t("分配方式")}<small>{t("同一个对话固定用一个，它答不了才换下一个")}</small></h4>
               <div aria-label={t("分配方式")} className="pcd-modes" role="radiogroup">
                 {choices.map((choice) => (
-                  <button aria-checked={rotation === choice.value} className="tpi-mode" disabled={busy} key={choice.value} onClick={() => setRotation(choice.value)} role="radio" type="button">
+                  <button aria-checked={rotation === choice.value} className="tpi-mode" disabled={busy} key={choice.value} onClick={() => setAllocation({ ...current, version, rotation: choice.value })} role="radio" type="button">
                     <strong>{choice.label}</strong>
                     <small>{choice.hint}</small>
                   </button>
@@ -229,15 +246,15 @@ export function ProviderCredentialsDialog({
             <div className="pcd-list">
               <DndContext collisionDetection={closestCenter} onDragEnd={finishDrag} onDragStart={() => setExpanded(null)} sensors={sensors}>
               <SortableContext items={ordered.map((item) => item.id)} strategy={verticalListSortingStrategy}>
-              {parsed.map(({ item, settings }, index) => {
-                const draft = drafts[item.id] ?? draftOf(item.settings);
+              {parsed.map(({ item, key, draft, settings }, index) => {
                 const name = item.kind === "account" ? maskAccountName(item.label) : item.label;
                 const note = item.kind === "key" ? (item.note ?? "").trim() : "";
                 const displayName = note || name;
-                const open = expanded === item.id;
-                const summary = settingsSummary(settings, weighted);
+                const open = expanded === key;
+                const showWeight = weighted || (!several && (item.settings.weight != null || Boolean(draft.weight)));
+                const summary = settingsSummary(settings, showWeight);
                 return (
-                  <SortableRow draggable={several} id={item.id} key={item.id} label={displayName} off={draft.disabled} open={open}>
+                  <SortableRow draggable={several && !busy} id={item.id} key={key} label={displayName} off={draft.disabled} open={open}>
                     {(handle) => (<>
                     <div className="pcd-row-main">
                       {handle}
@@ -253,41 +270,41 @@ export function ProviderCredentialsDialog({
                         {item.quota?.windows.length ? <QuotaWindows compact quota={item.quota} /> : null}
                         {summary ? <small className="pcd-summary">{summary}</small> : null}
                       </span>
-                      {several ? (
-                        <>
-                          <Switch label={tf("使用 {0}", [displayName])} on={!draft.disabled} onToggle={() => update(item.id, { disabled: !draft.disabled })} />
-                          <button
-                            aria-expanded={open}
-                            aria-label={tf("{0} 的设置", [displayName])}
-                            className="gw-icon-button pcd-expand"
-                            onClick={() => setExpanded(open ? null : item.id)}
-                            title={t("权重、只给哪些模型、额度上限")}
-                            type="button"
-                          >
-                            <ChevronDown className="h-4 w-4" />
-                          </button>
-                        </>
+                      {several || item.settings.disabled || draft.disabled ? (
+                        <Switch disabled={busy} label={tf("使用 {0}", [displayName])} on={!draft.disabled} onToggle={() => update(item, { disabled: !draft.disabled })} />
+                      ) : null}
+                      {editable ? (
+                        <button
+                          aria-expanded={open}
+                          aria-label={tf("{0} 的设置", [displayName])}
+                          className="gw-icon-button pcd-expand"
+                          onClick={() => setExpanded(open ? null : key)}
+                          title={t("权重、只给哪些模型、额度上限")}
+                          type="button"
+                        >
+                          <ChevronDown className="h-4 w-4" />
+                        </button>
                       ) : null}
                     </div>
                     {open ? (
                       <div className="pcd-settings">
-                        {weighted ? (
+                        {showWeight ? (
                           <label className="pcd-field pcd-field-narrow">
                             <span>{t("权重")}</span>
-                            <Input inputMode="numeric" onChange={(event) => update(item.id, { weight: event.currentTarget.value })} placeholder="1" value={draft.weight} />
+                            <Input disabled={busy} inputMode="numeric" onChange={(event) => update(item, { weight: event.currentTarget.value })} placeholder="1" value={draft.weight} />
                           </label>
                         ) : null}
                         <label className="pcd-field">
                           <span>{t("只给这些模型")}</span>
-                          <Input onChange={(event) => update(item.id, { models: event.currentTarget.value })} placeholder={t("全部模型")} value={draft.models} />
+                          <Input disabled={busy} onChange={(event) => update(item, { models: event.currentTarget.value })} placeholder={t("全部模型")} value={draft.models} />
                         </label>
-                        {item.kind === "account" ? (
+                        {item.kind === "account" || item.settings.usedPercentLimit != null ? (
                           <label className="pcd-field pcd-field-narrow">
                             <span>{t("额度用到 %")}</span>
-                            <Input inputMode="numeric" onChange={(event) => update(item.id, { cap: event.currentTarget.value })} placeholder={t("不限")} value={draft.cap} />
+                            <Input disabled={busy} inputMode="numeric" onChange={(event) => update(item, { cap: event.currentTarget.value })} placeholder={t("不限")} value={draft.cap} />
                           </label>
                         ) : null}
-                        {onRemoveAccount && item.kind === "account" ? (
+                        {several && onRemoveAccount && item.kind === "account" ? (
                           <button className="gw-text-button pcd-remove" disabled={busy} onClick={() => onRemoveAccount(item)} type="button">
                             <Trash2 className="h-3.5 w-3.5" />{t("移除这个账号")}
                           </button>
@@ -317,9 +334,9 @@ export function ProviderCredentialsDialog({
 
         <footer className="gw-import-foot">
           <span className={error ? "pcd-error" : "pcd-hint"}>
-            {error || (expanded ? t("模型用逗号分开，留空表示都能用") : "")}
+            {error || (expanded && byVersion.has(expanded) ? t("模型用逗号分开，留空表示都能用") : "")}
           </span>
-          {several ? (
+          {editable ? (
             <button className="cx-primary" disabled={busy || Boolean(error) || !dirty} type="submit">{busy ? t("保存中") : t("保存")}</button>
           ) : (
             <button className="cx-primary" onClick={() => void requestClose()} type="button">{t("完成")}</button>

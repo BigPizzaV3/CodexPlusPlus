@@ -31,7 +31,7 @@
   const PAYLOAD_ATTR = "data-codex-stepwise-payload";
   const MARK_ATTR = "data-codex-stepwise-outline-id";
   const HIGHLIGHT_CLASS = "codex-stepwise-outline-target-flash";
-  const SCRIPT_VERSION = "2.0.8";
+  const SCRIPT_VERSION = "2.0.9";
   const PAGE_BRIDGE = "__codexSessionDeleteBridge";
   const CONVERSATION_TURN_SELECTOR = "div.contents[data-content-search-turn-key]";
   const POPOVER_ID = "codex-stepwise-popover";
@@ -269,6 +269,7 @@
     typographyObserver: null,
     promptPreviewTimer: 0,
     promptClickTimer: 0,
+    promptSubmitTimer: 0,
     promptPreviewIndex: 0,
     timer: 0,
     expressionTimer: 0,
@@ -474,6 +475,7 @@
 
   function resetStepwiseFeature() {
     state.stepwiseEpoch += 1;
+    cancelComposerSubmission();
     clearPromptInteractionTimers();
     state.promptPreviewIndex = 0;
     state.bridgeActiveKey = "";
@@ -491,6 +493,7 @@
 
   function invalidateStepwiseRequest(status = stepwiseGenerationMode() === "manual" ? "manual-ready" : "idle") {
     state.stepwiseEpoch += 1;
+    cancelComposerSubmission();
     state.bridgeActiveKey = "";
     state.bridgePendingHash = "";
     state.bridgePendingRequestId = 0;

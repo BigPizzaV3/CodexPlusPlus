@@ -783,11 +783,12 @@ fn prepare(
         let db = open_read(path)?;
         ensure!(
             find_history_base_dependent(
-                &db,
+                Some(&db),
                 Some(home),
                 &candidate.id,
                 &rollouts,
-                DeleteIntent::Retention
+                DeleteIntent::Retention,
+                Vec::new(),
             )?
             .is_none(),
             "another rollout depends on this thread"
@@ -1379,7 +1380,7 @@ fn retention_db_rows(
 }
 
 // 按完整行逐条抵扣，保留重复次数。SQLite 未指定 ORDER BY，补回缺失行后顺序可能不同。
-fn missing_rows(expected: &[Value], present: &[Value]) -> Option<Vec<Value>> {
+pub(crate) fn missing_rows(expected: &[Value], present: &[Value]) -> Option<Vec<Value>> {
     let mut counts = std::collections::HashMap::new();
     for row in present {
         *counts.entry(row).or_insert(0usize) += 1;

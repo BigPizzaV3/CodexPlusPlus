@@ -11,6 +11,8 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::gateway::restore::{read_optional, write_or_remove};
+
 static OPERATION: Mutex<()> = Mutex::new(());
 
 // 单次探测（查应用包、读版本号、查进程）的上限。Windows 上 PowerShell 第一次启动要加载
@@ -630,37 +632,153 @@ fn locale_backup_path(config: &Path) -> PathBuf {
     config.with_extension("codex-plus-locale-backup.json")
 }
 
-/// 先把所有候选的当前语言读出来；任何一份格式异常就整体放弃，避免只改了一半。
-fn current_locales(configs: &[PathBuf]) -> Result<Vec<Option<Value>>> {
-    configs
-        .iter()
-        .map(|config| Ok(read_config(config)?.get("locale").cloned()))
-        .collect()
+/// 失败时按实际写入的逆序还原。配置、语言备份和注入计划都可能包含用户数据，
+/// 只有仍是本次写入的内容才可覆盖；新建文件则恢复到原本缺失的状态。
+struct LocalizationChange {
+    path: PathBuf,
+    before: Option<String>,
+    written: Option<String>,
 }
 
-/// 给每份配置写入同一个语言，并各自在同目录备份原语言（已有备份不覆盖）。
-fn localize_configs(configs: &[PathBuf], locale: &str) -> Result<()> {
-    current_locales(configs)?;
-    for config in configs {
-        set_locale_at(config, &locale_backup_path(config), Some(locale), false)?;
+#[derive(Default)]
+struct LocalizationChanges {
+    files: Vec<LocalizationChange>,
+}
+
+fn with_localization_changes<T>(operation: impl FnOnce(&mut LocalizationChanges) -> Result<T>) -> Result<T> {
+    let mut changes = LocalizationChanges::default();
+    match operation(&mut changes) {
+        Ok(value) => Ok(value),
+        Err(error) => match changes.rollback() {
+            Ok(()) => Err(error),
+            Err(rollback) => {
+                let message = format!("{error}；还原补丁 Desktop 配置失败：{rollback:#}");
+                Err(error.context(message))
+            }
+        },
     }
-    Ok(())
 }
 
-/// 把有备份的配置逐个还原成各自备份里的原语言。
-///
-/// 外层 None 表示一份都没还原（从没汉化过，或备份损坏）——那些配置是用户自己的设置，不碰；
-/// 内层是第一个被还原的语言，汉化前本来没有语言时为 None（还原即删掉 locale 字段）。
-fn restore_saved_locales(configs: &[PathBuf]) -> Result<Option<Option<String>>> {
-    let mut first = None;
-    for config in configs {
-        let backup = locale_backup_path(config);
-        if let Some(value) = read_locale_backup(&backup) {
-            set_locale_at(config, &backup, value.as_deref(), true)?;
-            first.get_or_insert(value);
+impl LocalizationChanges {
+    fn write(&mut self, path: &Path, before: Option<String>, written: Option<String>) -> Result<()> {
+        if before == written {
+            return Ok(());
         }
+        ensure!(
+            read_optional(path)? == before,
+            "{} 已被其他程序修改，已停止写入",
+            path.display()
+        );
+        write_or_remove(path, written.as_deref())?;
+        self.files.push(LocalizationChange {
+            path: path.to_owned(),
+            before,
+            written,
+        });
+        Ok(())
     }
-    Ok(first)
+
+    /// 启动脚本报错后仍可能有进程在写配置。保留已应用的语言以及新备份，
+    /// 回滚注入计划并补回本次移除的旧备份，等用户确认进程退出后再试。
+    fn preserve_running_locales(&mut self, configs: &[PathBuf]) {
+        self.files.retain(|change| {
+            !configs.iter().any(|config| {
+                change.path == *config
+                    || (change.path == locale_backup_path(config) && change.written.is_some())
+            })
+        });
+    }
+
+    fn rollback(&self) -> Result<()> {
+        let mut errors = Vec::new();
+        let mut keep_backups = std::collections::HashSet::new();
+        for change in self.files.iter().rev() {
+            if keep_backups.contains(&change.path) {
+                continue;
+            }
+            let restore = || -> Result<()> {
+                let current = read_optional(&change.path)?;
+                if current == change.before {
+                    return Ok(());
+                }
+                ensure!(current == change.written, "文件已被其他程序修改，已保留当前内容");
+                write_or_remove(&change.path, change.before.as_deref())
+            };
+            if let Err(error) = restore() {
+                keep_backups.insert(locale_backup_path(&change.path));
+                errors.push(format!("{}：{error}", change.path.display()));
+            }
+        }
+        ensure!(errors.is_empty(), "{}", errors.join("；"));
+        Ok(())
+    }
+
+    /// 只备份 locale，成功还原后立即消费备份。用户已另选语言时保留新选择。
+    fn set_locales(&mut self, configs: &[PathBuf], locale: Option<&str>) -> Result<Option<Option<String>>> {
+        let mut first = None;
+        for config in configs {
+            let backup = locale_backup_path(config);
+            let saved = read_optional(&backup)?;
+            let saved_locale = saved
+                .as_deref()
+                .map(parse_locale_backup)
+                .transpose()
+                .with_context(|| format!("无法解析语言备份 {}", backup.display()))?;
+            if locale.is_none() && saved.is_none() {
+                continue;
+            }
+            let before = read_optional(config)?;
+            let mut value = parse_config(config, before.as_deref())?;
+            let current = match value.get("locale") {
+                Some(Value::String(text)) => Some(text.as_str()),
+                None | Some(Value::Null) => None,
+                _ => bail!("{} 的语言格式异常，未修改语言", config.display()),
+            };
+            let next = if let Some(locale) = locale {
+                if saved.is_none() || (before.is_some() && current != Some(locale)) {
+                    self.write(
+                        &backup,
+                        saved.clone(),
+                        Some(json!({"locale": current}).to_string()),
+                    )?;
+                }
+                Some(locale)
+            } else if before.is_none() || current == Some("zh-Hans") {
+                saved_locale.as_ref().and_then(|v| v.as_deref())
+            } else {
+                current
+            };
+            first.get_or_insert_with(|| next.map(str::to_owned));
+            if next != current {
+                if let Some(next) = next {
+                    value["locale"] = Value::String(next.to_owned());
+                } else {
+                    value.as_object_mut().context("配置格式异常")?.remove("locale");
+                }
+                self.write(config, before, Some(serde_json::to_string_pretty(&value)?))?;
+            }
+            if locale.is_none() {
+                self.write(&backup, saved, None)?;
+            }
+        }
+        Ok(first)
+    }
+
+    fn write_page_injection(&mut self, root: &Path, plan: &claude_local::extensions::PagePlan) -> Result<()> {
+        let path = root.join(PAGE_INJECT_FILE);
+        self.write(&path, read_optional(&path)?, Some(serde_json::to_string(plan)?))?;
+        let legacy = root.join(LEGACY_PAGE_EXTENSIONS_FILE);
+        self.write(&legacy, read_optional(&legacy)?, None)
+    }
+}
+
+fn restore_saved_locales(configs: &[PathBuf]) -> Result<Option<Option<String>>> {
+    with_localization_changes(|changes| changes.set_locales(configs, None))
+}
+
+#[cfg(test)]
+fn localize_configs(configs: &[PathBuf], locale: &str) -> Result<()> {
+    with_localization_changes(|changes| changes.set_locales(configs, Some(locale)).map(|_| ()))
 }
 
 // Finder 启动时没有 shell 的 nvm PATH；直接扫描安装目录，不运行用户的 shell 初始化脚本。
@@ -1019,15 +1137,7 @@ const PAGE_INJECT_FILE: &str = "page-inject.json";
 const LEGACY_PAGE_EXTENSIONS_FILE: &str = "page-extensions.json";
 
 fn write_page_injection(root: &Path, plan: &claude_local::extensions::PagePlan) -> Result<()> {
-    let _ = fs::remove_file(root.join(LEGACY_PAGE_EXTENSIONS_FILE));
-    let path = root.join(PAGE_INJECT_FILE);
-    let body = serde_json::to_vec(plan)?;
-    if fs::read(&path).is_ok_and(|existing| existing == body) {
-        return Ok(());
-    }
-    // 计划里有给后台的配置（可能含密钥）：原子写入且创建即 0600，避免 0644 -> 0600 权限窗口。
-    crate::settings::atomic_write_secret(&path, &body)?;
-    Ok(())
+    with_localization_changes(|changes| changes.write_page_injection(root, plan))
 }
 
 /// 「万物皆拓展」里对 Claude 的开关、拓展配置、拓展包的装卸变了之后调：两种生效方式的注入计划都重新生成。
@@ -1114,36 +1224,27 @@ fn bash_timeout_status_at(
 }
 
 pub fn set_localization(enabled: bool) -> Result<ClaudeLocalizationStatus> {
+    let _guard = OPERATION
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("另一项补丁 Desktop 操作正在进行"))?;
     let store = crate::settings::SettingsStore::default();
     let mut settings = store.load()?;
     settings.claude_app_localization = enabled;
-    store.save(&settings)?;
-    if !enabled {
-        // 关掉汉化就顺手把外壳语言还原回去，不必等到下次启动副本——否则用户直接打开
-        // 官方 Claude 时看到的还是被改过的语言，会觉得开关没生效。
-        restore_shell_locale()?;
-    }
+    store.save_with_commit(&settings, |_| {
+        if !enabled {
+            restore_saved_locales(&config_paths())?;
+        }
+        Ok(())
+    })?;
     status()
 }
 
-/// 读汉化前备份里的原语言。没有备份、或备份损坏时返回 None——调用方据此判定
-/// 「从来没汉化过」，从而不去碰用户自己的语言设置。
-///
-/// 内层 None 表示备份记录的是「汉化前没有语言」：还原时要删掉 locale，
-/// 否则那份配置会一直停在 zh-Hans。
-fn read_locale_backup(backup: &Path) -> Option<Option<String>> {
-    let value = fs::read(backup)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .filter(Value::is_object)?;
-    Some(value.get("locale").and_then(Value::as_str).map(str::to_string))
-}
-
-/// 把各份 Claude 外壳配置的语言还原成各自汉化前备份里的值。
-///
-/// 没有备份的那份说明从来没汉化过，什么都不做：用户自己的语言设置不该被我们删掉。
-fn restore_shell_locale() -> Result<()> {
-    restore_saved_locales(&config_paths()).map(|_| ())
+fn parse_locale_backup(text: &str) -> Result<Option<String>> {
+    match serde_json::from_str::<Value>(text)?.get("locale") {
+        Some(Value::String(locale)) => Ok(Some(locale.clone())),
+        Some(Value::Null) => Ok(None),
+        _ => bail!("Claude 语言备份格式异常"),
+    }
 }
 
 fn install_assets(root: &Path) -> Result<()> {
@@ -1286,48 +1387,56 @@ fn run_script(
 }
 
 fn read_config(path: &Path) -> Result<Value> {
-    if !path.exists() {
+    parse_config(path, read_optional(path)?.as_deref())
+}
+
+fn parse_config(path: &Path, contents: Option<&str>) -> Result<Value> {
+    let Some(contents) = contents else {
         return Ok(json!({}));
-    }
-    // Windows 上 Claude 的 config.json 可能带 UTF-8 BOM（#2728），JSON 解析器不认，先去掉。
-    let bytes = fs::read(path)?;
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-    let value: Value = serde_json::from_slice(bytes)
+    };
+    // Windows 上 Claude 的 config.json 可能带 UTF-8 BOM（#2728）。
+    let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
+    let value: Value = serde_json::from_str(contents)
         .with_context(|| format!("{} 不是合法 JSON，未修改语言", path.display()))?;
     ensure!(value.is_object(), "Claude 配置格式异常，未修改语言");
     Ok(value)
 }
 
-/// 只保存原语言，不回写整个旧配置，避免还原时丢失后来的设置。
-fn set_locale_at(config: &Path, backup: &Path, locale: Option<&str>, restore: bool) -> Result<()> {
-    let mut value = read_config(config)?;
-    if !restore && !backup.exists() {
-        if let Some(parent) = backup.parent() {
-            fs::create_dir_all(parent)?;
+fn launch_with_locales(
+    configs: &[PathBuf],
+    root: &Path,
+    plan: &claude_local::extensions::PagePlan,
+    localization: bool,
+    restore: bool,
+    launch: impl FnOnce(&str) -> Result<()>,
+    running: impl FnOnce() -> Result<bool>,
+) -> Result<()> {
+    with_localization_changes(|changes| {
+        let locale = if localization && !restore {
+            changes.set_locales(configs, Some("zh-Hans"))?;
+            "zh-Hans".to_string()
+        } else {
+            // 另一份配置即使从未汉化，也可能被启动脚本读取，先验证所有候选。
+            let previous = configs
+                .iter()
+                .map(|config| read_config(config))
+                .collect::<Result<Vec<_>>>()?
+                .iter()
+                .find_map(|value| value.get("locale")?.as_str().map(str::to_owned));
+            let restored = changes.set_locales(configs, None)?;
+            ensure!(!restore || restored.is_some(), "没有 codex++ 保存的语言备份");
+            restored.unwrap_or(previous).unwrap_or_else(|| "en-US".to_string())
+        };
+        changes.write_page_injection(root, plan)?;
+        if let Err(error) = launch(&locale) {
+            if running().unwrap_or(true) {
+                changes.preserve_running_locales(configs);
+                return Err(error.context("Claude 可能仍在运行，已保留语言备份，请退出后重试"));
+            }
+            return Err(error);
         }
-        fs::write(
-            backup,
-            serde_json::to_vec(
-                &json!({"locale": value.get("locale").cloned().unwrap_or(Value::Null)}),
-            )?,
-        )?;
-    }
-    if let Some(locale) = locale {
-        value["locale"] = Value::String(locale.to_string());
-    } else {
-        value
-            .as_object_mut()
-            .context("配置格式异常")?
-            .remove("locale");
-    }
-    if let Some(parent) = config.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    // 同目录暂存后 rename，避免中断留下不完整的 config.json。
-    let temp = config.with_file_name(format!("codex-plus-locale-{}.json", uuid::Uuid::new_v4()));
-    fs::write(&temp, serde_json::to_vec_pretty(&value)?)?;
-    fs::rename(temp, config)?;
-    Ok(())
+        Ok(())
+    })
 }
 
 /// 清理多余的 `Claude-backup-*` 目录，最多保留最新 1 份，防止 500MB-1GB 副本持续堆积。
@@ -1470,48 +1579,18 @@ pub fn perform_with_progress(
             windows_packed_ion(&copy, false)?;
             // 所有候选配置逐个处理（Windows 上官方版与商店版各有一份，见 #2616）。
             let configs = config_paths();
-            let previous = current_locales(&configs)?;
             let localization = localization_enabled();
-            let locale = if action == "restore" {
-                ensure!(
-                    configs.iter().any(|config| locale_backup_path(config).is_file()),
-                    "没有 codex++ 保存的语言备份"
-                );
-                restore_saved_locales(&configs)?
-                    .flatten()
-                    .unwrap_or_else(|| "en-US".to_string())
-            } else if localization {
-                localize_configs(&configs, "zh-Hans")?;
-                "zh-Hans".to_string()
-            } else {
-                // 汉化关掉：副本按原语言启动。有备份说明之前汉化过，还原它；
-                // 从没汉化过就完全不碰用户自己的语言设置。
-                match restore_saved_locales(&configs)? {
-                    Some(value) => value.unwrap_or_else(|| "en-US".to_string()),
-                    None => previous
-                        .iter()
-                        .flatten()
-                        .find_map(Value::as_str)
-                        .unwrap_or("en-US")
-                        .to_string(),
-                }
-            };
-            write_page_injection(&root, &crate::claude_local_backend::page_injection_plan())?;
             let script = if cfg!(target_os = "windows") { "inject-cn.ps1" } else { "inject-cn.js" };
-            if let Err(error) = run_script(&launcher, script, &source, &copy, &[if cfg!(windows) { "-Locale" } else { "--locale" }, locale.as_str()], &|_, _| {}) {
-                // 启动失败后只在应用未运行时还原本次外壳语言，避免与 Claude 写盘竞争。
-                if !claude_running(Instant::now() + PROBE_TIMEOUT).unwrap_or(true) {
-                    for (config, previous) in configs.iter().zip(&previous) {
-                        let _ = set_locale_at(
-                            config,
-                            &locale_backup_path(config),
-                            previous.as_ref().and_then(Value::as_str),
-                            true,
-                        );
-                    }
-                }
-                return Err(error);
-            }
+            launch_with_locales(
+                &configs,
+                &root,
+                &crate::claude_local_backend::page_injection_plan(),
+                localization,
+                action == "restore",
+                |locale| run_script(&launcher, script, &source, &copy,
+                    &[if cfg!(windows) { "-Locale" } else { "--locale" }, locale], &|_, _| {}),
+                || claude_running(Instant::now() + PROBE_TIMEOUT),
+            )?;
             if action == "restore" {
                 "已还原保存的语言并启动副本。".to_string()
             } else if !localization {
@@ -2086,40 +2165,226 @@ print(found.name if found else "dir")
     }
 
     #[test]
-    fn locale_backup_tolerates_missing_or_broken_backup() {
-        // 关掉汉化时会按这个值还原官方语言；读不出来就必须什么都不做，
-        // 否则会把用户自己的语言设置删掉。
+    fn locale_backup_rejects_broken_or_ambiguous_state() {
+        assert_eq!(parse_locale_backup(r#"{"locale":"ja-JP","other":1}"#).unwrap().as_deref(), Some("ja-JP"));
+        assert_eq!(parse_locale_backup(r#"{"locale":null}"#).unwrap(), None);
+        for invalid in ["not json", "[]", "{}", r#"{"locale":1}"#] {
+            assert!(parse_locale_backup(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn restoring_locales_consumes_each_backup_and_recaptures_the_next_choice() {
         let dir = tempfile::tempdir().unwrap();
-        let backup = dir.path().join("locale-backup.json");
-        assert_eq!(read_locale_backup(&backup), None, "没有备份时不能凭空给一个语言");
-        fs::write(&backup, br#"{"locale":"ja-JP","other":1}"#).unwrap();
-        assert_eq!(read_locale_backup(&backup), Some(Some("ja-JP".to_string())));
-        fs::write(&backup, br#"{"locale":null}"#).unwrap();
-        assert_eq!(read_locale_backup(&backup), Some(None), "汉化前没有语言也是有效备份");
-        fs::write(&backup, b"not json").unwrap();
-        assert_eq!(read_locale_backup(&backup), None, "备份损坏时不能乱动用户设置");
-        fs::write(&backup, b"[]").unwrap();
-        assert_eq!(read_locale_backup(&backup), None, "非对象备份视为损坏");
+        let config = dir.path().join("config.json");
+        let configs = std::slice::from_ref(&config);
+        for locale in ["de-DE", "ja-JP"] {
+            fs::write(&config, json!({"locale": locale}).to_string()).unwrap();
+            assert_eq!(restore_saved_locales(configs).unwrap(), None);
+            assert_eq!(read_config(&config).unwrap()["locale"], locale);
+            localize_configs(configs, "zh-Hans").unwrap();
+            assert_eq!(
+                restore_saved_locales(configs).unwrap(),
+                Some(Some(locale.to_owned()))
+            );
+            assert!(!locale_backup_path(&config).exists());
+            assert_eq!(read_config(&config).unwrap()["locale"], locale);
+        }
+        // 旧版可能残留早已还原的备份，用户之后手选的语言优先。
+        fs::write(locale_backup_path(&config), r#"{"locale":"de-DE"}"#).unwrap();
+        restore_saved_locales(configs).unwrap();
+        assert_eq!(read_config(&config).unwrap()["locale"], "ja-JP");
+        assert!(!locale_backup_path(&config).exists());
+    }
+
+    #[test]
+    fn locale_backup_survives_a_missing_config_during_relaunch_and_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let configs = std::slice::from_ref(&config);
+        fs::write(&config, r#"{"locale":"fr-FR"}"#).unwrap();
+        localize_configs(configs, "zh-Hans").unwrap();
+        fs::remove_file(&config).unwrap();
+        localize_configs(configs, "zh-Hans").unwrap();
+        fs::remove_file(&config).unwrap();
+        restore_saved_locales(configs).unwrap();
+        assert_eq!(read_config(&config).unwrap()["locale"], "fr-FR");
+        assert!(!locale_backup_path(&config).exists());
+    }
+
+    #[test]
+    fn locale_changes_roll_back_second_file_errors_in_both_directions() {
+        let dir = tempfile::tempdir().unwrap();
+        let configs = [dir.path().join("a.json"), dir.path().join("b.json")];
+        let original = "{ \"locale\" : \"de-DE\", \"other\":true }\n";
+        fs::write(&configs[0], original).unwrap();
+        let blocked = locale_backup_path(&configs[1]);
+        fs::create_dir(&blocked).unwrap();
+        assert!(localize_configs(&configs, "zh-Hans").is_err());
+        assert_eq!(fs::read_to_string(&configs[0]).unwrap(), original);
+        assert!(!locale_backup_path(&configs[0]).exists());
+        fs::remove_dir(&blocked).unwrap();
+        localize_configs(&configs, "zh-Hans").unwrap();
+        fs::write(&blocked, "{}").unwrap();
+        assert!(restore_saved_locales(&configs).is_err());
+        assert_eq!(read_config(&configs[0]).unwrap()["locale"], "zh-Hans");
+        assert!(locale_backup_path(&configs[0]).is_file());
+        assert_eq!(fs::read_to_string(&blocked).unwrap(), "{}");
+    }
+
+    #[test]
+    fn failed_plan_or_launch_restores_locales_backups_and_both_manifests() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let plan = claude_local::extensions::plan::page_plan_in(
+            root,
+            &[],
+            claude_local::extensions::PageTransport::Binding,
+        );
+        let config = root.join("config.json");
+        let configs = std::slice::from_ref(&config);
+        let injection = root.join(PAGE_INJECT_FILE);
+        let legacy = root.join(LEGACY_PAGE_EXTENSIONS_FILE);
+        fs::create_dir(&injection).unwrap();
+        fs::write(&legacy, "[]").unwrap();
+        assert!(
+            launch_with_locales(
+                configs,
+                root,
+                &plan,
+                true,
+                false,
+                |_| panic!("注入计划失败应停止启动"),
+                || panic!(),
+            )
+            .is_err()
+        );
+        assert!(!config.exists());
+        assert!(!locale_backup_path(&config).exists());
+        assert_eq!(fs::read_to_string(&legacy).unwrap(), "[]");
+        fs::remove_dir(&injection).unwrap();
+        fs::write(&injection, "{}").unwrap();
+        fs::write(&config, r#"{"locale":"ja-JP"}"#).unwrap();
+        localize_configs(configs, "zh-Hans").unwrap();
+        let before = fs::read(&config).unwrap();
+        let backup = fs::read(locale_backup_path(&config)).unwrap();
+        assert!(
+            launch_with_locales(
+                configs,
+                root,
+                &plan,
+                false,
+                true,
+                |locale| {
+                    assert_eq!(locale, "ja-JP");
+                    assert!(!legacy.exists());
+                    assert!(!locale_backup_path(&config).exists());
+                    bail!("模拟启动失败")
+                },
+                || Ok(false)
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&config).unwrap(), before);
+        assert_eq!(fs::read(locale_backup_path(&config)).unwrap(), backup);
+        assert_eq!(fs::read_to_string(&legacy).unwrap(), "[]");
+        assert_eq!(fs::read_to_string(&injection).unwrap(), "{}");
+    }
+
+    #[test]
+    fn launch_error_preserves_concurrent_changes_and_their_recovery_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let plan = claude_local::extensions::plan::page_plan_in(
+            root,
+            &[],
+            claude_local::extensions::PageTransport::Binding,
+        );
+        let config = root.join("config.json");
+        fs::write(&config, r#"{"locale":"it-IT"}"#).unwrap();
+        let configs = std::slice::from_ref(&config);
+        let error = launch_with_locales(
+            configs,
+            root,
+            &plan,
+            true,
+            false,
+            |_| {
+                fs::write(&config, r#"{"locale":"zh-Hans","other":3}"#)?;
+                bail!("模拟启动失败")
+            },
+            || Ok(false),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("已被其他程序修改"));
+        assert!(error.to_string().contains("模拟启动失败"));
+        assert!(!root.join(PAGE_INJECT_FILE).exists());
+        assert!(locale_backup_path(&config).exists());
+        restore_saved_locales(configs).unwrap();
+        assert_eq!(read_config(&config).unwrap(), json!({"locale":"it-IT","other":3}));
+    }
+
+    #[test]
+    fn launch_error_preserves_locale_recovery_until_exit_can_be_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let plan = claude_local::extensions::plan::page_plan_in(
+            root,
+            &[],
+            claude_local::extensions::PageTransport::Binding,
+        );
+        let config = root.join("config.json");
+        let configs = std::slice::from_ref(&config);
+        let backup = locale_backup_path(&config);
+        fs::write(&config, r#"{"locale":"fr-FR"}"#).unwrap();
+        for (localize, expected) in [(true, "zh-Hans"), (false, "fr-FR")] {
+            let error = launch_with_locales(
+                configs,
+                root,
+                &plan,
+                localize,
+                !localize,
+                |_| bail!("模拟启动失败"),
+                || {
+                    if localize {
+                        Ok(true)
+                    } else {
+                        bail!("无法确认退出")
+                    }
+                },
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("已保留语言备份"));
+            assert_eq!(read_config(&config).unwrap()["locale"], expected);
+            assert_eq!(read_config(&backup).unwrap()["locale"], "fr-FR");
+            assert!(!root.join(PAGE_INJECT_FILE).exists());
+        }
+        restore_saved_locales(configs).unwrap();
+        assert!(!backup.exists());
+        assert_eq!(read_config(&config).unwrap()["locale"], "fr-FR");
     }
 
     #[test]
     fn restore_preserves_later_settings_and_missing_locale() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.json");
-        let backup = dir.path().join("locale-backup.json");
+        let backup = locale_backup_path(&config);
         fs::write(&config, br#"{"locale":"ja-JP","other":1}"#).unwrap();
-        set_locale_at(&config, &backup, Some("zh-Hans"), false).unwrap();
+        localize_configs(std::slice::from_ref(&config), "zh-Hans").unwrap();
         let mut newer = read_config(&config).unwrap();
         newer["other"] = json!(2);
         fs::write(&config, serde_json::to_vec(&newer).unwrap()).unwrap();
-        set_locale_at(&config, &backup, Some("zh-Hans"), false).unwrap();
+        localize_configs(std::slice::from_ref(&config), "zh-Hans").unwrap();
         let saved: Value = serde_json::from_slice(&fs::read(&backup).unwrap()).unwrap();
         assert_eq!(saved["locale"], "ja-JP");
-        set_locale_at(&config, &backup, saved["locale"].as_str(), true).unwrap();
+        restore_saved_locales(std::slice::from_ref(&config)).unwrap();
         let restored = read_config(&config).unwrap();
         assert_eq!(restored["locale"], "ja-JP");
         assert_eq!(restored["other"], 2);
-        set_locale_at(&config, &backup, None, true).unwrap();
+        assert!(!backup.exists());
+        fs::write(&config, "{}").unwrap();
+        localize_configs(std::slice::from_ref(&config), "zh-Hans").unwrap();
+        restore_saved_locales(std::slice::from_ref(&config)).unwrap();
         assert!(read_config(&config).unwrap().get("locale").is_none());
     }
 
@@ -2129,10 +2394,10 @@ print(found.name if found else "dir")
         let config = dir.path().join("config.json");
         fs::write(&config, b"broken").unwrap();
         assert!(
-            set_locale_at(&config, &dir.path().join("backup"), Some("zh-Hans"), false).is_err()
+            localize_configs(std::slice::from_ref(&config), "zh-Hans").is_err()
         );
         assert_eq!(fs::read(&config).unwrap(), b"broken");
-        assert!(!dir.path().join("backup").exists());
+        assert!(!locale_backup_path(&config).exists());
     }
 
     #[test]

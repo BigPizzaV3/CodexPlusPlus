@@ -1104,6 +1104,27 @@ fn restore_honors_path_policy_for_real_launch_args_and_keeps_wsl_opt_in_local() 
 }
 
 #[test]
+fn restored_gateway_migrates_legacy_bindings_exactly_like_local_load() {
+    use codex_plus_core::cloud_sync::bundle::{apply_bundle_at, collect_bundle_at};
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let scope = CloudSyncScope::default();
+    let legacy = json!({
+        "version": 2, "autoModels": false, "restoreOnExit": true, "imageModel": "fixture-image"
+    });
+    let gateway = src.path().join("gateway.json");
+    fs::write(&gateway, legacy.to_string()).unwrap();
+    let bundle = collect_bundle_at(src.path(), &src.path().join("settings.json"), "a", "test", &scope).unwrap();
+    let direct = GatewayStore::at(gateway).load().unwrap();
+    apply_bundle_at(dst.path(), &dst.path().join("settings.json"), &bundle, &scope).unwrap();
+    let restored = GatewayStore::at(dst.path().join("gateway.json")).load().unwrap();
+    assert_eq!(restored.image_models["codex"], "fixture-image");
+    assert_eq!(restored.image_models, direct.image_models);
+    assert_eq!(restored.auto_models, direct.auto_models);
+    assert_eq!(restored.restore_on_exit, direct.restore_on_exit);
+}
+
+#[test]
 fn restore_loads_previewed_presets_and_rejects_invalid_sidecars_before_writing() {
     use codex_plus_core::cloud_sync::bundle::{apply_bundle_at, collect_bundle_at};
     let dst = tempfile::tempdir().unwrap();
@@ -1131,6 +1152,53 @@ fn restore_loads_previewed_presets_and_rejects_invalid_sidecars_before_writing()
         assert!(!path.exists());
         assert_eq!(fs::read(&presets).unwrap(), before);
     }
+}
+
+#[test]
+fn restore_rejects_aliases_of_local_settings_even_when_only_restoring_presets() {
+    use codex_plus_core::cloud_sync::bundle::{apply_bundle_at, collect_bundle_at};
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("other")).unwrap();
+    let path = dir.path().join("other/../prompt-presets.json");
+    let original = br#"{"codexGoalsEnabled":true}"#;
+    fs::write(&path, original).unwrap();
+    let mut scope = CloudSyncScope::default();
+    let mut bundle = collect_bundle_at(dir.path(), &path, "test", "fixture", &scope).unwrap();
+    bundle.prompt_presets = Some(json!({"presets":[]}));
+    for include_settings in [false, true] {
+        scope.include_settings = include_settings;
+        let error = apply_bundle_at(dir.path(), &path, &bundle, &scope).unwrap_err();
+        assert!(error.to_string().contains("路径冲突"), "{error:#}");
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(!dir.path().join("backups").exists());
+    }
+}
+
+#[test]
+fn restore_detects_duplicate_write_locks_before_taking_either_lock() {
+    use codex_plus_core::cloud_sync::bundle::{apply_bundle_at, collect_bundle_at};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let scope = CloudSyncScope::default();
+    let mut bundle = collect_bundle_at(dir.path(), &path, "test", "fixture", &scope).unwrap();
+    bundle.settings = Some(json!({}));
+    bundle.prompt_presets = Some(json!({"presets":[]}));
+    let lock = path.with_extension("json.lock");
+    fs::write(&lock, b"").unwrap();
+    fs::hard_link(&lock, dir.path().join("prompt-presets.json.lock")).unwrap();
+
+    // 若回归为重复加锁，限制测试等待时间。
+    let (tx, rx) = std::sync::mpsc::channel();
+    let state = dir.path().to_path_buf();
+    std::thread::spawn(move || {
+        let _ = tx.send(apply_bundle_at(&state, &path, &bundle, &scope));
+    });
+    let result = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("恢复重复获取了同一把写锁");
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("路径冲突"), "{error:#}");
+    assert!(!dir.path().join("backups").exists());
+    assert!(!dir.path().join("settings.json").exists());
+    assert!(!dir.path().join("prompt-presets.json").exists());
 }
 
 #[test]

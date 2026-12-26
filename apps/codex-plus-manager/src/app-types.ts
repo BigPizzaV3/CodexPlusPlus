@@ -1,6 +1,7 @@
 // 管理器主界面（App 与各页面）共用的后端载荷与设置类型。
 import type { ManagerPageSummary } from "./extension-manager-pages";
 import type { CodexContextEntries, ContextKind } from "./context-config-text";
+import type { McpSaveOptions } from "./agent-mcp-model";
 import type { BlockedInstall, CuratedPackage } from "./CuratedPackages";
 import type { ExtensionConfigField } from "./extension-config-form";
 import type { UsageCost } from "./gateway-model";
@@ -71,7 +72,6 @@ export type BackendSettings = WhaleBalanceSettings & {
   revision?: string;
   sessionSourceRules?: SessionSourceRule[];
   sessionRetentionPolicies?: SessionRetentionPolicy[];
-  importPreviewRevision?: string;
   /** 旧版内置桌宠的设置（与 Rust `agent_pet` 对应）。桌宠已改成拓展、设置在拓展配置里，这里只原样带回给后端。 */
   agentPet?: unknown;
   codexAppPath: string;
@@ -328,7 +328,7 @@ export type RelayProfile = {
   pureApiImageGeneration?: boolean;
   /** Anthropic 上游的认证字段：`x-api-key`（默认）或 `authorization`。 */
   anthropicAuthHeader?: string;
-  /** Anthropic 的 `max_tokens` 兜底值，0/缺省表示用内置 8192；填了则优先于请求值。 */
+  /** Anthropic 的 `max_tokens` 兜底值，同时供聚合模式的直连引用读取默认最大输出。 */
   anthropicMaxTokens?: number;
   /** 注入 Anthropic 提示缓存断点，默认开启。 */
   anthropicPromptCache?: boolean;
@@ -1071,16 +1071,16 @@ export type Actions = {
   deleteUserScript: (key: string) => Promise<void>;
   refreshLocalSessions: (silent?: boolean, offset?: number, filter?: LocalSessionFilter) => Promise<LocalSessionsResult | null>;
   listProjectSessions: (cwd: string) => Promise<LocalSession[]>;
-  // 返回是否真正执行（用户取消时为 false），调用方据此决定是否清空选择。
+  // 批量操作部分完成时只返回成功的 ID，未完成的项保留选择。
   deleteLocalSession: (session: LocalSession) => Promise<boolean>;
-  deleteLocalSessions: (sessions: LocalSession[]) => Promise<boolean>;
-  archiveLocalSessions: (sessions: LocalSession[], archived?: boolean) => Promise<boolean>;
+  deleteLocalSessions: (sessions: LocalSession[]) => Promise<boolean | string[]>;
+  archiveLocalSessions: (sessions: LocalSession[], archived?: boolean) => Promise<boolean | string[]>;
   openExternalUrl: (url: string) => Promise<void>;
   applyRelayInjection: () => Promise<boolean>;
   applyPureApiInjection: () => Promise<boolean>;
   clearRelayInjection: () => Promise<boolean>;
   saveRelayFile: (kind: "config" | "auth", contents: string, silent?: boolean) => Promise<void>;
-  applyContextEntry: (settings: BackendSettings, kind: ContextKind, id: string, tomlBody: string | null) => Promise<boolean>;
+  applyContextEntry: (settings: BackendSettings, kind: ContextKind, id: string, tomlBody: string | null, options?: McpSaveOptions) => Promise<boolean>;
   previewMcpServersJson: (json: string) => Promise<McpImportPreviewResult | null>;
   importMcpServersJson: (settings: BackendSettings, json: string) => Promise<BackendSettings | null>;
   extractRelayCommonConfig: (configContents: string) => Promise<ExtractRelayCommonConfigResult | null>;

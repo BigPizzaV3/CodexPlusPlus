@@ -16,8 +16,8 @@ import { useEscapeLayer } from "./use-escape-layer";
 import { useModalShell } from "./use-modal-shell";
 import "./ProviderFormDialog.css";
 
-/** 同步勾选的改动：保存时先按它写（被删模型的价格、窗口、思考等级一并清掉），再写最终列表。 */
-export type ModelSyncPicks = { remove: string[]; add: string[] };
+type ModelSyncPicks = { remove: string[]; add: string[] };
+export type ModelEditContext = ModelSyncPicks & { originalModels: string[]; originalDefault: string };
 
 type PreviewResult = { status: string; message: string } & Partial<ModelSyncPreview>;
 type SyncPreview = { diff: UpstreamDiff; upstreamCount: number | null };
@@ -38,14 +38,19 @@ export function ProviderModelsDialog({
   busy: boolean;
   /** 从「从上游同步」「+N 新模型」进来：打开就拉上游。 */
   syncOnOpen?: boolean;
-  onSave: (models: string[], defaultModel: string, sync: ModelSyncPicks | null) => void;
+  onSave: (models: string[], defaultModel: string, edit: ModelEditContext) => void;
   onCancel: () => void;
   renderTabs?: (runIfClean: (action: () => void) => void) => ReactNode;
   noEnterAnimation?: boolean;
 }) {
   const titleId = useId();
-  const [models, setModels] = useState<string[]>(entry.models);
-  const [defaultModel, setDefaultModel] = useState(entry.models[0] ?? "");
+  // 后台刷新 entry 时仍使用打开弹窗时的基线，不能给旧草稿套上新版本。
+  const [baseline] = useState(() => ({
+    originalModels: [...entry.models],
+    originalDefault: entry.defaultModel ?? entry.models[0] ?? "",
+  }));
+  const [models, setModels] = useState<string[]>(baseline.originalModels);
+  const [defaultModel, setDefaultModel] = useState(baseline.originalDefault || baseline.originalModels[0] || "");
   const [preview, setPreview] = useState<SyncPreview | null>(() => {
     if (syncOnOpen) return null;
     // 后台检查已经发现的差异直接带进来，不用再拉。
@@ -65,6 +70,13 @@ export function ProviderModelsDialog({
   const searchInput = useRef<HTMLInputElement>(null);
   const request = useRef(0);
 
+  const failRefresh = (message: string) => {
+    setRemove(new Set());
+    setSyncError(diff?.removed.length
+      ? tf("{0}。上次移除预览已失效，如仍要移除请重新勾选。", [message])
+      : message);
+  };
+
   const load = async () => {
     const sequence = ++request.current;
     setSyncing(true);
@@ -72,8 +84,8 @@ export function ProviderModelsDialog({
     try {
       const result = await invoke<PreviewResult>("preview_gateway_provider_models_sync", { id: entry.id, keyId: keyId || null });
       if (sequence !== request.current) return;
-      if (result.status !== "ok" || !result.upstream) {
-        setSyncError(t(result.message || "读取失败"));
+      if (result.status !== "ok" || !result.upstream?.length) {
+        failRefresh(t(result.message || "读取失败"));
         return;
       }
       // 和对话框里当前的列表比（可能已经手动改过）。
@@ -83,7 +95,7 @@ export function ProviderModelsDialog({
       setAdd((current) => refreshSyncSelection(diff?.added ?? [], current, next.added));
       setPreview({ diff: next, upstreamCount: result.upstream.length });
     } catch (error) {
-      if (sequence === request.current) setSyncError(t(errorText(error) || "读取失败"));
+      if (sequence === request.current) failRefresh(t(errorText(error) || "读取失败"));
     } finally {
       if (sequence === request.current) setSyncing(false);
     }
@@ -110,8 +122,8 @@ export function ProviderModelsDialog({
   const defaultReplaced = Boolean(defaultModel) && picks.remove.includes(defaultModel);
   const visibleAdded = useMemo(() => filterModels(pendingAdded, query, (model) => model), [pendingAdded, query]);
   const dirty = input.trim() !== "" || picks.remove.length > 0 || picks.add.length > 0
-    || models.length !== entry.models.length || models.some((model, index) => model !== entry.models[index])
-    || defaultModel !== (entry.models[0] ?? "");
+    || models.length !== baseline.originalModels.length || models.some((model, index) => model !== baseline.originalModels[index])
+    || defaultModel !== (baseline.originalDefault || baseline.originalModels[0] || "");
   const { backdropProps, dialogProps, requestClose, confirmAction } = useModalShell<HTMLFormElement>({ onClose: onCancel, dirty, labelledBy: titleId });
   const clearSearch = () => {
     setQuery("");
@@ -157,8 +169,8 @@ export function ProviderModelsDialog({
         data-tabbed={renderTabs ? "true" : undefined}
         onSubmit={(event) => {
           event.preventDefault();
-          if (!finalModels.length) return;
-          onSave(finalModels, finalDefault, picks.remove.length || picks.add.length ? picks : null);
+          if (busy || syncing || !finalModels.length) return;
+          onSave(finalModels, finalDefault, { ...baseline, ...picks });
         }}
       >
         <header className="pf-head">
@@ -177,7 +189,7 @@ export function ProviderModelsDialog({
               {t("模型")}<em>{models.length}</em>
               <button
                 className="pf-action"
-                disabled={syncing}
+                disabled={busy || syncing}
                 onClick={() => void load()}
                 title={t("用已保存的 Key 或登录拉取上游模型，先列出差异，勾选后再改列表")}
                 type="button"
@@ -245,7 +257,7 @@ export function ProviderModelsDialog({
           {syncError ? (
             <section className="pf-section">
               <p className="pf-note" data-tone="error" role="alert">{syncError}</p>
-              <button className="pf-link" onClick={() => void load()} type="button"><RefreshCw />{t("重试")}</button>
+              <button className="pf-link" disabled={busy} onClick={() => void load()} type="button"><RefreshCw />{t("重试")}</button>
             </section>
           ) : null}
           {!syncing && !syncError && preview && !pendingAdded.length && !pendingRemoved.length && preview.upstreamCount !== null ? (
@@ -254,11 +266,11 @@ export function ProviderModelsDialog({
             </section>
           ) : null}
 
-          {pendingRemoved.length ? (
+          {!syncing && pendingRemoved.length ? (
             <section className="pf-section">
               <h4>
-                {t("上游已没有")}<em>{pendingRemoved.length}</em>
-                <small>{keys.length > 1 ? t("默认保留，勾选要移除的") : t("默认移除，取消勾选可保留")}</small>
+                {syncError ? t("上次预览的移除项") : t("上游已没有")}<em>{pendingRemoved.length}</em>
+                <small>{syncError || keys.length > 1 ? t("默认保留，勾选要移除的") : t("默认移除，取消勾选可保留")}</small>
               </h4>
               <div className="pf-picker">
                 <div className="pf-picker-list">
@@ -329,7 +341,7 @@ export function ProviderModelsDialog({
           <span className="pf-error">{finalModels.length ? "" : t("至少保留一个模型")}</span>
           {picks.add.length || picks.remove.length ? <span className="pf-sync-summary">{tf("新增 {0} · 移除 {1}", [picks.add.length, picks.remove.length])}</span> : null}
           <Button onClick={() => void requestClose()} size="sm" type="button" variant="secondary">{t("取消")}</Button>
-          <Button disabled={busy || !finalModels.length} size="sm" type="submit">{busy ? t("保存中") : t("保存")}</Button>
+          <Button disabled={busy || syncing || !finalModels.length} size="sm" type="submit">{busy ? t("保存中") : t("保存")}</Button>
         </footer>
       </form>
     </div>,

@@ -989,7 +989,27 @@ const BUS_TIMEOUT_MS = 30 * 1000
 const BUS_CACHE_MS = 2000
 
 /** 配套拓展包目录名（与 Rust 的 dsh_plugins::companion_id 一致）。 */
-const companionDir = (id) => `dsh-${id}`.slice(0, 64)
+function companionDir(id) {
+  if (/^[a-zA-Z0-9_-]{1,60}$/.test(id)) return `dsh-${id}`
+  const prefix = id.slice(0, 38).replace(/[^a-zA-Z0-9_-]/g, '-')
+  const suffix = createHash('sha256').update(id).digest('hex').slice(0, 20)
+  return `dshx-${prefix}-${suffix}`
+}
+
+/** 未迁移的旧长名可能与其他插件共用前缀，核对归属后才转发事件。 */
+function companionConfig(extensionsDir, id, registry) {
+  if (typeof id !== 'string' || !/^[a-z0-9_-][a-z0-9_.-]{0,95}$/.test(id)) return
+  const legacy = `dsh-${id}`.slice(0, 64)
+  for (const name of new Set([companionDir(id), legacy])) {
+    const directory = join(extensionsDir, name)
+    const config = join(directory, 'dsh-bridge.json')
+    try {
+      if (!lstatSync(directory).isDirectory() || !lstatSync(config).isFile()) continue
+      const marker = readConfig(config)
+      if (marker.plugin === id && marker.registry === registry) return config
+    } catch {}
+  }
+}
 
 /** 跨进程只能传 JSON：函数、循环引用丢掉（与 dsh 里跨 Peer 的事件一样只认可序列化的数据）。 */
 function toWire(value) {
@@ -1024,8 +1044,8 @@ function createEventBus(configPath, self) {
       const disabled = new Set(plugin.disabledRows ?? [])
       const listens = new Set((plugin.report?.rows ?? []).filter((row) => !disabled.has(row.id) && row.enabled !== false).flatMap((row) => row.listens ?? []))
       if (!listens.size) continue
-      const config = join(extensionsDir, companionDir(plugin.id), 'dsh-bridge.json')
-      if (existsSync(config)) found.push({ id: plugin.id, config, listens })
+      const config = companionConfig(extensionsDir, plugin.id, self.registryPath)
+      if (config) found.push({ id: plugin.id, config, listens })
     }
     cache = { at: Date.now(), peers: found }
     return found
@@ -1033,7 +1053,7 @@ function createEventBus(configPath, self) {
   const peersOf = (event) => peers().filter((peer) => peer.listens.has(event))
   const send = async (peer, message) => {
     const plugin = readPlugin(peer.config)
-    if (!plugin) return {}
+    if (!plugin || plugin.id !== peer.id || plugin.registryPath !== self.registryPath) return {}
     const reply = await viaDaemon(peer.config, plugin, { kind: 'bus', origin: configPath, ...message }, BUS_TIMEOUT_MS)
     return reply.output ?? {}
   }

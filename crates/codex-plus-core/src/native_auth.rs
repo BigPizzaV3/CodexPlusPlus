@@ -326,7 +326,7 @@ pub(crate) fn project_native_auth_with_local_login(
     let settings = SettingsStore::default().load()?;
     let preserve_local_login = allow_local_login
         && settings.chatgpt_compat_enabled
-        && crate::chatgpt_compat_apply::written();
+        && crate::chatgpt_compat_apply::written_for(home);
     if settings.native_auth_selection.is_none() && !preserve_local_login {
         return Ok(proposed.to_string());
     }
@@ -467,7 +467,7 @@ pub fn sync_direct_provider_login_declaration(home: &Path) -> anyhow::Result<boo
     if next == live {
         return Ok(false);
     }
-    crate::settings::atomic_write(&path, next.as_bytes())
+    crate::settings::atomic_write_secret(&path, next.as_bytes())
         .with_context(|| format!("写入 {} 失败", path.display()))?;
     Ok(true)
 }
@@ -682,7 +682,7 @@ fn repair_metadata_in(
         read_auth(home)?.as_deref() == Some(live.as_str()),
         "原生登录已被其他进程更新，已停止修复，请重试"
     );
-    crate::settings::atomic_write(&home.join("auth.json"), updated.as_bytes())
+    crate::settings::atomic_write_secret(&home.join("auth.json"), updated.as_bytes())
 }
 
 /// 只给可识别的本机真实账号一个进程内版本号。不给 UI 发送凭据或持久指纹。
@@ -756,7 +756,7 @@ fn set_native_auth_selection_inner(account_ref: Option<&str>, revision: Option<&
         if read_auth(&home)? != previous_auth {
             anyhow::bail!("原生登录已被其他进程更新，已停止切换，请重试");
         }
-        crate::settings::atomic_write(&auth_path, next_auth.as_bytes())
+        crate::settings::atomic_write_secret(&auth_path, next_auth.as_bytes())
     })?;
     Ok(())
 }

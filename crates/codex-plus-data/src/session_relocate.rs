@@ -13,15 +13,16 @@
 //! 调用方要保证 Codex 桌面端已退出：它运行时会用内存里的状态覆盖全局状态文件，
 //! 正在写的 rollout 也不能被替换。
 
-use crate::provider_sync::global_state_snapshot;
-use crate::storage::{has_table, wsl_path_alternative};
+use crate::provider_sync::{global_state_snapshot, local_catalog_scope, write_rollout_stream};
+use crate::rollout;
+use crate::storage::has_table;
 use anyhow::Context;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -62,7 +63,9 @@ pub struct SessionRelocationItem {
     pub new_cwd: String,
     pub archived: bool,
     #[serde(skip)]
-    rollout_path: String,
+    copies: Vec<ThreadRow>,
+    #[serde(skip)]
+    catalog: Vec<CatalogRow>,
     /// rollout 里的路径按这个前缀映射改写。
     #[serde(skip)]
     mapping: PathMapping,
@@ -185,7 +188,15 @@ fn validated_directory(label: &str, path: &str) -> anyhow::Result<String> {
     Ok(key)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct CatalogRow {
+    db_path: PathBuf,
+    cwd: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct ThreadRow {
+    db_path: PathBuf,
     id: String,
     cwd: String,
     title: String,
@@ -196,7 +207,7 @@ struct ThreadRow {
 /// 预览只读打开，不在别人的库旁边留下自己的写痕迹；执行时才读写打开。
 fn open_database(path: &Path, writable: bool) -> anyhow::Result<Connection> {
     let flags = if writable { OpenFlags::SQLITE_OPEN_READ_WRITE } else { OpenFlags::SQLITE_OPEN_READ_ONLY };
-    let db = Connection::open_with_flags(path, flags)
+    let db = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)
         .with_context(|| format!("打不开数据库 {}", path.display()))?;
     db.busy_timeout(Duration::from_secs(2))?;
     Ok(db)
@@ -236,6 +247,7 @@ fn read_threads(path: &Path) -> anyhow::Result<Vec<ThreadRow>> {
     let rows = statement
         .query_map([], |row| {
             Ok(ThreadRow {
+                db_path: path.to_owned(),
                 id: row.get(0)?,
                 cwd: row.get(1)?,
                 title: row.get(2)?,
@@ -248,7 +260,89 @@ fn read_threads(path: &Path) -> anyhow::Result<Vec<ThreadRow>> {
 }
 
 fn session_db_paths(home: &Path) -> Vec<PathBuf> {
-    codex_plus_core::codex_sqlite::codex_session_db_paths_from_home(home)
+    codex_plus_core::codex_sqlite::writable_session_db_paths_from_home(home)
+}
+
+fn local_catalog_rows(home: &Path) -> anyhow::Result<HashMap<String, Vec<CatalogRow>>> {
+    let mut result = HashMap::<String, Vec<CatalogRow>>::new();
+    for path in codex_plus_core::codex_sqlite::writable_thread_reference_db_paths_from_home(home) {
+        if !path.try_exists()? {
+            continue;
+        }
+        let db = open_database(&path, false)?;
+        let columns = table_columns(&db, "local_thread_catalog")?;
+        if !columns.contains("thread_id") || !columns.contains("cwd") {
+            continue;
+        }
+        let scope = local_catalog_scope(&db, &columns)?;
+        let mut statement = db.prepare(&format!(
+            "SELECT thread_id, COALESCE(cwd, '') FROM local_thread_catalog WHERE thread_id IS NOT NULL{scope}"
+        ))?;
+        for row in statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })? {
+            let (id, cwd) = row?;
+            result.entry(id).or_default().push(CatalogRow {
+                db_path: path.clone(),
+                cwd,
+            });
+        }
+    }
+    Ok(result)
+}
+
+fn recorded_cwds(home: &Path, rows: &[ThreadRow]) -> anyhow::Result<Vec<String>> {
+    let mut cwds = Vec::new();
+    for row in rows {
+        if let Some(path) = rollout::recorded_path(Some(home), &row.rollout_path)?
+            && let Some(meta) = rollout::header(&path)?
+            && meta.id == row.id
+            && let Some(cwd) = meta.cwd
+        {
+            cwds.push(cwd);
+        }
+    }
+    Ok(cwds)
+}
+
+fn stale_hint(state: &Map<String, Value>, id: &str, target: &str) -> Option<String> {
+    let remote = state
+        .get("thread-project-membership-host-ids")
+        .and_then(|hosts| hosts.get(id))
+        .is_some_and(|host| host != "local");
+    for (key, values) in state {
+        if is_thread_path_map(key, &[THREAD_ROOT_HINTS]) {
+            for candidate in [id, &format!("local:{id}")] {
+                if remote && candidate == id {
+                    continue;
+                }
+                if let Some(path) = values[candidate].as_str()
+                    && !path.is_empty()
+                    && comparable_path(path) != target
+                {
+                    return Some(path.to_string());
+                }
+            }
+        }
+    }
+    if remote {
+        return None;
+    }
+    let assignment = state.get("thread-project-assignments")?.get(id)?;
+    let (project, _) = target_project(state, target)?;
+    if assignment["projectKind"] == "local" && assignment["projectId"] != project {
+        // 旧版可能已写完主表和目录，剩下项目归属尚未落盘。
+        let current = assignment["projectId"].as_str()?;
+        return state
+            .get("local-projects")?
+            .get(current)?
+            .get("rootPaths")?
+            .as_array()?
+            .iter()
+            .find_map(Value::as_str)
+            .map(str::to_owned);
+    }
+    None
 }
 
 fn load_global_state(home: &Path) -> anyhow::Result<(Vec<u8>, Map<String, Value>)> {
@@ -261,16 +355,18 @@ pub fn plan_session_relocation(
     request: &SessionRelocationRequest,
 ) -> anyhow::Result<SessionRelocationPlan> {
     let mut plan = SessionRelocationPlan::default();
-    // 同一线程可能同时在新旧两个库里，预览里只列一次。
-    let mut threads: Vec<ThreadRow> = Vec::new();
-    let mut seen = HashSet::new();
+    // 界面按逻辑线程列一次，内部保留每个物理库的原值和 rollout，供重试逐项核实。
+    let mut threads = HashMap::<String, Vec<ThreadRow>>::new();
+    let mut order = Vec::new();
     for path in session_db_paths(home) {
         for row in read_threads(&path)? {
-            if seen.insert(row.id.clone()) {
-                threads.push(row);
+            if !threads.contains_key(&row.id) {
+                order.push(row.id.clone());
             }
+            threads.entry(row.id.clone()).or_default().push(row);
         }
     }
+    let mut catalogs = local_catalog_rows(home)?;
     let (_, state) = load_global_state(home)?;
     match request {
         SessionRelocationRequest::Remap { from, to } => {
@@ -283,15 +379,38 @@ pub fn plan_session_relocation(
                 "新旧目录不能互相包含"
             );
             let mapping = PathMapping::new(from, to);
-            for row in threads {
-                if let Some(new_cwd) = mapping.apply(&row.cwd) {
+            let inverse = PathMapping::new(to, from);
+            for id in order {
+                let copies = threads.remove(&id).unwrap();
+                let catalog = catalogs.remove(&id).unwrap_or_default();
+                let mut old = copies
+                    .iter()
+                    .map(|row| &row.cwd)
+                    .find(|cwd| mapping.apply(cwd).is_some())
+                    .cloned();
+                // 已改好的主库仍可能带有旧的目录投影或未写完的第二个分片。
+                if old.is_none() && copies.iter().any(|row| inverse.apply(&row.cwd).is_some()) {
+                    old = catalog
+                        .iter()
+                        .map(|row| &row.cwd)
+                        .find(|cwd| mapping.apply(cwd).is_some())
+                        .cloned();
+                    if old.is_none() {
+                        old = recorded_cwds(home, &copies)?
+                            .into_iter()
+                            .find(|cwd| mapping.apply(cwd).is_some());
+                    }
+                }
+                if let Some(old_cwd) = old {
+                    let new_cwd = mapping.apply(&old_cwd).unwrap();
                     plan.items.push(SessionRelocationItem {
-                        thread_id: row.id,
-                        title: row.title,
-                        old_cwd: row.cwd,
+                        thread_id: id,
+                        title: copies[0].title.clone(),
+                        archived: copies[0].archived,
+                        old_cwd,
                         new_cwd,
-                        archived: row.archived,
-                        rollout_path: row.rollout_path,
+                        copies,
+                        catalog,
                         mapping: mapping.clone(),
                     });
                 }
@@ -306,14 +425,14 @@ pub fn plan_session_relocation(
                 if let Some(new_path) = mapping.apply(&old_path)
                     && listed.insert(comparable_path(&old_path))
                 {
-                    plan.project_roots.push(SessionRelocationRoot { old_path, new_path });
+                    plan.project_roots
+                        .push(SessionRelocationRoot { old_path, new_path });
                 }
             }
         }
         SessionRelocationRequest::Move { thread_ids, to } => {
             let to_key = validated_directory("目标目录", to)?;
             let target = directory_text(to).to_string();
-            let by_id: HashMap<&str, &ThreadRow> = threads.iter().map(|row| (row.id.as_str(), row)).collect();
             let mut requested = HashSet::new();
             for id in thread_ids {
                 let id = id.trim();
@@ -321,27 +440,47 @@ pub fn plan_session_relocation(
                 if id.is_empty() || !requested.insert(id) {
                     continue;
                 }
-                let Some(row) = by_id.get(id) else {
+                let Some(copies) = threads.remove(id) else {
                     plan.skipped.push(format!("{id}：本地会话库里没有这个会话"));
                     continue;
                 };
-                let label = if row.title.trim().is_empty() { id } else { row.title.trim() };
-                if row.cwd.trim().is_empty() {
+                let row = &copies[0];
+                let label = if row.title.trim().is_empty() {
+                    id
+                } else {
+                    row.title.trim()
+                };
+                if copies.iter().all(|copy| copy.cwd.trim().is_empty()) {
                     plan.skipped.push(format!("{label}：没有记录工作目录"));
                     continue;
                 }
-                if comparable_path(&row.cwd) == to_key {
+                let catalog = catalogs.remove(id).unwrap_or_default();
+                let differs = |cwd: &str| !cwd.trim().is_empty() && comparable_path(cwd) != to_key;
+                let mut old = copies
+                    .iter()
+                    .map(|row| &row.cwd)
+                    .chain(catalog.iter().map(|row| &row.cwd))
+                    .find(|cwd| differs(cwd))
+                    .cloned();
+                if old.is_none() {
+                    old = recorded_cwds(home, &copies)?
+                        .into_iter()
+                        .find(|cwd| differs(cwd))
+                        .or_else(|| stale_hint(&state, id, &to_key));
+                }
+                let Some(old_cwd) = old else {
                     plan.skipped.push(format!("{label}：已经在目标目录"));
                     continue;
-                }
+                };
                 plan.items.push(SessionRelocationItem {
                     thread_id: row.id.clone(),
                     title: row.title.clone(),
-                    old_cwd: row.cwd.clone(),
+                    mapping: PathMapping::new(&old_cwd, &target),
+                    old_cwd,
                     new_cwd: target.clone(),
                     archived: row.archived,
-                    rollout_path: row.rollout_path.clone(),
-                    mapping: PathMapping::new(&row.cwd, &target),
+                    copies,
+                    catalog,
                 });
             }
             plan.target_project = target_project(&state, &to_key).map(|(_, name)| name);
@@ -414,66 +553,60 @@ pub fn apply_session_relocation(
         skipped: plan.skipped.clone(),
         ..Default::default()
     };
-    if plan.items.is_empty() && plan.project_roots.is_empty() {
-        return Ok(report);
-    }
-
     let (state_bytes, mut state) = load_global_state(home)?;
+    if plan.items.is_empty() && plan.project_roots.is_empty() {
+        let stale_state = match request {
+            SessionRelocationRequest::Remap { from, to } => {
+                remap_global_state(&mut state.clone(), &PathMapping::new(from, to)).total > 0
+            }
+            SessionRelocationRequest::Move { .. } => false,
+        };
+        if !stale_state {
+            return Ok(report);
+        }
+    }
     let backup_dir = create_backup(backup_root, request, &plan, &state_bytes)?;
     report.backup_dir = Some(backup_dir.to_string_lossy().into_owned());
 
-    // 先改 rollout：它是会话库的来源，改不动的会话索引也不动，保持两边一致。
-    let mut ready: Vec<&SessionRelocationItem> = Vec::new();
+    let mut moved_items = Vec::new();
+    let owners = rollout::recorded_owners_in(
+        home,
+        codex_plus_core::codex_sqlite::session_db_paths_for_selection(home)?,
+    )?;
     for item in &plan.items {
-        match rewrite_item_rollout(home, item, &backup_dir) {
-            Ok(Some(_)) => {
-                report.rollouts_rewritten += 1;
-                ready.push(item);
+        match relocate_item(home, request, item, &owners, &backup_dir) {
+            Ok((rewritten, missing)) => {
+                report.rollouts_rewritten += rewritten;
+                report.rollouts_missing += missing;
+                moved_items.push(item);
             }
-            Ok(None) => {
-                report.rollouts_missing += 1;
-                ready.push(item);
-            }
-            Err(error) => report.failures.push(format!("{}：{error:#}", item_label(item))),
+            Err(error) => report
+                .failures
+                .push(format!("{}：{error:#}", item_label(item))),
         }
     }
-
-    let mut moved: HashSet<&str> = HashSet::new();
-    for path in session_db_paths(home) {
-        match update_thread_rows(&path, &ready) {
-            Ok(ids) => moved.extend(ids),
-            Err(error) => report.failures.push(format!("{}：{error:#}", path.display())),
-        }
-    }
-    for item in &ready {
-        if !moved.contains(item.thread_id.as_str()) {
-            report.failures.push(format!("{}：会话库里的工作目录已变化，未更新", item_label(item)));
-        }
-    }
-    report.moved = moved.len();
-    let moved_items: Vec<&SessionRelocationItem> =
-        ready.into_iter().filter(|item| moved.contains(item.thread_id.as_str())).collect();
-
-    for path in codex_plus_core::codex_sqlite::codex_thread_reference_db_paths_from_home(home) {
-        if let Err(error) = update_catalog_rows(&path, &moved_items) {
-            report.failures.push(format!("{}：{error:#}", path.display()));
-        }
-    }
+    report.moved = moved_items.len();
 
     let changed = match request {
+        // 个别会话仍在旧项目下，保留原项目根以便重试时继续匹配。
+        SessionRelocationRequest::Remap { .. } if !report.failures.is_empty() => 0,
         SessionRelocationRequest::Remap { from, to } => {
             let mapping = PathMapping::new(from, to);
             for path in session_db_paths(home) {
                 match update_project_root_rows(&path, &mapping) {
                     Ok(count) => report.project_roots_updated += count,
-                    Err(error) => report.failures.push(format!("{}：{error:#}", path.display())),
+                    Err(error) => report
+                        .failures
+                        .push(format!("{}：{error:#}", path.display())),
                 }
             }
             let roots = remap_global_state(&mut state, &mapping);
             report.project_roots_updated += roots.project_roots;
             roots.total
         }
-        SessionRelocationRequest::Move { to, .. } => move_threads_in_global_state(&mut state, &moved_items, directory_text(to)),
+        SessionRelocationRequest::Move { to, .. } => {
+            move_threads_in_global_state(&mut state, &moved_items, directory_text(to))
+        }
     };
     if changed > 0
         && let Err(error) = write_global_state(home, &state_bytes, &state)
@@ -485,7 +618,11 @@ pub fn apply_session_relocation(
 
 fn item_label(item: &SessionRelocationItem) -> &str {
     let title = item.title.trim();
-    if title.is_empty() { &item.thread_id } else { title }
+    if title.is_empty() {
+        &item.thread_id
+    } else {
+        title
+    }
 }
 
 /// 备份目录：请求和清单、全局状态原文；各 rollout 改动前的原行在改写时追加进来。
@@ -496,51 +633,149 @@ fn create_backup(
     state_bytes: &[u8],
 ) -> anyhow::Result<PathBuf> {
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let directory = backup_root.join(format!("session-relocate-{stamp}-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+    let directory = backup_root.join(format!(
+        "session-relocate-{stamp}-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
     fs::create_dir_all(directory.join("rollouts"))
         .with_context(|| format!("创建备份目录失败：{}", directory.display()))?;
     let manifest = json!({
         "request": request,
         "items": plan.items,
+        "copies": plan.items.iter().map(|item| json!({
+            "threadId": item.thread_id, "threads": item.copies, "catalog": item.catalog,
+            "rolloutBackups": (0..item.copies.len()).map(|index|
+                rollout_backup_path(&item.thread_id, index)).collect::<Vec<_>>()
+        })).collect::<Vec<_>>(),
         "projectRoots": plan.project_roots,
     });
-    fs::write(directory.join("manifest.json"), serde_json::to_vec_pretty(&manifest)?)?;
+    fs::write(
+        directory.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest)?,
+    )?;
     if !state_bytes.is_empty() {
         fs::write(directory.join("codex-global-state.json"), state_bytes)?;
     }
     Ok(directory)
 }
 
-/// 会话记录的 rollout 路径在本机的实际位置：原样、WSL 的另一种写法、相对 Codex 目录。
-fn resolve_rollout(home: &Path, raw: &str) -> Option<PathBuf> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return None;
+fn rollout_backup_path(id: &str, index: usize) -> PathBuf {
+    let name: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mut path = PathBuf::from("rollouts");
+    if index > 0 {
+        path.push(format!("copy-{}", index + 1));
     }
-    let mut candidates = vec![PathBuf::from(raw)];
-    candidates.extend(wsl_path_alternative(raw).map(PathBuf::from));
-    if Path::new(raw).is_relative() {
-        candidates.push(home.join(raw));
-    }
-    candidates.into_iter().find(|path| path.is_file())
+    path.join(format!("{name}.jsonl"))
 }
 
-/// 改写一个会话的 rollout。`Ok(None)`：找不到文件；`Ok(Some(n))`：改了 n 行（可以是 0）。
-fn rewrite_item_rollout(
+/// 先在各物理库暂存变更。任一行冲突时回滚本线程，重试时文件按实际内容补齐。
+fn relocate_item(
     home: &Path,
+    request: &SessionRelocationRequest,
     item: &SessionRelocationItem,
+    owners: &HashMap<PathBuf, rollout::RolloutOwner>,
     backup_dir: &Path,
-) -> anyhow::Result<Option<usize>> {
-    let Some(path) = resolve_rollout(home, &item.rollout_path) else {
-        return Ok(None);
-    };
-    let name: String = item
-        .thread_id
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .collect();
-    let backup = backup_dir.join("rollouts").join(format!("{name}.jsonl"));
-    rewrite_rollout(&path, &item.mapping, &backup).map(Some)
+) -> anyhow::Result<(usize, usize)> {
+    let paths = item
+        .copies
+        .iter()
+        .map(|row| &row.db_path)
+        .chain(item.catalog.iter().map(|row| &row.db_path))
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut databases = paths
+        .into_iter()
+        .map(|path| Ok((path, open_database(path, true)?)))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut staged = Vec::new();
+    for (path, db) in &mut databases {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(copy) = item.copies.iter().find(|row| row.db_path == **path) {
+            let columns = table_columns(&tx, "threads")?;
+            let rollout = if columns.contains("rollout_path") {
+                "COALESCE(rollout_path,'')"
+            } else {
+                "''"
+            };
+            let row: (String, String) = tx.query_row(
+                &format!("SELECT COALESCE(cwd,''), {rollout} FROM threads WHERE id = ?1"),
+                [&item.thread_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            anyhow::ensure!(
+                row.0 == copy.cwd && row.1 == copy.rollout_path,
+                "会话库里的工作目录或文件已变化"
+            );
+            if comparable_path(&copy.cwd) != comparable_path(&item.new_cwd) {
+                if matches!(request, SessionRelocationRequest::Remap { .. }) {
+                    anyhow::ensure!(
+                        item.mapping.apply(&copy.cwd).as_deref() == Some(&item.new_cwd),
+                        "不同会话库中的工作目录不一致"
+                    );
+                }
+                let changed = tx.execute(
+                    "UPDATE threads SET cwd = ?1 WHERE id = ?2 AND COALESCE(cwd, '') = ?3",
+                    (&item.new_cwd, &item.thread_id, &copy.cwd),
+                )?;
+                anyhow::ensure!(changed == 1, "会话库里的工作目录未更新");
+                let stored: String = tx.query_row(
+                    "SELECT cwd FROM threads WHERE id = ?1",
+                    [&item.thread_id],
+                    |row| row.get(0),
+                )?;
+                anyhow::ensure!(stored == item.new_cwd, "会话库里的工作目录更新后校验失败");
+            }
+        }
+        update_catalog_rows(&tx, path, item)?;
+        staged.push(tx);
+    }
+
+    let mut seen = HashSet::new();
+    let mut rewritten = 0;
+    let mut missing = 0;
+    for (index, row) in item.copies.iter().enumerate() {
+        let Some(path) = rollout::recorded_path(Some(home), &row.rollout_path)? else {
+            missing += 1;
+            continue;
+        };
+        let key = fs::canonicalize(&path)?;
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        anyhow::ensure!(
+            owners.get(&key) == Some(&rollout::RolloutOwner::Known(item.thread_id.clone())),
+            "无法确认 rollout 文件归属"
+        );
+        rollout::verify_recorded(&path, &item.thread_id)?;
+        let mut mapping = item.mapping.clone();
+        if matches!(request, SessionRelocationRequest::Move { .. }) {
+            let old = rollout::header(&path)?
+                .and_then(|meta| meta.cwd)
+                .filter(|cwd| !cwd.is_empty())
+                .unwrap_or_else(|| row.cwd.clone());
+            if comparable_path(&old) == comparable_path(&item.new_cwd) {
+                continue;
+            }
+            mapping = PathMapping::new(&old, &item.new_cwd);
+        }
+        let backup = backup_dir.join(rollout_backup_path(&item.thread_id, index));
+        fs::create_dir_all(backup.parent().unwrap())?;
+        if rewrite_rollout(&path, &mapping, &backup)? > 0 {
+            rewritten += 1;
+        }
+    }
+    for tx in staged {
+        tx.commit()?;
+    }
+    Ok((rewritten, missing))
 }
 
 fn split_line_ending(segment: &str) -> (&str, &str) {
@@ -592,7 +827,7 @@ fn rewrite_rollout(path: &Path, mapping: &PathMapping, backup: &Path) -> anyhow:
     let stamp = (before.len(), before.modified().ok());
     let mut replacements: HashMap<usize, String> = HashMap::new();
     {
-        let mut reader = BufReader::new(File::open(path)?);
+        let mut reader = rollout::reader(path)?;
         let mut originals = Vec::new();
         let mut line = String::new();
         let mut number = 0usize;
@@ -611,7 +846,7 @@ fn rewrite_rollout(path: &Path, mapping: &PathMapping, backup: &Path) -> anyhow:
         if replacements.is_empty() {
             return Ok(0);
         }
-        let mut writer = BufWriter::new(File::create(backup)?);
+        let mut writer = BufWriter::new(File::create_new(backup)?);
         for original in originals {
             serde_json::to_writer(&mut writer, &original)?;
             writer.write_all(b"\n")?;
@@ -619,25 +854,27 @@ fn rewrite_rollout(path: &Path, mapping: &PathMapping, backup: &Path) -> anyhow:
         writer.flush()?;
     }
     codex_plus_core::settings::atomic_write_with(path, |file| {
-        let mut writer = BufWriter::new(file);
-        let mut reader = BufReader::new(File::open(path)?);
-        let mut line = String::new();
-        let mut number = 0usize;
-        loop {
-            line.clear();
-            if reader.read_line(&mut line)? == 0 {
-                break;
-            }
-            number += 1;
-            match replacements.get(&number) {
-                Some(next) => {
-                    writer.write_all(next.as_bytes())?;
-                    writer.write_all(split_line_ending(&line).1.as_bytes())?;
+        write_rollout_stream(path, file, |output| {
+            let mut writer = BufWriter::new(output);
+            let mut reader = rollout::reader(path)?;
+            let mut line = String::new();
+            let mut number = 0usize;
+            loop {
+                line.clear();
+                if reader.read_line(&mut line)? == 0 {
+                    break;
                 }
-                None => writer.write_all(line.as_bytes())?,
+                number += 1;
+                match replacements.get(&number) {
+                    Some(next) => {
+                        writer.write_all(next.as_bytes())?;
+                        writer.write_all(split_line_ending(&line).1.as_bytes())?;
+                    }
+                    None => writer.write_all(line.as_bytes())?,
+                }
             }
-        }
-        writer.flush()?;
+            writer.flush()
+        })?;
         let after = fs::metadata(path)?;
         if (after.len(), after.modified().ok()) != stamp {
             return Err(std::io::Error::other("会话正在被写入，rollout 未改动"));
@@ -652,59 +889,66 @@ fn rewrite_rollout(path: &Path, mapping: &PathMapping, backup: &Path) -> anyhow:
     Ok(replacements.len())
 }
 
-/// 改一个会话库里的 `threads.cwd`，返回这个库里改到的线程 id。旧值对不上的不改。
-fn update_thread_rows<'a>(
+fn update_catalog_rows(
+    db: &Connection,
     path: &Path,
-    items: &[&'a SessionRelocationItem],
-) -> anyhow::Result<Vec<&'a str>> {
-    if items.is_empty() || !path.exists() {
-        return Ok(Vec::new());
-    }
-    let mut db = open_database(path, true)?;
-    let columns = table_columns(&db, "threads")?;
-    if !columns.contains("id") || !columns.contains("cwd") {
-        return Ok(Vec::new());
-    }
-    let transaction = db.transaction()?;
-    let mut updated = Vec::new();
-    for item in items {
-        let changed = transaction.execute(
-            "UPDATE threads SET cwd = ?1 WHERE id = ?2 AND cwd = ?3",
-            (&item.new_cwd, &item.thread_id, &item.old_cwd),
-        )?;
-        if changed > 0 {
-            updated.push(item.thread_id.as_str());
-        }
-    }
-    transaction.commit()?;
-    Ok(updated)
-}
-
-/// 侧边栏目录库里同一批会话的 `cwd`；改了就推进目录版本号，让 Codex 重新读取。
-fn update_catalog_rows(path: &Path, items: &[&SessionRelocationItem]) -> anyhow::Result<()> {
-    if items.is_empty() || !path.exists() {
-        return Ok(());
-    }
-    let mut db = open_database(path, true)?;
-    let columns = table_columns(&db, "local_thread_catalog")?;
+    item: &SessionRelocationItem,
+) -> anyhow::Result<()> {
+    let columns = table_columns(db, "local_thread_catalog")?;
+    let mut expected = item
+        .catalog
+        .iter()
+        .filter(|copy| copy.db_path == path)
+        .map(|copy| copy.cwd.clone())
+        .collect::<Vec<_>>();
     if !columns.contains("thread_id") || !columns.contains("cwd") {
+        anyhow::ensure!(expected.is_empty(), "侧栏目录结构已变化");
         return Ok(());
     }
-    let transaction = db.transaction()?;
+    let scope = local_catalog_scope(db, &columns)?;
+    let mut statement = db.prepare(&format!(
+        "SELECT COALESCE(cwd, '') FROM local_thread_catalog WHERE thread_id = ?1{scope}"
+    ))?;
+    let mut current = statement
+        .query_map([&item.thread_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    current.sort();
+    expected.sort();
+    anyhow::ensure!(current == expected, "侧栏目录已变化");
     let mut changed = 0usize;
-    for item in items {
-        changed += transaction.execute(
-            "UPDATE local_thread_catalog SET cwd = ?1 WHERE thread_id = ?2 AND cwd = ?3",
-            (&item.new_cwd, &item.thread_id, &item.old_cwd),
+    for old in expected.iter().collect::<HashSet<_>>() {
+        if comparable_path(old) == comparable_path(&item.new_cwd) {
+            continue;
+        }
+        let count = db.execute(
+            &format!("UPDATE local_thread_catalog SET cwd = ?1 WHERE thread_id = ?2 AND COALESCE(cwd, '') = ?3{scope}"),
+            (&item.new_cwd, &item.thread_id, old),
         )?;
+        anyhow::ensure!(
+            count == expected.iter().filter(|value| *value == old).count(),
+            "侧栏目录未更新"
+        );
+        changed += count;
     }
-    if changed > 0 && table_columns(&transaction, "local_thread_catalog_metadata")?.contains("catalog_revision") {
-        transaction.execute(
+    if changed > 0
+        && table_columns(db, "local_thread_catalog_metadata")?.contains("catalog_revision")
+    {
+        db.execute(
             "UPDATE local_thread_catalog_metadata SET catalog_revision = catalog_revision + ?1",
             [changed as i64],
         )?;
     }
-    transaction.commit()?;
+    if changed > 0 {
+        let stored = statement
+            .query_map([&item.thread_id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let target = comparable_path(&item.new_cwd);
+        anyhow::ensure!(
+            stored.len() == expected.len()
+                && stored.iter().all(|cwd| comparable_path(cwd) == target),
+            "侧栏目录更新后校验失败"
+        );
+    }
     Ok(())
 }
 
@@ -722,7 +966,9 @@ fn update_project_root_rows(path: &Path, mapping: &PathMapping) -> anyhow::Resul
     let transaction = db.transaction()?;
     let mut changed = 0usize;
     for (old, new) in &changes {
-        changed += transaction.execute("UPDATE project_roots SET path = ?1 WHERE path = ?2", (new, old))?;
+        let count = transaction.execute("UPDATE project_roots SET path = ?1 WHERE path = ?2", (new, old))?;
+        anyhow::ensure!(count > 0, "项目根目录未更新");
+        changed += count;
     }
     transaction.commit()?;
     Ok(changed)
@@ -771,12 +1017,28 @@ fn remap_global_state(state: &mut Map<String, Value>, mapping: &PathMapping) -> 
             }
         }
     }
+    let remote = remote_memberships(state);
     for (key, value) in state.iter_mut() {
-        if is_thread_path_map(key, &THREAD_PATH_MAPS) && value.is_object() {
-            total += remap_value(value, mapping);
+        if is_thread_path_map(key, &THREAD_PATH_MAPS) && let Some(paths) = value.as_object_mut() {
+            for (id, path) in paths {
+                if id.starts_with("local:") || (!id.contains(':') && !remote.contains(id)) {
+                    total += remap_value(path, mapping);
+                }
+            }
         }
     }
     GlobalStateRemap { total, project_roots }
+}
+
+fn remote_memberships(state: &Map<String, Value>) -> HashSet<String> {
+    state
+        .get("thread-project-membership-host-ids")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(_, host)| *host != "local")
+        .map(|(id, _)| id.clone())
+        .collect()
 }
 
 /// 批量移动后全局状态里跟着改的两处：会话记着的工作区根目录改成目标目录；
@@ -787,6 +1049,7 @@ fn move_threads_in_global_state(
     target: &str,
 ) -> usize {
     let mut changed = 0usize;
+    let remote = remote_memberships(state);
     for (key, value) in state.iter_mut() {
         if !is_thread_path_map(key, &[THREAD_ROOT_HINTS]) {
             continue;
@@ -796,6 +1059,9 @@ fn move_threads_in_global_state(
         };
         for item in items {
             for candidate in [item.thread_id.clone(), format!("local:{}", item.thread_id)] {
+                if remote.contains(&candidate) {
+                    continue;
+                }
                 if let Some(hint) = hints.get_mut(&candidate)
                     && hint.as_str() != Some(target)
                 {
@@ -809,19 +1075,28 @@ fn move_threads_in_global_state(
         return changed;
     };
     // 只在这一版 Codex 用「会话 → 项目」表时才写，旧版按目录归组，不需要。
-    let Some(assignments) = state.get_mut("thread-project-assignments").and_then(Value::as_object_mut) else {
+    let Some(assignments) = state
+        .get_mut("thread-project-assignments")
+        .and_then(Value::as_object_mut)
+    else {
         return changed;
     };
     let assignment = json!({ "projectKind": "local", "projectId": project_id });
     let mut assigned = Vec::new();
     for item in items {
+        if remote.contains(&item.thread_id) {
+            continue;
+        }
         if assignments.get(&item.thread_id) != Some(&assignment) {
             assignments.insert(item.thread_id.clone(), assignment.clone());
             changed += 1;
         }
         assigned.push(item.thread_id.as_str());
     }
-    if let Some(hosts) = state.get_mut("thread-project-membership-host-ids").and_then(Value::as_object_mut) {
+    if let Some(hosts) = state
+        .get_mut("thread-project-membership-host-ids")
+        .and_then(Value::as_object_mut)
+    {
         for id in &assigned {
             if !hosts.contains_key(*id) {
                 hosts.insert((*id).to_string(), json!("local"));
@@ -829,10 +1104,15 @@ fn move_threads_in_global_state(
             }
         }
     }
-    if let Some(projectless) = state.get_mut("projectless-thread-ids").and_then(Value::as_array_mut) {
+    if let Some(projectless) = state
+        .get_mut("projectless-thread-ids")
+        .and_then(Value::as_array_mut)
+    {
         let before = projectless.len();
         projectless.retain(|value| {
-            !value.as_str().is_some_and(|id| assigned.contains(&id.strip_prefix("local:").unwrap_or(id)))
+            !value
+                .as_str()
+                .is_some_and(|id| assigned.contains(&id.strip_prefix("local:").unwrap_or(id)))
         });
         changed += before - projectless.len();
     }

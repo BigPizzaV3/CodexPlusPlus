@@ -17,7 +17,7 @@ use std::time::Duration;
 use anyhow::Context;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex, Notify, oneshot};
+use tokio::sync::{Mutex, Notify, oneshot, watch};
 
 use crate::user_scripts::UserScriptManager;
 
@@ -138,11 +138,26 @@ lines.on("line", async (line) => {
 lines.on("close", () => process.exit(0));
 "#;
 
+type BackendInput = Arc<Mutex<tokio::process::ChildStdin>>;
+type PendingRequests = Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+
+/// 调用超时、写入失败或 future 被取消时，即使后台一直不回复也要回收发送端。
+struct PendingRequest {
+    id: u64,
+    pending: PendingRequests,
+}
+
+impl Drop for PendingRequest {
+    fn drop(&mut self) {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+    }
+}
+
 struct Backend {
     runtime_id: tokio::runtime::Id,
     /// 与读取任务共享：宿主调用的回复也从这里写回后台。
-    stdin: Arc<Mutex<tokio::process::ChildStdin>>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
+    stdin: BackendInput,
+    pending: PendingRequests,
     events: Arc<Mutex<VecDeque<(u64, Value)>>>,
     notify: Arc<Notify>,
     next_id: u64,
@@ -162,9 +177,34 @@ enum BackendHost {
 /// 往后台写一条调用最多等多久。
 const BACKEND_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// 在跑的后台，按 [`slot`] 登记：同一进程里不同拓展目录的同名拓展各起各的，停一个目录的后台也不波及别的目录。
-static BACKENDS: std::sync::LazyLock<Mutex<HashMap<String, Backend>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+struct StartingBackend {
+    runtime_id: tokio::runtime::Id,
+    instance: Option<String>,
+    /// 每次启动独占一个通道。停止时移除唯一的发送端，同时取消启动方和等待者。
+    ready: watch::Sender<Option<BackendInput>>,
+}
+
+#[derive(Default)]
+struct Backends {
+    running: HashMap<String, Backend>,
+    starting: HashMap<String, StartingBackend>,
+}
+
+impl Backends {
+    fn stop_where(&mut self, matches: impl Fn(&str, tokio::runtime::Id, Option<&str>) -> bool) -> bool {
+        let before = self.running.len() + self.starting.len();
+        self.running.retain(|key, backend| !matches(key, backend.runtime_id, backend.instance.as_deref()));
+        self.starting.retain(|key, backend| !matches(key, backend.runtime_id, backend.instance.as_deref()));
+        before != self.running.len() + self.starting.len()
+    }
+}
+
+/// 同一把锁覆盖启动登记、转入运行和停止。只在锁内操作表，不持锁扫描扩展、启动 Node 或等待 IO。
+fn backends() -> std::sync::MutexGuard<'static, Backends> {
+    static BACKENDS: std::sync::LazyLock<std::sync::Mutex<Backends>> = std::sync::LazyLock::new(Default::default);
+    BACKENDS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 static STOPPING_RUNTIMES: std::sync::LazyLock<std::sync::Mutex<HashSet<tokio::runtime::Id>>> =
     std::sync::LazyLock::new(Default::default);
 
@@ -190,10 +230,7 @@ pub async fn stop_current_runtime_backends() -> RuntimeBackendShutdown {
     let shutdown = RuntimeBackendShutdown(id);
     // Windows child stdout reads can keep the runtime's blocking pool alive.
     // Drop (and kill) its children before waiting for that pool to shut down.
-    BACKENDS
-        .lock()
-        .await
-        .retain(|_, backend| backend.runtime_id != id);
+    backends().stop_where(|_, runtime_id, _| runtime_id == id);
     shutdown
 }
 
@@ -301,7 +338,7 @@ async fn spawn(
         writer.flush().await?;
     }
 
-    let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>> = Arc::default();
+    let pending: PendingRequests = Arc::default();
     let events: Arc<Mutex<VecDeque<(u64, Value)>>> = Arc::default();
     let notify = Arc::new(Notify::new());
     let (ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
@@ -338,7 +375,8 @@ async fn spawn(
                         let _ = writer.flush().await;
                     });
                 } else if let Some(id) = message.get("id").and_then(Value::as_u64) {
-                    if let Some(sender) = pending.lock().await.remove(&id) {
+                    let sender = pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                    if let Some(sender) = sender {
                         let outcome = match message.get("error").and_then(Value::as_str) {
                             Some(error) => Err(error.to_string()),
                             None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
@@ -365,7 +403,7 @@ async fn spawn(
                 }
             }
             // 进程退出：让还在等的调用立即失败，而不是等到超时。
-            for (_, sender) in pending.lock().await.drain() {
+            for (_, sender) in pending.lock().unwrap_or_else(|e| e.into_inner()).drain() {
                 let _ = sender.send(Err("拓展后台已退出".to_string()));
             }
         });
@@ -594,6 +632,9 @@ fn cached<T: Clone>(cache: &ScanCache<T>, key: &str, load: impl FnOnce() -> T) -
 }
 
 fn declared_backend(manager: &UserScriptManager, key: &str) -> anyhow::Result<(String, PathBuf, Value)> {
+    if !backends().running.contains_key(&slot(manager, key)) {
+        return manager.enabled_extension_backend(key);
+    }
     let cache_key = format!("{}\u{0}{key}", manager.config_path().display());
     cached(&BACKEND_SCAN, &cache_key, || manager.enabled_extension_backend(key).map_err(|error| error.to_string())).map_err(anyhow::Error::msg)
 }
@@ -654,85 +695,127 @@ pub async fn route_service_call(payload: &Value) -> anyhow::Result<Value> {
     Ok(json!({ "status": "ok", "result": result }))
 }
 
-/// 正在启动中的后台：key → 启动完成的通知。启动（最多 15 秒等就绪）不占全局锁，
-/// 否则一个后台在启动时调用别的后台服务会和全局锁互相等待。
-static STARTING: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Arc<Notify>>>> = std::sync::LazyLock::new(Default::default);
-
-/// 启动方的收尾：无论启动成功、失败还是调用方被取消（future 被丢弃），都移除启动中标记并唤醒等待者，
-/// 否则被取消后标记留着，之后每次调用都会等满 15 秒报「启动超时」。
-struct StartingGuard {
-    key: String,
-    notify: Arc<Notify>,
+/// 启动方被取消时清理自己的登记。若同名后台已重新启动，旧的 guard 不能取消它。
+struct StartingGuard<'a> {
+    key: &'a str,
+    ready: watch::Receiver<Option<BackendInput>>,
 }
 
-impl Drop for StartingGuard {
-    fn drop(&mut self) {
-        STARTING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key);
-        self.notify.notify_waiters();
+impl StartingGuard<'_> {
+    fn is_current(&self, table: &Backends) -> bool {
+        table.starting.get(self.key).is_some_and(|entry| self.ready.same_channel(&entry.ready.subscribe()))
     }
 }
 
-/// 确保 key 的后台在跑且与当前清单一致：过期的换掉，没起的由第一个调用方启动，其余调用方等它（最多 15 秒）。
+impl Drop for StartingGuard<'_> {
+    fn drop(&mut self) {
+        let mut table = backends();
+        if self.is_current(&table) {
+            table.starting.remove(self.key);
+        }
+    }
+}
+
+enum BackendSource {
+    Codex,
+    Claude { page: bool },
+    ClaudeLocal(PathBuf),
+}
+
+impl BackendSource {
+    fn host(&self) -> BackendHost {
+        match self {
+            Self::Codex => BackendHost::Codex,
+            Self::Claude { .. } | Self::ClaudeLocal(_) => BackendHost::ClaudeDesktop,
+        }
+    }
+
+    /// 启动期间管理器可能在另一个进程里停用、删除或更新了拓展，入表前必须绕过扫描缓存。
+    fn current(&self, manager: &UserScriptManager, key: &str, method: &str) -> anyhow::Result<(String, PathBuf, Value)> {
+        match self {
+            Self::Codex => manager.enabled_extension_backend(key),
+            Self::Claude { page } => manager.enabled_claude_extension_backend(key, method, *page),
+            Self::ClaudeLocal(data_dir) => {
+                let package = claude_local::extensions::page_package(key)
+                    .filter(|package| !package.hosted && package.data_dir == *data_dir && package.methods.iter().any(|name| name == method))
+                    .context("Claude Desktop 拓展已关闭或声明已变更")?;
+                Ok((package.id, package.backend.context("Claude Desktop 拓展没有声明后台")?, package.config))
+            }
+        }
+    }
+}
+
+/// 只有登记启动的一方会创建子进程，等待者与它共享同一代的结果。停止后旧调用不能重新拉起后台。
 async fn ensure_started(
     manager: &UserScriptManager,
     key: &str,
     declared: (String, PathBuf, Value),
     wanted: &str,
-    host: BackendHost,
-    data_override: Option<PathBuf>,
-) -> anyhow::Result<()> {
-    let key = &host_slot(manager, key, host);
+    source: &BackendSource,
+    method: &str,
+    instance: Option<&str>,
+) -> anyhow::Result<BackendInput> {
+    let host = source.host();
+    let slot = host_slot(manager, key, host);
     let runtime_id = tokio::runtime::Handle::current().id();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        {
-            let mut backends = BACKENDS.lock().await;
-            ensure_runtime_accepting_backends(runtime_id)?;
-            match backends.get(key) {
-                Some(backend) if backend.fingerprint == wanted => return Ok(()),
-                Some(_) => {
-                    backends.remove(key);
+    let (mut ready, starter) = {
+        let mut table = backends();
+        ensure_runtime_accepting_backends(runtime_id)?;
+        if let Some(backend) = table.running.get_mut(&slot) {
+            if backend.fingerprint == wanted {
+                if let Some(instance) = instance {
+                    backend.instance = Some(instance.to_owned());
                 }
-                None => {}
+                return Ok(backend.stdin.clone());
             }
+            table.running.remove(&slot);
         }
-        let (notify, starter) = {
-            let mut starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
-            match starting.get(key) {
-                Some(notify) => (notify.clone(), false),
-                None => {
-                    let notify = Arc::new(Notify::new());
-                    starting.insert(key.to_string(), notify.clone());
-                    (notify, true)
-                }
+        if let Some(starting) = table.starting.get_mut(&slot) {
+            if let Some(instance) = instance {
+                starting.instance = Some(instance.to_owned());
             }
-        };
-        if starter {
-            let _guard = StartingGuard { key: key.to_string(), notify };
-            let backend = spawn(manager, declared, host, data_override).await?;
-            let mut backends = BACKENDS.lock().await;
-            ensure_runtime_accepting_backends(runtime_id)?;
-            backends.insert(key.to_string(), backend);
-            return Ok(());
+            (starting.ready.subscribe(), false)
+        } else {
+            let (sender, receiver) = watch::channel(None);
+            table.starting.insert(slot.clone(), StartingBackend {
+                runtime_id,
+                instance: instance.map(str::to_owned),
+                ready: sender,
+            });
+            (receiver, true)
         }
-        // 别人正在启动：等它结束后再看一次（结束得早于开始等待时，下一轮直接看到结果）。
-        let notified = notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if !STARTING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(key)
-        {
-            continue;
-        }
-        if tokio::time::timeout_at(deadline, notified).await.is_err() {
-            anyhow::bail!("拓展后台启动超时");
-        }
+    };
+    if !starter {
+        tokio::time::timeout(Duration::from_secs(15), ready.changed())
+            .await.context("拓展后台启动超时")?.context("拓展后台启动已取消")?;
+        return ready.borrow().clone().context("拓展后台启动已取消");
     }
+
+    let mut guard = StartingGuard { key: &slot, ready };
+    let data_override = match source {
+        BackendSource::ClaudeLocal(data) => Some(data.clone()),
+        _ => None,
+    };
+    let extension = declared.0.clone();
+    let mut backend = tokio::select! {
+        biased;
+        _ = guard.ready.changed() => anyhow::bail!("拓展后台启动已取消"),
+        result = spawn(manager, declared, host, data_override) => result?,
+    };
+    let (current_id, script, config) = source.current(manager, key, method)?;
+    anyhow::ensure!(
+        current_id == extension && backend.fingerprint == wanted && fingerprint(&script, &config) == wanted,
+        "拓展后台在启动期间已变更，请重试"
+    );
+    let mut table = backends();
+    ensure_runtime_accepting_backends(runtime_id)?;
+    anyhow::ensure!(guard.is_current(&table), "拓展后台启动已取消");
+    let starting = table.starting.remove(&slot).expect("已核对启动登记");
+    backend.instance = starting.instance;
+    let stdin = backend.stdin.clone();
+    table.running.insert(slot.clone(), backend);
+    let _ = starting.ready.send(Some(stdin.clone()));
+    Ok(stdin)
 }
 
 /// 调用一个拓展后台的方法；后台没起就先起。后台退出过、或拓展改过的会被重新拉起，
@@ -745,7 +828,8 @@ pub async fn call(
     timeout: Duration,
     instance: Option<&str>,
 ) -> anyhow::Result<Value> {
-    call_for_host(manager, key, method, params, timeout, instance, BackendHost::Codex).await
+    let declared = declared_backend(manager, key);
+    call_declared(manager, key, method, params, timeout, instance, BackendSource::Codex, declared).await
 }
 
 /// Claude Mods 只调用清单显式声明的方法，后台进程、状态目录和宿主权限均与 Codex 分开。
@@ -757,8 +841,9 @@ pub(crate) async fn call_claude(
     timeout: Duration,
     instance: Option<&str>,
 ) -> anyhow::Result<Value> {
-    let declared = manager.enabled_claude_extension_backend(key, method, false);
-    call_declared(manager, key, method, params, timeout, instance, BackendHost::ClaudeDesktop, declared, None).await
+    let source = BackendSource::Claude { page: false };
+    let declared = source.current(manager, key, method);
+    call_declared(manager, key, method, params, timeout, instance, source, declared).await
 }
 
 /// Claude 页面里的拓展脚本调后台：只能调 `claudeDesktop.methods` 里列的方法。
@@ -771,8 +856,9 @@ pub async fn call_claude_page(
     timeout: Duration,
     instance: Option<&str>,
 ) -> anyhow::Result<Value> {
-    let declared = manager.enabled_claude_extension_backend(key, method, true);
-    call_declared(manager, key, method, params, timeout, instance, BackendHost::ClaudeDesktop, declared, None).await
+    let source = BackendSource::Claude { page: true };
+    let declared = source.current(manager, key, method);
+    call_declared(manager, key, method, params, timeout, instance, source, declared).await
 }
 
 /// claude-local 目录里的拓展包（不在 Codex++ 的拓展目录里）的后台：声明和数据目录由调用方按注入计划给出，
@@ -786,24 +872,7 @@ pub(crate) async fn call_claude_local(
     params: Value,
     timeout: Duration,
 ) -> anyhow::Result<Value> {
-    call_declared(manager, key, method, params, timeout, None, BackendHost::ClaudeDesktop, Ok(declared), Some(data_dir)).await
-}
-
-async fn call_for_host(
-    manager: &UserScriptManager,
-    key: &str,
-    method: &str,
-    params: Value,
-    timeout: Duration,
-    instance: Option<&str>,
-    host: BackendHost,
-) -> anyhow::Result<Value> {
-    // 扫描拓展目录在锁外做。
-    let declared = match host {
-        BackendHost::Codex => declared_backend(manager, key),
-        BackendHost::ClaudeDesktop => manager.enabled_claude_extension_backend(key, method, false),
-    };
-    call_declared(manager, key, method, params, timeout, instance, host, declared, None).await
+    call_declared(manager, key, method, params, timeout, None, BackendSource::ClaudeLocal(data_dir), Ok(declared)).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -814,10 +883,10 @@ async fn call_declared(
     params: Value,
     timeout: Duration,
     instance: Option<&str>,
-    host: BackendHost,
+    source: BackendSource,
     declared: anyhow::Result<(String, PathBuf, Value)>,
-    data_override: Option<PathBuf>,
 ) -> anyhow::Result<Value> {
+    let host = source.host();
     ensure_runtime_accepting_backends(tokio::runtime::Handle::current().id())?;
     if method.is_empty() || method.len() > 128 {
         anyhow::bail!("方法名无效");
@@ -826,27 +895,26 @@ async fn call_declared(
     let declared = match declared {
         Ok(declared) => declared,
         Err(error) => {
-            BACKENDS.lock().await.remove(&host_slot(manager, key, host));
+            let slot = host_slot(manager, key, host);
+            backends().stop_where(|key, _, _| key == slot);
             return Err(error);
         }
     };
     let wanted = fingerprint(&declared.1, &declared.2);
-    ensure_started(manager, key, declared, &wanted, host, data_override).await?;
+    let stdin = ensure_started(manager, key, declared, &wanted, &source, method, instance).await?;
     let key = &host_slot(manager, key, host);
-    let (stdin, request, receiver) = {
-        let mut backends = BACKENDS.lock().await;
-        let Some(backend) = backends.get_mut(key) else {
-            anyhow::bail!("拓展后台已退出，请重试");
-        };
-        if let Some(instance) = instance {
-            backend.instance = Some(instance.to_string());
-        }
+    let (_pending, request, receiver) = {
+        let mut table = backends();
+        let backend = table.running.get_mut(key)
+            .filter(|backend| Arc::ptr_eq(&backend.stdin, &stdin) && backend.fingerprint == wanted)
+            .context("拓展后台已退出，请重试")?;
         let id = backend.next_id;
         backend.next_id += 1;
         let (sender, receiver) = oneshot::channel();
-        backend.pending.lock().await.insert(id, sender);
+        backend.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, sender);
+        let pending = PendingRequest { id, pending: backend.pending.clone() };
         let request = json!({ "id": id, "method": method, "params": params });
-        (backend.stdin.clone(), request, receiver)
+        (pending, request, receiver)
     };
     // 写入须限时且不持有全局锁，否则停止流程无法移除子进程、释放管道。
     let written = tokio::time::timeout(BACKEND_WRITE_TIMEOUT, async {
@@ -860,34 +928,31 @@ async fn call_declared(
     .await
     .unwrap_or(false);
     if !written {
-        remove_current_backend(key, &stdin).await;
+        remove_current_backend(key, &stdin);
         anyhow::bail!("拓展后台已退出，请重试");
     }
     match tokio::time::timeout(timeout, receiver).await {
         Ok(Ok(Ok(value))) => Ok(value),
         Ok(Ok(Err(error))) => {
             if error == "拓展后台已退出" {
-                remove_current_backend(key, &stdin).await;
+                remove_current_backend(key, &stdin);
             }
             anyhow::bail!("{error}")
         }
         Ok(Err(_)) => anyhow::bail!("拓展后台没有回应"),
         Err(_) => {
             if host == BackendHost::ClaudeDesktop {
-                remove_current_backend(key, &stdin).await;
+                remove_current_backend(key, &stdin);
             }
             anyhow::bail!("调用 {method} 超时");
         }
     }
 }
 
-async fn remove_current_backend(key: &str, stdin: &Arc<Mutex<tokio::process::ChildStdin>>) {
-    let mut backends = BACKENDS.lock().await;
-    if backends
-        .get(key)
-        .is_some_and(|backend| Arc::ptr_eq(&backend.stdin, stdin))
-    {
-        backends.remove(key);
+fn remove_current_backend(key: &str, stdin: &BackendInput) {
+    let mut table = backends();
+    if table.running.get(key).is_some_and(|backend| Arc::ptr_eq(&backend.stdin, stdin)) {
+        table.running.remove(key);
     }
 }
 
@@ -900,7 +965,7 @@ pub async fn events(manager: &UserScriptManager, key: &str, since: u64, wait: Du
 pub(crate) async fn claude_events(manager: &UserScriptManager, key: &str, since: Option<u64>, wait: Duration) -> Value {
     let slot = host_slot(manager, key, BackendHost::ClaudeDesktop);
     let Some(since) = since else {
-        let queue = match BACKENDS.lock().await.get(&slot) {
+        let queue = match backends().running.get(&slot) {
             Some(backend) => backend.events.clone(),
             None => return json!({ "events": [], "next": 0, "running": false }),
         };
@@ -913,7 +978,7 @@ pub(crate) async fn claude_events(manager: &UserScriptManager, key: &str, since:
 /// 只留 `keep` 里的 Claude Desktop 后台（拓展被停用、删除之后调）。
 pub(crate) async fn retain_claude(manager: &UserScriptManager, keep: &std::collections::BTreeSet<String>) {
     let prefix = format!("claudeDesktop\u{0}{}", slot_prefix(manager));
-    BACKENDS.lock().await.retain(|slot, _| slot.strip_prefix(&prefix).is_none_or(|key| keep.contains(key)));
+    backends().stop_where(|slot, _, _| slot.strip_prefix(&prefix).is_some_and(|key| !keep.contains(key)));
 }
 
 async fn events_in(key: &str, since: u64, wait: Duration) -> Value {
@@ -921,8 +986,8 @@ async fn events_in(key: &str, since: u64, wait: Duration) -> Value {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
         let (queue, notify) = {
-            let backends = BACKENDS.lock().await;
-            let Some(backend) = backends.get(key) else {
+            let table = backends();
+            let Some(backend) = table.running.get(key) else {
                 return json!({ "events": [], "next": since, "running": false });
             };
             (backend.events.clone(), backend.notify.clone())
@@ -947,7 +1012,7 @@ async fn events_in(key: &str, since: u64, wait: Duration) -> Value {
 
 /// 后台队列里最新事件的序号；后台没起时为 None。
 async fn latest_seq(manager: &UserScriptManager, key: &str) -> Option<u64> {
-    let queue = BACKENDS.lock().await.get(&slot(manager, key))?.events.clone();
+    let queue = backends().running.get(&slot(manager, key))?.events.clone();
     let last = queue.lock().await.back().map(|(seq, _)| *seq).unwrap_or(0);
     Some(last)
 }
@@ -955,33 +1020,37 @@ async fn latest_seq(manager: &UserScriptManager, key: &str) -> Option<u64> {
 /// 停掉这个拓展目录的全部后台（页面加载、热重载拓展时调用）。进程随 Child 释放被杀掉。
 pub async fn stop_all(manager: &UserScriptManager) {
     let prefix = slot_prefix(manager);
-    BACKENDS.lock().await.retain(|slot, _| !slot.starts_with(&prefix));
+    backends().stop_where(|slot, _, _| slot.starts_with(&prefix));
 }
 
 /// Claude MCP 断开时只停止它托管的后台，不影响 Codex 页面的后台。
 pub async fn stop_all_claude(manager: &UserScriptManager) {
     let prefix = format!("claudeDesktop\u{0}{}", slot_prefix(manager));
-    BACKENDS.lock().await.retain(|slot, _| !slot.starts_with(&prefix));
+    backends().stop_where(|slot, _, _| slot.starts_with(&prefix));
 }
 
 pub(crate) async fn stop_claude(manager: &UserScriptManager, key: &str) {
-    BACKENDS.lock().await.remove(&host_slot(manager, key, BackendHost::ClaudeDesktop));
+    let target = host_slot(manager, key, BackendHost::ClaudeDesktop);
+    backends().stop_where(|slot, _, _| slot == target);
 }
 
 /// 停掉一个拓展的后台。给了 `instance` 时，只在最近一次调用也来自它时才停：
 /// 热重载时旧实例的 stop 可能晚于新实例的首次调用到达，不能把新后台停了。返回是否停掉。
 pub async fn stop(manager: &UserScriptManager, key: &str, instance: Option<&str>) -> bool {
-    let key = &slot(manager, key);
-    let mut backends = BACKENDS.lock().await;
-    let matches = match (backends.get(key), instance) {
-        (None, _) => false,
-        (Some(_), None) => true,
-        (Some(backend), Some(instance)) => backend.instance.as_deref().is_none_or(|last| last == instance),
-    };
-    if matches {
-        backends.remove(key);
-    }
-    matches
+    let target = slot(manager, key);
+    backends().stop_where(|slot, _, last| slot == target && (last.is_none() || instance.is_none() || last == instance))
+}
+
+/// 本进程保存开关时可立即撤销启动中的后台。跨进程的变更还会由启动方在就绪后复核。
+pub(crate) fn stop_disabled(manager: &UserScriptManager, config: &crate::user_scripts::UserScriptConfig) {
+    let codex = slot_prefix(manager);
+    let claude = format!("claudeDesktop\u{0}{codex}");
+    backends().stop_where(|slot, _, _| {
+        if let Some(key) = slot.strip_prefix(&codex) {
+            return !config.enabled || config.scripts.get(key) == Some(&false);
+        }
+        slot.strip_prefix(&claude).is_some_and(|key| config.claude_scripts.get(key) == Some(&false))
+    });
 }
 
 /// 拓展的 HTTP 路由：`/ext/<拓展 id>/<路径>?<查询>` 交给该拓展后台导出的 `http(request)`。
@@ -1320,6 +1389,42 @@ pub async fn route_events(payload: &Value) -> anyhow::Result<Value> {
 mod runtime_backend_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn timeouts_and_cancelled_calls_release_pending_senders_while_node_is_alive() {
+        if crate::extension_node::require_node().is_err() {
+            eprintln!("跳过：本机没有 Node");
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path().join("extensions/pending");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("backend.mjs"), r#"
+            export default () => ({ ping: () => process.pid, hang: () => new Promise(() => {}) });
+        "#).unwrap();
+        std::fs::write(dir.join("codexpp.json"), r#"{"id":"pending","name":"pending","backend":{"script":"backend.mjs"}}"#).unwrap();
+        let manager = UserScriptManager::new(
+            fixture.path().join("builtin"),
+            fixture.path().join("extensions"),
+            fixture.path().join("extensions.json"),
+        );
+        let key = "user:pending";
+        let ping = || call(&manager, key, "ping", Value::Null, Duration::from_secs(3), None);
+        let pid = ping().await.unwrap();
+        let pending = backends().running[&slot(&manager, key)].pending.clone();
+        let count = || pending.lock().unwrap().len();
+        let mut hanging = Box::pin(call(&manager, key, "hang", Value::Null, Duration::from_secs(30), None));
+        assert!(futures_util::poll!(&mut hanging).is_pending());
+        for _ in 0..4 {
+            let error = call(&manager, key, "hang", Value::Null, Duration::from_millis(20), None).await.unwrap_err();
+            assert!(error.to_string().contains("超时"));
+            assert_eq!(count(), 1);
+        }
+        drop(hanging);
+        assert_eq!(count(), 0);
+        assert_eq!(ping().await.unwrap(), pid);
+        stop_all(&manager).await;
+    }
+
     #[test]
     fn retiring_runtime_releases_its_node_pipe_without_stopping_another_runtime() {
         if crate::extension_node::require_node().is_err() {
@@ -1327,8 +1432,14 @@ mod runtime_backend_tests {
             return;
         }
         let fixture = tempfile::tempdir().unwrap();
-        let script = fixture.path().join("backend.mjs");
-        std::fs::write(&script, "export default () => ({ ping: () => 'pong' });").unwrap();
+        for key in ["retiring", "other"] {
+            let dir = fixture.path().join("extensions").join(key);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("backend.mjs"), "export default () => ({ ping: () => 'pong' });").unwrap();
+            std::fs::write(dir.join("codexpp.json"), json!({
+                "id": key, "name": key, "backend": {"script": "backend.mjs"}
+            }).to_string()).unwrap();
+        }
         let manager = UserScriptManager::new(
             fixture.path().join("builtin"),
             fixture.path().join("extensions"),
@@ -1342,31 +1453,21 @@ mod runtime_backend_tests {
         };
         let retiring = new_runtime();
         let other = new_runtime();
-        let config = json!({});
-        let wanted = fingerprint(&script, &config);
-        let declared = |key: &str| (key.to_string(), script.clone(), config.clone());
-        let start = |runtime: &tokio::runtime::Runtime, key| {
-            runtime.block_on(ensure_started(
-                &manager,
-                key,
-                declared(key),
-                &wanted,
-                BackendHost::Codex,
-                None,
-            ))
+        let start = |runtime: &tokio::runtime::Runtime, key: &str| {
+            runtime.block_on(call(&manager, &format!("user:{key}"), "ping", Value::Null, Duration::from_secs(5), None))
         };
         start(&retiring, "retiring").unwrap();
         let other_started = start(&other, "other");
 
         let shutdown = retiring.block_on(stop_current_runtime_backends());
         let refused = start(&retiring, "retiring");
-        let present = other.block_on(async {
-            let backends = BACKENDS.lock().await;
+        let present = {
+            let table = backends();
             (
-                backends.contains_key(&slot(&manager, "retiring")),
-                backends.contains_key(&slot(&manager, "other")),
+                table.running.contains_key(&slot(&manager, "user:retiring")),
+                table.running.contains_key(&slot(&manager, "user:other")),
             )
-        });
+        };
         let other_shutdown = other.block_on(stop_current_runtime_backends());
         let (done, completed) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {

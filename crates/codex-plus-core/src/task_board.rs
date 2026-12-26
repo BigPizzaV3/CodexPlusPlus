@@ -26,7 +26,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const TASKS_DIR: &str = "tasks";
 const INDEX_FILE: &str = ".tasks.json";
-/// 单个任务文件的上限，超过的跳过（防止误把大文件放进目录拖慢列表）。
+/// 单个任务文件的上限，含 frontmatter。列表只报告超限文件的路径。
 const MAX_TASK_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_TITLE_CHARS: usize = 200;
 
@@ -133,6 +133,11 @@ pub struct TaskPatch {
     pub status: Option<TaskStatus>,
     #[serde(default)]
     pub project: Option<String>,
+    /// 只校验用户实际编辑的字段；旧调用方未传基线时仍沿用局部更新。
+    #[serde(default)]
+    pub expected_title: Option<String>,
+    #[serde(default)]
+    pub expected_body: Option<String>,
 }
 
 fn now_ms() -> i64 {
@@ -152,11 +157,33 @@ fn task_path(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("{id}.md"))
 }
 
-/// 先写临时文件再改名，写到一半断电也不会留下半个文件。
-fn write_atomic(path: &Path, content: &str) -> anyhow::Result<()> {
-    let tmp = path.with_extension("md.tmp");
-    std::fs::write(&tmp, content).with_context(|| format!("写入 {} 失败", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("保存 {} 失败", path.display()))
+fn checked_markdown(task: &Task) -> anyhow::Result<String> {
+    let markdown = render_task(task);
+    if markdown.len() as u64 > MAX_TASK_FILE_BYTES {
+        bail!("任务 T-{} 的完整文件超过 1 MiB，请缩短内容后重试", task.id);
+    }
+    Ok(markdown)
+}
+
+/// 先写完临时文件。新建时用硬链接发布，避免覆盖同时放入目录的手写任务。
+fn publish_task(path: &Path, content: &str, create: bool) -> anyhow::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        if create {
+            std::fs::hard_link(&tmp, path)
+        } else {
+            std::fs::rename(&tmp, path)
+        }
+    })();
+    if create || result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result.with_context(|| format!("保存 {} 失败", path.display()))
 }
 
 // ---------- 文件格式 ----------
@@ -251,13 +278,30 @@ pub fn parse_task(id: u64, text: &str, fallback_time: i64) -> Task {
 
 // ---------- 目录操作 ----------
 
-fn read_next(dir: &Path) -> u64 {
-    std::fs::read(dir.join(INDEX_FILE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|value| value.get("next").and_then(Value::as_u64))
-        .unwrap_or(1)
-        .max(1)
+fn next_task_id(id: u64) -> anyhow::Result<u64> {
+    id.checked_add(1).ok_or_else(|| anyhow!("任务编号已用尽"))
+}
+
+fn read_next(dir: &Path) -> anyhow::Result<u64> {
+    let path = dir.join(INDEX_FILE);
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // 初次使用从 1 开始。已有任务但索引缺失时，从最大的文件编号接续，避免填回已删除的空号。
+            let mut highest = 0;
+            for entry in std::fs::read_dir(dir)? {
+                if let Some(id) = task_id_from_file(&entry?.file_name().to_string_lossy()) {
+                    highest = highest.max(id);
+                }
+            }
+            return next_task_id(highest);
+        }
+        Err(error) => return Err(error).context("读取任务编号失败"),
+        Ok(meta) if !meta.is_file() => bail!("任务编号索引不是普通文件"),
+        Ok(_) => {}
+    }
+    let bytes = std::fs::read(&path).context("读取任务编号失败")?;
+    let index: Value = serde_json::from_slice(&bytes).context("任务编号索引损坏")?;
+    index["next"].as_u64().filter(|id| *id > 0).ok_or_else(|| anyhow!("任务编号索引损坏"))
 }
 
 fn task_id_from_file(name: &str) -> Option<u64> {
@@ -274,25 +318,46 @@ fn modified_ms(meta: &std::fs::Metadata) -> i64 {
 
 /// 列出全部任务，编号大的（新的）在前。目录不存在时为空。
 pub fn list_tasks(dir: &Path) -> Vec<Task> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    scan_tasks(dir).0
+}
+
+fn scan_tasks(dir: &Path) -> (Vec<Task>, Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Default::default() };
+    let mut oversized = Vec::new();
     let mut tasks: Vec<Task> = entries
         .flatten()
         .filter_map(|entry| {
             let id = task_id_from_file(&entry.file_name().to_string_lossy())?;
-            let meta = entry.metadata().ok().filter(|meta| meta.is_file() && meta.len() <= MAX_TASK_FILE_BYTES)?;
-            let text = std::fs::read_to_string(entry.path()).ok()?;
-            Some(parse_task(id, &text, modified_ms(&meta)))
+            let meta = entry.metadata().ok().filter(|meta| meta.is_file())?;
+            if meta.len() > MAX_TASK_FILE_BYTES {
+                oversized.push(entry.path().display().to_string());
+                return None;
+            }
+            read_markdown(id, &entry.path(), &meta).ok()
         })
         .collect();
     tasks.sort_by_key(|task| std::cmp::Reverse(task.id));
-    tasks
+    oversized.sort();
+    (tasks, oversized)
 }
 
 pub fn read_task(dir: &Path, id: u64) -> anyhow::Result<Task> {
     let path = task_path(dir, id);
     let meta = std::fs::metadata(&path).map_err(|_| anyhow!("任务 T-{id} 不存在"))?;
-    let text = std::fs::read_to_string(&path).with_context(|| format!("读取 T-{id} 失败"))?;
-    Ok(parse_task(id, &text, modified_ms(&meta)))
+    read_markdown(id, &path, &meta)
+}
+
+fn read_markdown(id: u64, path: &Path, meta: &std::fs::Metadata) -> anyhow::Result<Task> {
+    use std::io::Read;
+    let mut text = String::new();
+    if meta.len() <= MAX_TASK_FILE_BYTES {
+        std::fs::File::open(path)?.take(MAX_TASK_FILE_BYTES + 1).read_to_string(&mut text)
+            .with_context(|| format!("读取 T-{id} 失败"))?;
+    }
+    if meta.len() > MAX_TASK_FILE_BYTES || text.len() as u64 > MAX_TASK_FILE_BYTES {
+        bail!("任务 T-{id} 超过 1 MiB，请在编辑器中缩短 {}", path.display());
+    }
+    Ok(parse_task(id, &text, modified_ms(meta)))
 }
 
 // 锁定稳定的旁文件，不能锁原子替换时会换掉的任务文件。多个实例也共用同一把锁。
@@ -312,9 +377,9 @@ pub fn create_task(dir: &Path, input: NewTask) -> anyhow::Result<Task> {
     }
     std::fs::create_dir_all(dir).with_context(|| format!("创建任务目录 {} 失败", dir.display()))?;
     let _lock = write_lock(dir)?;
-    let mut id = read_next(dir);
-    while task_path(dir, id).exists() {
-        id += 1;
+    let mut id = read_next(dir)?;
+    while task_path(dir, id).try_exists()? {
+        id = next_task_id(id)?;
     }
     let now = now_ms();
     let task = Task {
@@ -330,17 +395,11 @@ pub fn create_task(dir: &Path, input: NewTask) -> anyhow::Result<Task> {
         pending_draft: None,
         extra: BTreeMap::new(),
     };
-    // create_new：并发新建时撞号直接失败，不会互相覆盖。
-    {
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(task_path(dir, id))
-            .with_context(|| format!("新建 T-{id} 失败"))?;
-        file.write_all(render_task(&task).as_bytes())?;
-    }
-    std::fs::write(dir.join(INDEX_FILE), json!({ "next": id + 1 }).to_string()).context("更新任务编号失败")?;
+    let markdown = checked_markdown(&task)?;
+    // 锁内先原子预留编号。后续发布失败最多空出一个编号，重试不会重复创建任务。
+    let index = json!({ "next": next_task_id(id)? }).to_string();
+    crate::settings::atomic_write(&dir.join(INDEX_FILE), index.as_bytes()).context("更新任务编号失败")?;
+    publish_task(&task_path(dir, id), &markdown, true)?;
     Ok(task)
 }
 
@@ -355,7 +414,7 @@ fn edit_task(dir: &Path, id: u64, edit: impl FnOnce(&mut Task) -> anyhow::Result
     edit(&mut task)?;
     if task != before {
         task.updated_at = now_ms();
-        write_atomic(&task_path(dir, id), &render_task(&task))?;
+        publish_task(&task_path(dir, id), &checked_markdown(&task)?, false)?;
     }
     Ok(task)
 }
@@ -366,9 +425,15 @@ fn apply_patch(task: &mut Task, patch: TaskPatch) -> anyhow::Result<()> {
         if title.is_empty() {
             bail!("任务标题不能为空");
         }
+        if title != task.title && patch.expected_title.is_some_and(|expected| expected != task.title) {
+            bail!("任务 T-{} 的标题已被其他窗口修改，已保留你的草稿", task.id);
+        }
         task.title = title;
     }
     if let Some(body) = patch.body {
+        if body.trim_end() != task.body && patch.expected_body.is_some_and(|expected| expected != task.body) {
+            bail!("任务 T-{} 的正文已被其他窗口修改，已保留你的草稿", task.id);
+        }
         task.body = body.trim_end().to_string();
     }
     if let Some(project) = patch.project {
@@ -911,12 +976,13 @@ fn codex_home() -> PathBuf {
 }
 
 fn board_payload(dir: &Path) -> Value {
-    let mut tasks = list_tasks(dir);
+    let (mut tasks, mut oversized) = scan_tasks(dir);
     let runs = if tasks.is_empty() { vec![] } else { sessions::runs(&codex_home(), Some(&tasks)).unwrap_or_default() };
     if apply_auto_status(dir, &tasks, &runs) > 0 {
-        tasks = list_tasks(dir);
+        (tasks, oversized) = scan_tasks(dir);
     }
-    json!({ "dir": dir.display().to_string(), "tasks": tasks, "runs": runs, "projects": recent_projects(&codex_home()) })
+    json!({ "dir": dir.display().to_string(), "tasks": tasks, "oversizedFiles": oversized,
+        "runs": runs, "projects": recent_projects(&codex_home()) })
 }
 
 /// Codex 页面（`47-task-board-page.js`）经 bridge 路由 `/task-board` 调用：`{ action, ...args }`。
@@ -949,7 +1015,10 @@ pub fn dispatch(action: &str, args: &Value) -> anyhow::Result<Value> {
     match action {
         "list" => {}
         // 没有可自动跟进的任务时，定时刷新只检查 Markdown 文件，不访问会话库。
-        "taskFiles" => return Ok(json!({ "tasks": list_tasks(&dir) })),
+        "taskFiles" => {
+            let (tasks, oversized) = scan_tasks(&dir);
+            return Ok(json!({ "tasks": tasks, "oversizedFiles": oversized }));
+        }
         "searchThreads" => return sessions::search(&codex_home(), args),
         "linkThreads" | "unlinkThreads" => {
             let id = id()?;
@@ -1013,7 +1082,18 @@ pub fn dispatch(action: &str, args: &Value) -> anyhow::Result<Value> {
         }
         "update" => {
             let patch: TaskPatch = serde_json::from_value(decode("patch")?).context("修改内容格式不对")?;
-            update_task(&dir, id()?, patch)?;
+            let confirm_title = patch.title.is_some() && patch.expected_title.is_some();
+            let confirm_body = patch.body.is_some() && patch.expected_body.is_some();
+            let saved = update_task(&dir, id()?, patch)?;
+            let mut payload = board_payload(&dir);
+            // 列表在写锁释放后重读，可能已经有别的窗口再次修改。连续编辑只能沿用锁内写入的基线。
+            if confirm_title {
+                payload["savedFields"]["title"] = json!(saved.title);
+            }
+            if confirm_body {
+                payload["savedFields"]["body"] = json!(saved.body.trim_start_matches(['\r', '\n']));
+            }
+            return Ok(payload);
         }
         "delete" => delete_task(&dir, id()?)?,
         "start" => {

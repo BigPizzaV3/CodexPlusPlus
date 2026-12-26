@@ -1,14 +1,15 @@
 // 一键深度链接资源导入确认弹窗（MCP / Skill / Prompt）。
 import { Download, Loader2, TriangleAlert } from "lucide-react";
-import { useEffect, useId, useState } from "react";
+import { useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { t, tf } from "@/i18n";
 import { Metric } from "./app-shared";
+import { bodyEnabledState } from "./agent-mcp-model";
 import { useModalShell } from "./use-modal-shell";
 
 export type McpImportItem = {
   id: string;
-  tomlBody: string;
+  tomlBody?: string;
   transport: "stdio" | "http" | string;
   command?: string | null;
   args: string[];
@@ -16,12 +17,18 @@ export type McpImportItem = {
   envKeys: string[];
   headerKeys: string[];
   warnings: string[];
+  enabled?: boolean;
+  existingAgents?: string[];
+  advancedKeys?: string[];
+  claudeSkipReason?: string | null;
 };
 
 export type McpImportPayload = {
   kind: "mcp";
   items: McpImportItem[];
   targetAgents: string[];
+  unavailableAgents?: string[];
+  completedAgents?: string[];
 };
 
 export type SkillImportPayload = {
@@ -103,6 +110,29 @@ function formatMcpCommand(item: McpImportItem): string {
   return parts.join(" ");
 }
 
+function mcpDisabled(item: McpImportItem): boolean {
+  return (item.enabled ?? bodyEnabledState(item.tomlBody)) === false;
+}
+
+function mcpSkipReason(item: McpImportItem, agent: string): string | undefined {
+  if (agent !== "claude") return;
+  if (mcpDisabled(item)) return t("跳过停用项，保留本机配置");
+  if (item.claudeSkipReason && item.advancedKeys?.length) {
+    return tf("跳过此项，无法保留 {0}", [item.advancedKeys.join(t("、"))]);
+  }
+  return item.claudeSkipReason || undefined;
+}
+
+function mcpEffect(request: McpImportPayload, item: McpImportItem, agent: string): string {
+  const reason = mcpSkipReason(item, agent);
+  if (reason) return reason;
+  if (request.completedAgents?.includes(agent)) return t("已写入");
+  if (request.unavailableAgents?.includes(agent)) return t("无法读取配置，确认时将重新检查");
+  const existing = item.existingAgents?.includes(agent);
+  if (mcpDisabled(item)) return existing ? t("覆盖并停用") : t("新增为停用项");
+  return existing ? t("覆盖同名配置并启用") : t("新增并启用");
+}
+
 export function ResourceImportDialog({
   pending,
   busy = false,
@@ -114,7 +144,7 @@ export function ResourceImportDialog({
   onConfirm: (options: ResourceImportConfirmOptions) => void;
   onDismiss: () => void;
 }) {
-  const { request, fingerprint } = pending;
+  const { request } = pending;
   const titleId = useId();
   const close = () => {
     if (!busy) onDismiss();
@@ -125,13 +155,11 @@ export function ResourceImportDialog({
     dismissOnBackdrop: !busy,
   });
 
-  const [mcpAgents, setMcpAgents] = useState<string[]>(() => initialMcpAgents(request));
+  // 父组件用指纹作 key。窗口聚焦时同一请求会被重新读取，保留用户当前的选择。
+  const [selectedMcpAgents, setMcpAgents] = useState<string[]>(() => initialMcpAgents(request));
   const [promptAgents, setPromptAgents] = useState<string[]>(() => initialPromptAgents(request));
-
-  useEffect(() => {
-    setMcpAgents(initialMcpAgents(request));
-    setPromptAgents(initialPromptAgents(request));
-  }, [fingerprint, request]);
+  const retry = request.kind === "mcp" && Boolean(request.completedAgents?.length);
+  const mcpAgents = retry ? initialMcpAgents(request) : selectedMcpAgents;
 
   const title =
     request.kind === "mcp"
@@ -149,7 +177,10 @@ export function ResourceImportDialog({
           : t("检测到来自外部链接的 Skill 仓库导入请求，确认后会添加到本地 Skill 仓库源列表。")
         : t("检测到来自外部链接的系统提示词导入请求，确认后会保存到本地提示词预设库。");
 
-  const confirmDisabled = busy || (request.kind === "mcp" && mcpAgents.length === 0);
+  const noMcpWrites = request.kind === "mcp" && !request.items.some(item =>
+    mcpAgents.some(agent => !mcpSkipReason(item, agent)),
+  );
+  const confirmDisabled = busy || noMcpWrites;
 
   const handleConfirm = () => {
     if (confirmDisabled) return;
@@ -244,6 +275,18 @@ export function ResourceImportDialog({
                         </div>
                       ) : null}
 
+                      {item.advancedKeys?.length ? (
+                        <div className="break-words text-[12px] text-muted-foreground">
+                          {t("其他配置字段")} · {item.advancedKeys.join(t("、"))}
+                        </div>
+                      ) : null}
+
+                      {MCP_TARGET_AGENTS.filter(agent => mcpAgents.includes(agent.id)).map(agent => (
+                        <div className="text-[12px] text-foreground" key={agent.id}>
+                          <strong>{agent.label}</strong> · {mcpEffect(request, item, agent.id)}
+                        </div>
+                      ))}
+
                       {item.warnings.length > 0 ? (
                         <div
                           className="rounded-md border border-border bg-card/80 px-2.5 py-2 space-y-1"
@@ -259,7 +302,7 @@ export function ResourceImportDialog({
                                 className="mt-0.5 h-3.5 w-3.5 shrink-0"
                                 style={{ color: "hsl(var(--status-warning))" }}
                               />
-                              <span className="break-words">{warning}</span>
+                              <span className="break-words">{t(warning)}</span>
                             </div>
                           ))}
                         </div>
@@ -283,7 +326,7 @@ export function ResourceImportDialog({
                       >
                         <input
                           checked={checked}
-                          disabled={busy}
+                          disabled={busy || retry}
                           onChange={(event) => {
                             const nextChecked = event.target.checked;
                             setMcpAgents((current) =>
@@ -297,11 +340,14 @@ export function ResourceImportDialog({
                     );
                   })}
                 </div>
-                {mcpAgents.length === 0 ? (
+                {noMcpWrites ? (
                   <p className="m-0 text-[12px]" style={{ color: "hsl(var(--status-warning))" }}>
-                    {t("请至少选择一个目标 Agent。")}
+                    {mcpAgents.length === 0 ? t("请至少选择一个目标 Agent。") : t("所选 Agent 没有可导入的 MCP 配置，请更换目标。")}
                   </p>
                 ) : null}
+                {retry && <p className="m-0 text-[12px] text-muted-foreground">
+                  {t("重试只写入未完成的目标。取消将放弃剩余导入，保留已写入的配置。")}
+                </p>}
               </div>
 
               <div className="hint-line" role="note">
@@ -391,7 +437,7 @@ export function ResourceImportDialog({
             ) : (
               <Download className="h-4 w-4" />
             )}
-            {busy ? t("正在导入…") : t("确认导入")}
+            {busy ? t("正在导入…") : retry ? t("重试导入") : t("确认导入")}
           </Button>
         </div>
       </div>

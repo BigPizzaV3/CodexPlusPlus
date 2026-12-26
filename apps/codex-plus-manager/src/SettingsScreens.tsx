@@ -1101,7 +1101,7 @@ export function GlobalSettingsScreen({
             <CxRow detail={t("包含供应商 API Key 等敏感信息，请妥善保管")} title={t("导出完整配置")}>
               <button className="cx-secondary" onClick={() => void actions.exportSettings()} type="button"><Upload />{t("导出")}</button>
             </CxRow>
-            <CxRow detail={t("读入为草稿，检查无误后自动保存")} title={t("导入配置草稿")} tooltip={t("导出文件包含供应商 API Key 等敏感信息；导入会先读入当前草稿，随后自动保存。")}>
+            <CxRow detail={t("预览替换范围，确认后导入")} title={t("导入配置备份")}>
               <button className="cx-secondary" onClick={() => void actions.importSettings()} type="button"><Download />{t("导入")}</button>
             </CxRow>
           </CxCard>

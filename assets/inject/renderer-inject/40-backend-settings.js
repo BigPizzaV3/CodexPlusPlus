@@ -146,31 +146,72 @@
   }
 
   async function setBackendSetting(key, value) {
-    const seq = ++codexPlusBackendSettingsSeq;
     const previous = typeof codexPlusBackendSettingsSnapshot === "function" ? codexPlusBackendSettingsSnapshot() : null;
-    codexPlusBackendSettings = { ...codexPlusBackendSettings, [key]: value };
-    codexPlusBackendSettingsLoaded = true;
+    const saving = writeCodexPlusBackendSetting(key, value, { [key]: value });
     if (typeof emitCodexPlusSettingsChanged === "function") emitCodexPlusSettingsChanged(key, value, false);
     refreshCodexPlusBackendToggles();
     try {
-      const settings = await postJson("/settings/set", { [key]: value });
-      if (seq === codexPlusBackendSettingsSeq) {
-        codexPlusBackendSettings = { ...codexPlusBackendSettings, ...settings };
-        globalThis.window?.__codexPlusNativeFastUnlock?.runtime?.update?.({
-          enhancementsEnabled: codexPlusBackendSettings.enhancementsEnabled !== false,
-          codexAppNativeFastUnlock: codexPlusBackendSettings.codexAppNativeFastUnlock === true,
-          nativeFastLocalApiConfigured: codexPlusBackendSettings.nativeFastLocalApiConfigured === true,
-        });
-        globalThis.window?.__codexPlusNativePredictions?.runtime?.update?.({
-          enhancementsEnabled: codexPlusBackendSettings.enhancementsEnabled !== false,
-          codexAppNativePredictions: codexPlusBackendSettings.codexAppNativePredictions === true,
-          nativePredictionsLocalApiConfigured: codexPlusBackendSettings.nativePredictionsLocalApiConfigured === true,
-        });
-        if (typeof emitCodexPlusSettingsChanged === "function") emitCodexPlusSettingsChanged(key, value, true);
-        if (previous && typeof emitCodexPlusRelaySettingsEvents === "function") emitCodexPlusRelaySettingsEvents(previous, codexPlusBackendSettings);
+      const saved = await saving;
+      if (typeof emitCodexPlusSettingsChanged === "function") {
+        emitCodexPlusSettingsChanged(key, saved ? saved[key] : codexPlusBackendSettings[key], !!saved);
       }
+      if (!saved) return false;
+      globalThis.window?.__codexPlusNativeFastUnlock?.runtime?.update?.({
+        enhancementsEnabled: codexPlusBackendSettings.enhancementsEnabled !== false,
+        codexAppNativeFastUnlock: codexPlusBackendSettings.codexAppNativeFastUnlock === true,
+        nativeFastLocalApiConfigured: codexPlusBackendSettings.nativeFastLocalApiConfigured === true,
+      });
+      globalThis.window?.__codexPlusNativePredictions?.runtime?.update?.({
+        enhancementsEnabled: codexPlusBackendSettings.enhancementsEnabled !== false,
+        codexAppNativePredictions: codexPlusBackendSettings.codexAppNativePredictions === true,
+        nativePredictionsLocalApiConfigured: codexPlusBackendSettings.nativePredictionsLocalApiConfigured === true,
+      });
+      if (previous && typeof emitCodexPlusRelaySettingsEvents === "function") emitCodexPlusRelaySettingsEvents(previous, codexPlusBackendSettings);
+      return true;
     } finally {
       refreshCodexPlusBackendToggles();
+    }
+  }
+
+  // 同字段串行提交，失败时从最后一次确认值重放后续修改。不同字段可以并发，
+  // 只有没有交叠的请求才可采用整份回执，避免把其他字段回退到旧快照。
+  const codexPlusBackendWrites = new Map();
+  async function writeCodexPlusBackendSetting(key, value, remotePatch) {
+    const seq = ++codexPlusBackendSettingsSeq;
+    const isolated = !codexPlusBackendWrites.size;
+    const field = codexPlusBackendWrites.get(key) || { saved: codexPlusBackendSettings[key], pending: [] };
+    const previous = field.tail;
+    let finish;
+    field.tail = new Promise((resolve) => { finish = resolve; });
+    const apply = key === "dictation" ? (base) => ({ ...base, ...value }) : () => value;
+    field.pending.push(apply);
+    codexPlusBackendWrites.set(key, field);
+    codexPlusBackendSettings = { ...codexPlusBackendSettings, [key]: apply(codexPlusBackendSettings[key]) };
+    if (previous) await previous;
+    let result;
+    try {
+      result = await postJson("/settings/set", remotePatch);
+      if (!result || typeof result !== "object" || (result.status && result.status !== "ok")
+          || !Object.prototype.hasOwnProperty.call(result, key)) {
+        throw new Error(result?.message || "未收到保存结果");
+      }
+      field.saved = result[key];
+      if (isolated && seq === codexPlusBackendSettingsSeq) {
+        codexPlusBackendSettings = { ...codexPlusBackendSettings, ...result };
+      }
+      codexPlusBackendSettingsLoaded = true;
+      return result;
+    } catch (error) {
+      if (typeof showToast === "function") showToast(`保存失败：${error?.message || "未连接"}`, { type: "error" });
+      return null;
+    } finally {
+      field.pending.shift();
+      const current = field.pending.reduce((base, update) => update(base), field.saved);
+      codexPlusBackendSettings = { ...codexPlusBackendSettings, [key]: current };
+      if (current === undefined) delete codexPlusBackendSettings[key];
+      if (!field.pending.length) codexPlusBackendWrites.delete(key);
+      codexPlusBackendSettingsSeq += 1;
+      finish();
     }
   }
 
@@ -3469,9 +3510,12 @@
         if (previous === value) return;
         policy.dataset.saving = "true";
         syncCodexPlusBackendToggleButtons();
-        void postJson("/settings/set", { [key]: value }).then((saved) => {
+        void writeCodexPlusBackendSetting(key, value, { [key]: value }).then((saved) => {
+          if (!saved) {
+            policy.value = usagePolicyDisplay(previous, scale);
+            return;
+          }
           if (saved[key] !== value) throw new Error(saved.message || _codexPlusSettingsL("设置未保存", "Setting was not saved"));
-          codexPlusBackendSettings = { ...codexPlusBackendSettings, [key]: value };
           emitCodexPlusSettingsChanged(key, value, true);
         }).catch((error) => {
           policy.value = usagePolicyDisplay(previous, scale);

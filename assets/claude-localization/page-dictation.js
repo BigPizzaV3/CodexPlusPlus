@@ -35,7 +35,9 @@
     window.__claudeCnDictationInstalled = true;
 
     var state = {
-      phase: 'idle', // idle | recording | transcribing
+      phase: 'idle', // idle | requesting | recording | transcribing
+      generation: 0,
+      target: null,
       editor: null,
       dock: null,
       button: null,
@@ -43,7 +45,7 @@
       recorder: null,
       chunks: [],
       timer: 0,
-      pending: {},
+      pending: Object.create(null),
       notice: null,
       noticeTimer: 0,
     };
@@ -51,33 +53,39 @@
     // ---------- 通道 ----------
 
     /** 调用主进程。CDP binding 可能还没就绪，这里等一小会儿再放弃。 */
-    function callHost(message, attempt) {
+    function callHost(message) {
       return new Promise(function (resolve, reject) {
         var id = 'd' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-        state.pending[id] = { resolve: resolve, reject: reject };
+        var attempt = 0;
+        var retry = 0;
+        var finish = function (result) {
+          if (!state.pending[id]) return;
+          delete state.pending[id];
+          clearTimeout(retry);
+          clearTimeout(deadline);
+          if (result && result.ok) resolve(result);
+          else reject(new Error((result && result.message) || '语音转写失败'));
+        };
+        state.pending[id] = finish;
+        // 总期限包含等待 CDP binding 的时间，迟到的回投不能再次完成请求。
+        var deadline = setTimeout(function () { finish({ message: '语音服务没有响应' }); }, 180000);
         var send = function () {
+          if (!state.pending[id]) return;
           var call = window.__claudeCnDictationCall;
           if (typeof call !== 'function') {
-            if ((attempt || 0) < 20) {
-              setTimeout(send, 150);
+            if (attempt < 20) {
+              attempt++;
+              retry = setTimeout(send, 150);
               return;
             }
-            delete state.pending[id];
-            reject(new Error('语音通道未就绪，请重开 Claude 副本'));
+            finish({ message: '语音通道未就绪，请重开 Claude 副本' });
             return;
           }
           try {
             call(JSON.stringify(Object.assign({ id: id }, message)));
           } catch (e) {
-            delete state.pending[id];
-            reject(new Error('语音请求发送失败'));
-            return;
+            finish({ message: '语音请求发送失败' });
           }
-          setTimeout(function () {
-            if (!state.pending[id]) return;
-            delete state.pending[id];
-            reject(new Error('语音服务没有响应'));
-          }, 180000);
         };
         send();
       });
@@ -85,11 +93,8 @@
 
     /** 主进程回投结果（hook.js deliver 调用）。 */
     window.__claudeCnDictationDeliver = function (id, message) {
-      var entry = state.pending[id];
-      if (!entry) return;
-      delete state.pending[id];
-      if (message && message.ok) entry.resolve(message);
-      else entry.reject(new Error((message && message.message) || '语音转写失败'));
+      var finish = state.pending[id];
+      if (finish) finish(message);
     };
 
     // ---------- 样式 ----------
@@ -156,6 +161,7 @@
 
     var LABELS = {
       idle: '语音输入',
+      requesting: '正在申请麦克风权限…',
       recording: '停止录音',
       transcribing: '正在识别…',
     };
@@ -167,12 +173,12 @@
       button.replaceChildren(state.phase === 'transcribing' ? spinnerIcon() : micIcon());
       button.setAttribute('aria-label', LABELS[state.phase]);
       button.setAttribute('title', LABELS[state.phase]);
-      button.disabled = state.phase === 'transcribing';
+      button.disabled = state.phase === 'requesting' || state.phase === 'transcribing';
     }
 
     // ---------- 提示 ----------
 
-    function notify(message) {
+    function notify(message, transcript) {
       try {
         if (state.notice && state.notice.parentNode) state.notice.parentNode.removeChild(state.notice);
         var node = document.createElement('div');
@@ -182,6 +188,37 @@
         (document.body || document.documentElement).appendChild(node);
         state.notice = node;
         clearTimeout(state.noticeTimer);
+        if (transcript) {
+          // 切换会话后不把原文展示在新会话里，只在用户主动操作时复制。
+          node.style.pointerEvents = 'auto';
+          var copy = document.createElement('button');
+          copy.type = 'button';
+          copy.textContent = '复制识别结果';
+          copy.addEventListener('click', async function () {
+            copy.disabled = true;
+            try {
+              await navigator.clipboard.writeText(transcript);
+              node.remove();
+              if (state.notice === node) state.notice = null;
+            } catch (e) {
+              if (state.notice !== node) return;
+              var field = document.createElement('textarea');
+              field.readOnly = true;
+              field.value = transcript;
+              node.replaceChild(field, copy);
+              field.select();
+            }
+          });
+          var close = document.createElement('button');
+          close.type = 'button';
+          close.textContent = '关闭';
+          close.addEventListener('click', function () {
+            node.remove();
+            if (state.notice === node) state.notice = null;
+          });
+          node.append(copy, close);
+          return;
+        }
         state.noticeTimer = setTimeout(function () {
           if (node.parentNode) node.parentNode.removeChild(node);
           if (state.notice === node) state.notice = null;
@@ -293,79 +330,106 @@
       return '';
     }
 
-    function stopTracks() {
-      try {
-        if (state.stream) state.stream.getTracks().forEach(function (track) { track.stop(); });
-      } catch (e) {}
-      state.stream = null;
+    function stopTracks(stream) {
+      if (!stream) return;
+      if (state.stream === stream) state.stream = null;
+      stream.getTracks().forEach(function (track) {
+        try { track.stop(); } catch (e) {}
+      });
     }
 
     /** 停止录音并等 MediaRecorder 收尾；某些实现不派发 stop，所以用超时兜底。 */
     function stopRecording() {
       return new Promise(function (resolve) {
         var recorder = state.recorder;
+        var chunks = state.chunks;
         if (!recorder) {
+          stopTracks(state.stream);
           resolve(null);
           return;
         }
         var settled = false;
+        var timer = 0;
         var finish = function (blob) {
           if (settled) return;
           settled = true;
-          state.recorder = null;
-          state.chunks = [];
-          stopTracks();
+          clearTimeout(timer);
+          if (state.recorder === recorder) {
+            state.recorder = null;
+            state.chunks = [];
+            stopTracks(state.stream);
+          }
           resolve(blob);
         };
         recorder.addEventListener('stop', function () {
           var type = recorder.mimeType || 'audio/webm';
-          finish(state.chunks.length ? new Blob(state.chunks, { type: type }) : null);
+          finish(chunks.length ? new Blob(chunks, { type: type }) : null);
         });
+        timer = setTimeout(function () { finish(null); }, 4000);
         try {
           recorder.stop();
         } catch (e) {
           finish(null);
           return;
         }
-        setTimeout(function () { finish(null); }, 4000);
       });
     }
 
     async function startRecording() {
+      if (state.phase !== 'idle') return;
       if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
         notify('当前环境不支持录音');
         return;
       }
+      var editor = findEditor();
+      if (!editor || editor !== state.editor) return;
+      var generation = ++state.generation;
+      state.target = { editor: editor, href: location.href, session: editorSession(editor) };
+      state.phase = 'requesting';
+      renderButton();
       var stream;
       try {
         stream = await navigator.mediaDevices.getUserMedia({
           audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
         });
       } catch (error) {
+        if (generation !== state.generation) return;
+        cancelRecording();
         notify('无法使用麦克风：' + (error && error.message ? error.message : '权限被拒绝'));
         return;
       }
+      if (generation !== state.generation || !usableEditor(state.target)) {
+        stopTracks(stream);
+        if (generation === state.generation) cancelRecording();
+        return;
+      }
       state.stream = stream;
-      state.chunks = [];
+      var chunks = state.chunks = [];
       var mime = pickMime();
       var recorder;
       try {
         recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+        state.recorder = recorder;
+        recorder.addEventListener('dataavailable', function (event) {
+          if (state.recorder === recorder && event.data && event.data.size) chunks.push(event.data);
+        });
+        recorder.addEventListener('error', function () {
+          if (state.recorder !== recorder) return;
+          cancelRecording();
+          notify('录音失败，请重试');
+        });
+        recorder.start(1000);
       } catch (error) {
-        stopTracks();
+        cancelRecording();
         notify('录音初始化失败');
         return;
       }
-      state.recorder = recorder;
-      recorder.addEventListener('dataavailable', function (event) {
-        if (event.data && event.data.size) state.chunks.push(event.data);
-      });
-      recorder.start(1000);
+      if (generation !== state.generation) return;
       state.phase = 'recording';
       renderButton();
       clearTimeout(state.timer);
       state.timer = setTimeout(function () {
-        if (state.phase === 'recording') finishRecording();
+        if (generation === state.generation && state.phase === 'recording') finishRecording();
       }, MAX_RECORD_MS);
     }
 
@@ -435,10 +499,17 @@
 
     // ---------- 回填输入框 ----------
 
-    /** 取当前可写入的编辑器：录音期间宿主可能已重建，旧引用会断开。 */
-    function usableEditor() {
-      if (state.editor && state.editor.isConnected) return state.editor;
-      return findEditor();
+    function editorSession(editor) {
+      var scope = editor.closest('[data-conversation-id], [data-session-id], [data-chat-id]');
+      return scope && (scope.dataset.conversationId || scope.dataset.sessionId || scope.dataset.chatId) || '';
+    }
+
+    /** 只有相同会话才能重绑；无可靠会话标记时只接受原输入框。 */
+    function usableEditor(target) {
+      if (!target || target.href !== location.href) return null;
+      var editor = findEditor();
+      if (!editor || editorSession(editor) !== target.session) return null;
+      return (target.session || editor === target.editor) ? editor : null;
     }
 
     /**
@@ -447,11 +518,12 @@
      * 优先走 ProseMirror 事务：直接改 DOM 不会同步 React/编辑器状态，草稿、附件、
      * 撤销栈都会错位。拿不到 view 时再退到 execCommand。
      */
-    function insertText(editor, text) {
+    function insertText(editor, text, target) {
       if (!editor || !text) return false;
       if (!editor.isConnected) return false;
       try {
         editor.focus();
+        if (usableEditor(target) !== editor || (document.activeElement !== editor && !editor.contains(document.activeElement))) return false;
         var view = editor.pmViewDesc && editor.pmViewDesc.view;
         if (view && view.state && view.state.tr && typeof view.dispatch === 'function') {
           var selection = view.state.selection;
@@ -470,47 +542,58 @@
     // ---------- 主流程 ----------
 
     async function finishRecording() {
+      if (state.phase !== 'recording') return;
+      var generation = state.generation;
+      var target = state.target;
       clearTimeout(state.timer);
-      var blob = await stopRecording();
-      if (!blob || !blob.size) {
-        state.phase = 'idle';
-        renderButton();
-        notify('没有录到声音');
-        return;
-      }
       state.phase = 'transcribing';
       renderButton();
       try {
+        var blob = await stopRecording();
+        if (generation !== state.generation) return;
+        if (!blob || !blob.size) {
+          notify('没有录到声音');
+          return;
+        }
         var wav = await toWav(blob);
         var audioBase64 = await base64Of(wav);
+        if (generation !== state.generation) return;
         var result = await callHost({
           action: 'transcribe',
           audioBase64: audioBase64,
           mimeType: wav.type || 'audio/wav',
           filename: 'dictation.wav',
         });
+        if (generation !== state.generation) return;
         var text = String((result && result.text) || '').trim();
         if (!text) {
           notify('未识别到文字，请重试');
-        } else if (!insertText(usableEditor(), text)) {
-          notify('识别成功，但写入输入框失败：' + text);
+        } else if (!insertText(usableEditor(target), text, target)) {
+          notify('原输入框已变化或无法写入。', text);
         }
       } catch (error) {
-        notify((error && error.message) || '语音识别失败');
+        if (generation === state.generation) notify((error && error.message) || '语音识别失败');
       } finally {
-        state.phase = 'idle';
-        renderButton();
+        if (generation === state.generation) {
+          state.target = null;
+          state.phase = 'idle';
+          renderButton();
+        }
       }
     }
 
     function cancelRecording() {
+      state.generation++;
+      state.target = null;
       clearTimeout(state.timer);
-      try {
-        if (state.recorder) state.recorder.stop();
-      } catch (e) {}
+      Object.keys(state.pending).forEach(function (id) { state.pending[id]({ message: '录音已取消' }); });
+      var recorder = state.recorder;
       state.recorder = null;
+      try {
+        if (recorder) recorder.stop();
+      } catch (e) {}
       state.chunks = [];
-      stopTracks();
+      stopTracks(state.stream);
       state.phase = 'idle';
       renderButton();
     }
@@ -520,8 +603,7 @@
         finishRecording();
         return;
       }
-      if (state.phase === 'transcribing') return;
-      startRecording();
+      if (state.phase === 'idle') startRecording();
     }
 
     function makeButton() {
@@ -619,6 +701,7 @@
       });
     } catch (e) {}
     document.addEventListener('DOMContentLoaded', schedule);
+    window.addEventListener('pagehide', cancelRecording);
     setTimeout(schedule, 0);
     setTimeout(schedule, 1500);
     setTimeout(schedule, 5000);

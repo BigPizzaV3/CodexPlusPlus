@@ -133,6 +133,185 @@ fn dsh_plugin_id_from_package_name_is_filesystem_safe() {
 }
 
 #[test]
+fn dsh_companions_scope_long_dotted_and_legacy_ids_to_their_owner() {
+    use codex_plus_core::user_scripts::{UserScriptManager, validate_extension_id};
+    use std::fs;
+
+    let temp = tempfile::tempdir().unwrap();
+    let manager = UserScriptManager::new(temp.path().join("builtin"), temp.path().join("user"), temp.path().join("scripts.json"));
+    let plugins = DshPlugins::new(temp.path());
+    let prefix = "k".repeat(60);
+    let first = format!("{prefix}a");
+    let second = format!("{prefix}b");
+    let record = |id: &str| json!({
+        "id": id, "root": temp.path(), "source": {"type": "local", "path": temp.path()},
+        "report": {"bridge": {"instructions": true, "staticPrompt": "fixture"}}
+    });
+    fs::create_dir_all(plugins.root()).unwrap();
+    fs::write(plugins.registry_path(), json!({
+        "plugins": [record(&first), record(&second), record("demo.tools"), record("occupied"), record("short")]
+    }).to_string()).unwrap();
+    let legacy_id = format!("dsh-{prefix}");
+    let legacy = manager.user_dir().join(&legacy_id);
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(legacy.join("codexpp.json"), json!({"id": legacy_id}).to_string()).unwrap();
+    fs::write(legacy.join("dsh-bridge.json"), json!({"plugin": first}).to_string()).unwrap();
+    let old_key = format!("user:{legacy_id}");
+    manager.set_script_enabled(&old_key, false).unwrap();
+
+    // 另一个同前缀插件先同步，也不能接管第一个插件的旧目录和开关。
+    let b = plugins.sync_companion(&manager, &second).unwrap();
+    assert!(legacy.exists());
+    assert_eq!(b["enabled"], true);
+    let a = plugins.sync_companion(&manager, &first).unwrap();
+    assert_ne!(a["id"], b["id"]);
+    assert!(!legacy.exists());
+    assert!(!manager.load_config().scripts.contains_key(&old_key));
+    assert_eq!(a["enabled"], false);
+    assert_eq!(plugins.sync_companion(&manager, &first).unwrap()["enabled"], false);
+    plugins.sync_companion(&manager, "demo.tools").unwrap();
+    for id in [&first[..], &second[..], "demo.tools"] {
+        let name = dsh_plugins::companion_id(id);
+        validate_extension_id(&name).unwrap();
+        let bytes = fs::read(manager.user_dir().join(name).join("dsh-bridge.json")).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["plugin"], id);
+    }
+    let occupied = manager.user_dir().join("dsh-occupied");
+    fs::create_dir(&occupied).unwrap();
+    fs::write(occupied.join("codexpp.json"), r#"{"id":"dsh-occupied"}"#).unwrap();
+    fs::write(occupied.join("dsh-bridge.json"), r#"{"plugin":"other"}"#).unwrap();
+    assert!(plugins.sync_companion(&manager, "occupied").is_err());
+    assert!(!plugins.remove_companion(&manager, "occupied").unwrap());
+    assert_eq!(fs::read_to_string(occupied.join("dsh-bridge.json")).unwrap(), r#"{"plugin":"other"}"#);
+
+    // 同插件名来自别的注册表也没有归属权。旧短名配套包缺少 pluginEnabled 时保留单项开关。
+    fs::write(occupied.join("dsh-bridge.json"), json!({"plugin":"occupied", "registry": temp.path().join("other.json")}).to_string()).unwrap();
+    assert!(plugins.sync_companion(&manager, "occupied").is_err());
+    assert!(!plugins.remove_companion(&manager, "occupied").unwrap());
+    let short = manager.user_dir().join("dsh-short");
+    fs::create_dir(&short).unwrap();
+    fs::write(short.join("codexpp.json"), r#"{"id":"dsh-short"}"#).unwrap();
+    fs::write(short.join("dsh-bridge.json"), r#"{"plugin":"short"}"#).unwrap();
+    manager.set_script_enabled("user:dsh-short", false).unwrap();
+    assert_eq!(plugins.sync_companion(&manager, "short").unwrap()["enabled"], false);
+    plugins.set_enabled("short", false).unwrap();
+    assert_eq!(plugins.sync_companion(&manager, "short").unwrap()["enabled"], false);
+    plugins.set_enabled("short", true).unwrap();
+    assert_eq!(plugins.sync_companion(&manager, "short").unwrap()["enabled"], true);
+}
+
+#[cfg(unix)]
+#[test]
+fn dsh_managed_update_rolls_back_after_final_inspection_or_registry_write_failure() {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let temp = tempfile::tempdir().unwrap();
+    let plugins = DshPlugins::new(temp.path());
+    let fake_git = temp.path().join("git");
+    let fake_node = temp.path().join("node");
+    let write_git = |version: &str| {
+        fs::write(&fake_git, format!(r#"#!/bin/sh
+set -eu
+for checkout do :; done
+mkdir "$checkout"
+echo '{{"name":"rollback","version":"{version}"}}' > "$checkout/package.json"
+echo '{version}' > "$checkout/version"
+"#)).unwrap();
+        fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    fs::write(&fake_node, r#"#!/bin/sh
+set -eu
+case "$3" in
+  */packages/rollback)
+    cp version ../../skills/rollback/version
+    if test "$(cat version)" = bad-inspect; then exit 1; fi
+    ;;
+esac
+echo '{"rows":[]}'
+"#).unwrap();
+    fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o700)).unwrap();
+    let toolchain = Toolchain { node: Some(fake_node), git: Some(fake_git.clone()), npm: None };
+    let source = PluginSource::Git { url: "fixture".into(), reference: None, path: None };
+    write_git("v1");
+    plugins.import(&source, &toolchain).unwrap();
+    let original = fs::read(plugins.registry_path()).unwrap();
+    let assert_original = || {
+        assert_eq!(fs::read(plugins.registry_path()).unwrap(), original);
+        assert_eq!(fs::read_to_string(plugins.root().join("packages/rollback/version")).unwrap(), "v1\n");
+        assert_eq!(fs::read_to_string(plugins.root().join("skills/rollback/version")).unwrap(), "v1\n");
+    };
+    write_git("bad-inspect");
+    assert!(plugins.import(&source, &toolchain).is_err());
+    assert_original();
+
+    // 目标名可读，但追加原子写临时后缀后超过文件名长度上限。
+    let long_path = temp.path().join("r".repeat(255));
+    fs::rename(plugins.registry_path(), &long_path).unwrap();
+    symlink(&long_path, plugins.registry_path()).unwrap();
+    write_git("v2");
+    let error = plugins.import(&source, &toolchain).unwrap_err();
+    assert!(error.to_string().contains("保存 dsh 插件注册表"), "{error:#}");
+    assert_original();
+    assert!(plugins.remove("rollback").is_err());
+    assert_original();
+    fs::remove_file(plugins.registry_path()).unwrap();
+    fs::rename(long_path, plugins.registry_path()).unwrap();
+    assert_eq!(plugins.import(&source, &toolchain).unwrap().version, "v2");
+    assert_eq!(plugins.load().unwrap().plugins[0].version, "v2");
+}
+
+#[test]
+fn dsh_companions_migrate_an_unchanged_extension_owned_plugin_on_sync() {
+    use codex_plus_core::user_scripts::UserScriptManager;
+    use std::fs;
+
+    let Some(toolchain) = toolchain() else { return };
+    let temp = tempfile::tempdir().unwrap();
+    let plugins = DshPlugins::new(temp.path());
+    let manager = UserScriptManager::new(temp.path().join("builtin"), temp.path().join("user"), temp.path().join("scripts.json"));
+    let extension_id = "q".repeat(64);
+    let package = manager.user_dir().join(&extension_id);
+    fs::create_dir_all(package.join("dsh")).unwrap();
+    for name in ["package.json", "index.js"] {
+        fs::copy(fixture("policy-plugin").join(name), package.join("dsh").join(name)).unwrap();
+    }
+    fs::write(package.join("codexpp.json"), json!({
+        "id": extension_id, "version": "1.0.0", "dsh": "dsh"
+    }).to_string()).unwrap();
+    let plugin_id = dsh_plugins::extension_plugin_id(&extension_id);
+    let report = plugins.sync_extension_plugins(&manager, &toolchain).unwrap();
+    assert_eq!(report["changed"], json!([plugin_id]), "{report}");
+
+    let current = dsh_plugins::companion_id(&plugin_id);
+    let legacy = format!("dsh-{}", &plugin_id[..60]);
+    let old_dir = manager.user_dir().join(&legacy);
+    fs::rename(manager.user_dir().join(&current), &old_dir).unwrap();
+    let manifest = old_dir.join("codexpp.json");
+    let mut data: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    data["id"] = json!(legacy);
+    fs::write(manifest, data.to_string()).unwrap();
+    let mut config = manager.load_config();
+    let current_key = format!("user:{current}");
+    let old_key = format!("user:{legacy}");
+    config.scripts.remove(&current_key);
+    config.scripts.insert(old_key.clone(), false);
+    config.claude_scripts.insert(old_key.clone(), false);
+    manager.save_config(&config).unwrap();
+
+    let report = plugins.sync_extension_plugins(&manager, &toolchain).unwrap();
+    assert_eq!(report["changed"], json!([plugin_id]), "{report}");
+    assert!(!old_dir.exists());
+    assert!(manager.user_dir().join(&current).join("codexpp.json").is_file());
+    let config = manager.load_config();
+    for switches in [&config.scripts, &config.claude_scripts] {
+        assert!(!switches.contains_key(&old_key));
+        assert_eq!(switches.get(&current_key), Some(&false));
+    }
+    assert_eq!(plugins.sync_extension_plugins(&manager, &toolchain).unwrap()["changed"], json!([]));
+}
+
+#[test]
 fn dsh_managed_mcp_entry_points_at_codex_plus_flag() {
     let directory = tempfile::tempdir().unwrap();
     let executable = directory.path().join("codex-plus");
@@ -1651,8 +1830,16 @@ fn dsh_events_cross_packages_and_jobs_cross_processes() {
     let manager = UserScriptManager::new(scripts.path().join("builtin"), scripts.path().join("user"), scripts.path().join("user_scripts.json"));
     let plugins = DshPlugins::new(state.path());
     let a = plugins.import(&local_source(&fixture("bus-a")), &toolchain).unwrap();
-    let b = plugins.import(&local_source(&fixture("bus-b")), &toolchain).unwrap();
-    let listens = row(&b.report, "dsh-bus-b")["listens"].clone();
+    // 监听器使用需要转换的长名称和点号，验证 Rust 的目录名与 Node 跨包查找一致。
+    let listener = state.path().join("listener");
+    std::fs::create_dir(&listener).unwrap();
+    std::fs::copy(fixture("bus-b").join("index.js"), listener.join("index.js")).unwrap();
+    let name = format!("{}.bus-b", "listener".repeat(8));
+    std::fs::write(listener.join("package.json"), json!({
+        "name": name, "version": "0.1.0", "type": "module", "main": "index.js"
+    }).to_string()).unwrap();
+    let b = plugins.import(&local_source(&listener), &toolchain).unwrap();
+    let listens = row(&b.report, &name)["listens"].clone();
     assert_eq!(listens, json!(["demo/note", "demo/ask", "demo/flow", "demo/sync", "demo/bail", "demo/seen"]), "{}", b.report);
     let plan = dsh_plugins::report_bridge(&b.report);
     assert!(plan.events && plan.hooks.is_empty() && plan.commands.is_empty(), "{plan:?}");
@@ -1660,7 +1847,7 @@ fn dsh_events_cross_packages_and_jobs_cross_processes() {
         let companion = plugins.sync_companion(&manager, &record.id).unwrap();
         assert_eq!(companion["manifestError"], Value::Null, "{companion}");
     }
-    assert!(scripts.path().join("user/dsh-dsh-bus-b/dsh-bridge.json").is_file());
+    assert!(manager.user_dir().join(dsh_plugins::companion_id(&b.id)).join("dsh-bridge.json").is_file());
 
     let backend = url_of(&scripts.path().join("user/dsh-dsh-bus-a/backend/main.mjs"));
     let command = |name: &str| {

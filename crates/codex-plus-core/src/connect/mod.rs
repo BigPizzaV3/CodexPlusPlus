@@ -416,9 +416,6 @@ async fn run_weixin_connect_with_jiajia(
             }
         };
 
-        if !updates.get_updates_buf.is_empty() {
-            state.get_updates_buf = updates.get_updates_buf;
-        }
         if updates.longpolling_timeout_ms > 0 {
             long_poll_timeout_ms = updates.longpolling_timeout_ms;
         }
@@ -446,7 +443,7 @@ async fn run_weixin_connect_with_jiajia(
             }
             let text = message.text().unwrap_or_default();
             if text.is_empty() && !message.has_attachments() {
-                state.mark_processed(&message_key);
+                state.mark_batch_processed(&message_key);
                 continue;
             }
             if message.context_token.trim().is_empty() {
@@ -454,7 +451,7 @@ async fn run_weixin_connect_with_jiajia(
                     current.state = "running".to_string();
                     current.message = "收到缺少 context_token 的微信消息，已忽略。".to_string();
                 });
-                state.mark_processed(&message_key);
+                state.mark_batch_processed(&message_key);
                 continue;
             }
 
@@ -468,7 +465,7 @@ async fn run_weixin_connect_with_jiajia(
                 _ = wait_for_stop(&stop) => break,
             };
             if routed == jiajia_bridge::Inbound::NewDirect {
-                state.thread_ids.remove(&message.from_user_id);
+                state.remove_thread(&message.from_user_id);
                 bridge.sync_direct_thread(&state.thread_ids);
             }
             let direct_turn = routed == jiajia_bridge::Inbound::Direct
@@ -478,7 +475,7 @@ async fn run_weixin_connect_with_jiajia(
                 handled = bridge.continue_direct(&message, &text, &config, controls::SessionOptionsStore::for_peer(&config.account_id, &message.from_user_id)) => handled,
                 _ = wait_for_stop(&stop) => break,
             }) {
-                state.mark_processed(&message_key);
+                state.mark_batch_processed(&message_key);
                 update_status(&status, &config, |current| {
                     current.state = "running".to_string();
                     current.message = outbound.status_message("最近一条微信消息已处理。");
@@ -525,9 +522,8 @@ async fn run_weixin_connect_with_jiajia(
                     &text,
                     &stop,
                     &outbound,
-                    &config.account_id,
-                    &config.project_id,
-                    !config.work_dir.is_empty(),
+                    &config,
+                    &store,
                 ) => result,
                 _ = wait_for_stop(&stop) => Err(anyhow::anyhow!("微信连接已停止")),
             };
@@ -552,13 +548,19 @@ async fn run_weixin_connect_with_jiajia(
             }
 
             bridge.sync_direct_thread(&state.thread_ids);
-            if !stop.load(Ordering::SeqCst) {
-                if direct_turn && !attempted_handoff && result.is_ok() && let Some(id) = state.thread_ids.get(&message.from_user_id) {
-                    bridge.watch_direct(&message.from_user_id, id).await;
-                }
+            let stopping = stop.load(Ordering::SeqCst);
+            if !stopping || result.is_ok() {
+                state.mark_batch_processed(&message_key);
+                store.save(&state)?;
                 match result {
                     Ok(()) => {
-                        state.mark_processed(&message_key);
+                        if !stopping
+                            && direct_turn
+                            && !attempted_handoff
+                            && let Some(id) = state.thread_ids.get(&message.from_user_id)
+                        {
+                            bridge.watch_direct(&message.from_user_id, id).await;
+                        }
                         update_status(&status, &config, |current| {
                             current.state = "running".to_string();
                             current.message = outbound.status_message("最近一条微信消息已处理。");
@@ -569,7 +571,6 @@ async fn run_weixin_connect_with_jiajia(
                     }
                     Err(error) => {
                         app_server = None;
-                        state.mark_processed(&message_key);
                         let _ = client
                             .send_text_chunks(
                                 &message.from_user_id,
@@ -608,7 +609,10 @@ async fn run_weixin_connect_with_jiajia(
                 app_server = None;
                 break;
             }
-            store.save(&state)?;
+        }
+        // 逐条落盘只记录已处理的消息。中途停止时用旧游标重取整批，再按消息标识跳过已处理项。
+        if !stop.load(Ordering::SeqCst) {
+            state.complete_batch(updates.get_updates_buf);
         }
         store.save(&state)?;
     }
@@ -722,6 +726,30 @@ async fn wait_for_stop(stop: &AtomicBool) {
     }
 }
 
+fn checked_thread_work_dir(path: &std::path::Path) -> anyhow::Result<PathBuf> {
+    if !path.is_absolute() || !path.is_dir() {
+        bail!("原会话工作目录不可用，未发送消息。请恢复该目录或发送 /reset 新开直连会话");
+    }
+    Ok(path.to_owned())
+}
+
+// 旧版本只保存线程 ID。先核对原线程和目录，避免用当前的连接默认值覆盖它。
+async fn read_thread_work_dir(server: &mut CodexAppServer, thread_id: &str) -> anyhow::Result<PathBuf> {
+    let result = server
+        .api_request(
+            "thread/read",
+            serde_json::json!({"threadId":thread_id,"includeTurns":false}),
+        )
+        .await
+        .context("无法读取原会话工作目录，未发送消息。请稍后重试或发送 /reset 新开直连会话")?;
+    let thread = &result["thread"];
+    if thread["id"] != thread_id {
+        bail!("读取的会话与原会话不匹配，未发送消息。请重试或发送 /reset 新开直连会话");
+    }
+    let path = thread["cwd"].as_str().unwrap_or_default();
+    checked_thread_work_dir(std::path::Path::new(path))
+}
+
 async fn process_weixin_message(
     client: &WeixinClient,
     app_config: &AppServerConfig,
@@ -731,16 +759,16 @@ async fn process_weixin_message(
     text: &str,
     stop: &AtomicBool,
     outbound: &outbound::OutboundPolicy,
-    account_id: &str,
-    project_id: &str,
-    explicit_work_dir: bool,
+    connection: &WeixinConnectConfig,
+    store: &ConnectSessionStore,
 ) -> anyhow::Result<()> {
-    let options_store = controls::SessionOptionsStore::for_peer(account_id, &message.from_user_id);
+    let options_store =
+        controls::SessionOptionsStore::for_peer(&connection.account_id, &message.from_user_id);
     if !message.has_attachments() && matches!(text.trim(), "/reset" | "/reset-session") {
         options_store.request_reset()?;
-        state.thread_ids.remove(&message.from_user_id);
+        state.remove_thread(&message.from_user_id);
         state.completed_resets.remove(&message.from_user_id);
-        ConnectSessionStore::default_for_account(account_id).save(state)?;
+        store.save(state)?;
         if let Some(mut server) = app_server.take() {
             server.close().await;
         }
@@ -752,15 +780,14 @@ async fn process_weixin_message(
             )
             .await;
     }
-    let permit = outbound
-        .permit(&message.from_user_id)
-        .ok()
-        .filter(|permit| {
-            permit.all_files() || app_config.work_dir.canonicalize().ok().as_ref() == Some(&permit.workspace)
-        });
+    let permit_for = |work_dir: &std::path::Path| {
+        outbound.permit(&message.from_user_id).ok().filter(|permit| {
+            permit.all_files() || work_dir.canonicalize().ok().as_ref() == Some(&permit.workspace)
+        })
+    };
     if !message.has_attachments() && text.trim() == "/reset-attachments" {
-        let reply = if permit.is_some() {
-            state.thread_ids.remove(&message.from_user_id);
+        let reply = if permit_for(&app_config.work_dir).is_some() {
+            state.remove_thread(&message.from_user_id);
             "已重置直连会话，原会话历史保留。\n下次直连时将新开支持附件回传的会话。"
         } else {
             "请先开启 AI 附件回传，确认允许的微信用户和回传范围，再发送 /reset-attachments。"
@@ -771,6 +798,19 @@ async fn process_weixin_message(
     }
     let options = options_store.load()?;
     let mut app_config = app_config.clone();
+    let reset_pending = options
+        .reset_request
+        .as_ref()
+        .is_some_and(|request| state.completed_resets.get(&message.from_user_id) != Some(request));
+    let saved_thread_id = (!reset_pending)
+        .then(|| saved_thread_id(state, &message.from_user_id))
+        .flatten();
+    let saved_work_dir = saved_thread_id
+        .as_ref()
+        .and_then(|id| state.thread_work_dirs.get(id));
+    if let Some(path) = saved_work_dir {
+        app_config.work_dir = checked_thread_work_dir(path)?;
+    }
     if let Some(reason) = local_model_endpoint_unreachable_reason().await {
         bail!("{reason}");
     }
@@ -782,29 +822,23 @@ async fn process_weixin_message(
         *app_server = Some(CodexAppServer::start(app_config.clone()).await?);
     }
     let server = app_server.as_mut().context("Codex app-server 未启动")?;
-    let allow_attachments = permit.as_ref().is_some_and(|permit| permit.check().is_ok());
-    let reset_pending = options
-        .reset_request
-        .as_ref()
-        .is_some_and(|request| state.completed_resets.get(&message.from_user_id) != Some(request));
-    let saved_thread_id = (!reset_pending)
-        .then(|| saved_thread_id(state, &message.from_user_id))
-        .flatten();
-    let project = if saved_thread_id.is_none() {
-        projects::resolve_project(server, project_id)
+    let project = if let Some(thread_id) = saved_thread_id.as_deref() {
+        if saved_work_dir.is_none() {
+            app_config.work_dir = read_thread_work_dir(server, thread_id).await?;
+        }
+        None
+    } else {
+        projects::resolve_project(server, &connection.project_id)
             .await
             .context("读取所选工作项目失败，未创建会话；请检查项目选择后重试")?
-    } else {
-        None
     };
-    if !explicit_work_dir
+    if connection.work_dir.is_empty()
         && let Some(path) = project.as_ref().and_then(|project| {
             project["roots"]
                 .as_array()
                 .and_then(|roots| roots.first())
                 .and_then(|root| root["path"].as_str())
         })
-        && std::path::Path::new(path).is_dir()
     {
         app_config.work_dir = PathBuf::from(path);
     }
@@ -812,6 +846,8 @@ async fn process_weixin_message(
         bail!("工作项目目录不可用");
     }
     app_config.work_dir = std::path::absolute(&app_config.work_dir)?;
+    let permit = permit_for(&app_config.work_dir);
+    let allow_attachments = permit.as_ref().is_some_and(|permit| permit.check().is_ok());
     let config_response = server
         .api_request(
             "config/read",
@@ -836,7 +872,7 @@ async fn process_weixin_message(
         },
         reset_request: None,
     };
-    let mut catalog = crate::model_catalog::read_codex_model_catalog().await;
+    let mut catalog = server.model_catalog().await;
     let unresolved = options.resolve(&defaults, &catalog);
     if defaults.model.is_empty() || unresolved.model.is_empty() || unresolved.reasoning_effort.is_empty() {
         let models = server
@@ -871,15 +907,13 @@ async fn process_weixin_message(
             }
             anyhow::anyhow!("无法准备微信会话，原映射已保留：{error}；可发送 /reset 重置当前微信会话后重试")
         })?;
-    state
-        .thread_ids
-        .insert(message.from_user_id.clone(), thread_id.clone());
+    state.bind_thread(&message.from_user_id, &thread_id, &app_config.work_dir);
     if let Some(request) = &options.reset_request {
         state
             .completed_resets
             .insert(message.from_user_id.clone(), request.clone());
     }
-    ConnectSessionStore::default_for_account(account_id).save(state)?;
+    store.save(state)?;
     if let Some(request) = &options.reset_request {
         options_store.complete_reset(request)?;
     }
@@ -1392,11 +1426,15 @@ mod tests {
         };
         let policy =
             outbound::OutboundPolicy::new(false, "peer", workspace.path().to_str().unwrap());
+        let connection = WeixinConnectConfig {
+            account_id: "fixture".into(),
+            work_dir: workspace.path().display().to_string(),
+            ..Default::default()
+        };
+        let store = ConnectSessionStore::new(workspace.path().join("connect-state.json"));
         let mut state = ConnectState::default();
-        state.thread_ids.insert("peer".into(), "original".into());
-        state
-            .thread_ids
-            .insert("other".into(), "other-history".into());
+        state.bind_thread("peer", "original", workspace.path());
+        state.bind_thread("other", "other-history", workspace.path());
         let message: WeixinMessage = serde_json::from_value(json!({
             "from_user_id":"peer", "context_token":"context"
         }))
@@ -1412,13 +1450,13 @@ mod tests {
             "/reset-attachments",
             &stop,
             &policy,
-            "fixture",
-            "",
-            true,
+            &connection,
+            &store,
         )
         .await
         .unwrap();
         assert_eq!(state.thread_ids["peer"], "original");
+        assert_eq!(state.thread_work_dirs["original"], workspace.path());
         policy.set(true, "peer", workspace.path().to_str().unwrap());
         process_weixin_message(
             &client,
@@ -1429,14 +1467,15 @@ mod tests {
             "/reset-attachments",
             &stop,
             &policy,
-            "fixture",
-            "",
-            true,
+            &connection,
+            &store,
         )
         .await
         .unwrap();
         assert!(!state.thread_ids.contains_key("peer"));
+        assert!(!state.thread_work_dirs.contains_key("original"));
         assert_eq!(state.thread_ids["other"], "other-history");
+        assert_eq!(state.thread_work_dirs["other-history"], workspace.path());
         assert!(server.is_none());
         let requests = api.received_requests().await.unwrap();
         assert_eq!(requests.len(), 2);

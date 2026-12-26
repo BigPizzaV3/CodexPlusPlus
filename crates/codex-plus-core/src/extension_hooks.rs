@@ -284,26 +284,6 @@ pub fn merge_outputs(event: &str, outputs: &[(String, Value)]) -> Value {
     Value::Object(merged)
 }
 
-/// 配置里已有本工具分发条目的事件。
-fn owned_events(contents: &str) -> Vec<String> {
-    let Ok(document) = contents.parse::<DocumentMut>() else {
-        return Vec::new();
-    };
-    let Some(hooks) = document.get("hooks").and_then(Item::as_table_like) else {
-        return Vec::new();
-    };
-    EXTENSION_HOOK_EVENTS
-        .iter()
-        .filter(|event| {
-            hooks
-                .get(event)
-                .and_then(Item::as_array_of_tables)
-                .is_some_and(|groups| groups.iter().any(is_owned_group))
-        })
-        .map(|event| event.to_string())
-        .collect()
-}
-
 /// 本工具写的分发命令。路径按 shell 规则加引号（Codex 经 shell 执行钩子命令）。
 fn dispatch_command(executable: &Path, event: &str) -> anyhow::Result<String> {
     let path = executable.to_str().context("Codex++ 程序路径不是有效 UTF-8")?;
@@ -318,27 +298,51 @@ fn dispatch_command(executable: &Path, event: &str) -> anyhow::Result<String> {
     Ok(format!("{quoted} {HOOK_FLAG} {event}"))
 }
 
-fn is_owned_group(group: &Table) -> bool {
-    group
-        .get("hooks")
-        .and_then(Item::as_array_of_tables)
-        .is_some_and(|hooks| {
-            hooks.iter().any(|hook| {
-                hook.get("command")
-                    .and_then(Item::as_str)
-                    .is_some_and(|command| command.contains(HOOK_FLAG))
-            })
-        })
+/// Item 的下标同时支持 [[表数组]] 和 [{ 内联表 }]，按原表示原位修改。
+fn array_len(item: &Item) -> usize {
+    match item {
+        Item::ArrayOfTables(tables) => tables.len(),
+        Item::Value(toml_edit::Value::Array(values)) => values.len(),
+        _ => 0,
+    }
+}
+
+fn remove_at(item: &mut Item, index: usize) {
+    if let Some(tables) = item.as_array_of_tables_mut() {
+        tables.remove(index);
+    } else if let Some(values) = item.as_array_mut() {
+        values.remove(index);
+    }
+}
+
+fn is_dispatch_hook(hook: &Item, event: &str, expected: &str) -> bool {
+    let Some(command) = hook.get("command").and_then(Item::as_str) else {
+        return false;
+    };
+    if hook.get("type").and_then(Item::as_str) != Some("command") {
+        return false;
+    }
+    // 程序搬家后也要能识别旧分发条目。单纯在用户命令里提到参数不能算归属。
+    command == expected
+        || (hook.get("statusMessage").and_then(Item::as_str) == Some(STATUS_MESSAGE)
+            && hook.get("timeout").and_then(Item::as_integer) == Some(DISPATCH_TIMEOUT_SECS as i64)
+            && command.strip_suffix(&format!(" {HOOK_FLAG} {event}")).is_some_and(|path| {
+                (path.starts_with('\'') && path.ends_with('\'')) || (path.starts_with('"') && path.ends_with('"'))
+            }))
 }
 
 /// 纯转换：让 config.toml 里本工具的分发条目与 `events` 一致。别的钩子原样保留。
 pub fn sync_config_text(contents: &str, executable: &Path, events: &[&str]) -> anyhow::Result<String> {
+    Ok(sync_hook_entries(contents, executable, events)?.0)
+}
+
+fn sync_hook_entries(contents: &str, executable: &Path, events: &[&str]) -> anyhow::Result<(String, Vec<String>)> {
     let mut document = contents
         .parse::<DocumentMut>()
         .map_err(|_| anyhow::anyhow!("Codex 配置不是有效 TOML，未修改"))?;
     if document.get("hooks").is_none() {
         if events.is_empty() {
-            return Ok(contents.to_string());
+            return Ok((contents.to_string(), Vec::new()));
         }
         let mut hooks = Table::new();
         hooks.set_implicit(true);
@@ -348,50 +352,72 @@ pub fn sync_config_text(contents: &str, executable: &Path, events: &[&str]) -> a
         .get_mut("hooks")
         .and_then(Item::as_table_like_mut)
         .context("hooks 必须是 TOML 表，未修改配置")?;
+    let mut added = Vec::new();
+    let mut changed = false;
     for event in EXTENSION_HOOK_EVENTS {
         let wanted = events.contains(event);
-        let existing = hooks.get(event).and_then(Item::as_array_of_tables).cloned();
-        let mut groups = ArrayOfTables::new();
+        if !wanted && !hooks.contains_key(event) {
+            continue;
+        }
+        let command = dispatch_command(executable, event)?;
         let mut already = false;
-        if let Some(existing) = existing {
-            for group in existing.iter() {
-                if is_owned_group(group) {
-                    // 已有且一字不差就保留原样（哈希不变，免得用户重新信任）。
-                    let command = group
-                        .get("hooks")
-                        .and_then(Item::as_array_of_tables)
-                        .and_then(|hooks| hooks.get(0))
-                        .and_then(|hook| hook.get("command"))
-                        .and_then(Item::as_str)
-                        .map(str::to_owned);
-                    if wanted && !already && command == Some(dispatch_command(executable, event)?) {
-                        groups.push(group.clone());
-                        already = true;
+        if let Some(groups) = hooks.get_mut(event) {
+            let before = array_len(groups);
+            for index in (0..before).rev() {
+                let Some(group) = groups[index].as_table_like_mut() else { continue };
+                let standalone = group.len() == 1;
+                let Some(actions) = group.get_mut("hooks") else { continue };
+                let count = array_len(actions);
+                for action in (0..count).rev() {
+                    let hook = &actions[action];
+                    if !is_dispatch_hook(hook, event, &command) {
+                        continue;
                     }
-                    continue;
+                    if wanted && !already && standalone && hook.get("command").and_then(Item::as_str) == Some(&command) {
+                        already = true;
+                        continue;
+                    }
+                    remove_at(actions, action);
+                    changed = true;
                 }
-                groups.push(group.clone());
+                if count > 0 && array_len(actions) == 0 {
+                    if standalone {
+                        remove_at(groups, index);
+                    } else {
+                        *actions = toml_edit::value(toml_edit::Array::new());
+                    }
+                }
+            }
+            if !wanted && before > 0 && array_len(groups) == 0 {
+                hooks.remove(event);
             }
         }
         if wanted && !already {
             let mut hook = Table::new();
             hook.insert("type", toml_edit::value("command"));
-            hook.insert("command", toml_edit::value(dispatch_command(executable, event)?));
+            hook.insert("command", toml_edit::value(command));
             hook.insert("timeout", toml_edit::value(DISPATCH_TIMEOUT_SECS as i64));
             hook.insert("statusMessage", toml_edit::value(STATUS_MESSAGE));
             let mut inner = ArrayOfTables::new();
             inner.push(hook);
             let mut group = Table::new();
             group.insert("hooks", Item::ArrayOfTables(inner));
-            groups.push(group);
-        }
-        if groups.is_empty() {
-            hooks.remove(event);
-        } else {
-            hooks.insert(event, Item::ArrayOfTables(groups));
+            match hooks.get_mut(event) {
+                Some(Item::ArrayOfTables(groups)) => groups.push(group),
+                Some(Item::Value(toml_edit::Value::Array(groups))) => groups.push(group.into_inline_table()),
+                Some(_) => anyhow::bail!("hooks.{event} 必须是 TOML 数组，未修改配置"),
+                None => {
+                    let mut groups = ArrayOfTables::new();
+                    groups.push(group);
+                    hooks.insert(event, Item::ArrayOfTables(groups));
+                }
+            }
+            added.push(event.to_string());
+            changed = true;
         }
     }
-    Ok(document.to_string())
+    added.sort();
+    Ok((if changed { document.to_string() } else { contents.to_owned() }, added))
 }
 
 /// 按启用中的拓展同步 Codex 配置。返回本工具管理的事件，以及这次是否改了文件
@@ -405,30 +431,18 @@ pub fn sync_codex_config(
     let mut events = hooks.iter().map(|(_, hook)| hook.event.as_str()).collect::<Vec<_>>();
     events.sort();
     events.dedup();
+    let _guard = crate::relay_config::native_auth_write_guard(home)?;
     let path = home.join("config.toml");
-    let before = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error).context("无法读取 Codex 配置"),
-    };
+    let original = crate::extension_codex::read_optional_text(&path)?;
+    let before = original.as_deref().unwrap_or_default();
     if before.len() > MAX_PAYLOAD_BYTES {
         anyhow::bail!("Codex 配置超过 4 MiB，未修改");
     }
-    let updated = sync_config_text(&before, executable, &events)?;
+    let (updated, added) = sync_hook_entries(before, executable, &events)?;
     let changed = updated != before;
-    let previous = owned_events(&before);
-    // 新增的事件需要用户在 Codex 里信任；移除不需要。
-    let added = events
-        .iter()
-        .filter(|event| !previous.iter().any(|known| known == *event))
-        .copied()
-        .collect::<Vec<_>>();
     if changed {
         // 其他程序可能同时在改；读到写之间变了就放弃，下次同步再来。
-        if std::fs::read_to_string(&path).unwrap_or_default() != before {
-            anyhow::bail!("Codex 配置在同步期间被修改，未覆盖");
-        }
-        crate::settings::atomic_write(&path, updated.as_bytes()).context("无法写入 Codex 配置")?;
+        crate::extension_codex::write_if_unchanged(&path, original.as_deref(), &updated)?;
     }
     Ok(json!({ "events": events, "added": added, "changed": changed, "configPath": path.to_string_lossy() }))
 }
@@ -591,6 +605,46 @@ command = "python3 guard.py"
         assert!(document["hooks"].get("Stop").is_none());
         // 没有钩子也没有需要时不动文件。
         assert_eq!(sync_config_text("model = \"x\"\n", exe, &[]).unwrap(), "model = \"x\"\n");
+    }
+
+    #[test]
+    fn sync_preserves_inline_unknown_and_mixed_hooks() {
+        let exe = Path::new("/opt/manager");
+        let original = r#"[hooks]
+PreToolUse = [{ hooks = [{ type = "command", command = "user-action" }] }]
+Stop = "future format"
+"#;
+        assert_eq!(sync_config_text(original, exe, &[]).unwrap(), original);
+        let added = sync_config_text(original, exe, &["PreToolUse"]).unwrap();
+        assert!(added.contains("user-action") && added.contains(HOOK_FLAG));
+        assert_eq!(sync_config_text(&added, exe, &["PreToolUse"]).unwrap(), added);
+        assert_eq!(sync_config_text(&added, exe, &[]).unwrap(), original);
+
+        let inline = r#"hooks = { Stop = [{ hooks = [{ type = "command", command = "manual" }] }] }"#;
+        let expanded = sync_config_text(inline, exe, &["Stop", "PreToolUse"]).unwrap();
+        let cleaned: DocumentMut = sync_config_text(&expanded, exe, &[]).unwrap().parse().unwrap();
+        assert_eq!(cleaned["hooks"]["Stop"][0]["hooks"][0]["command"].as_str(), Some("manual"));
+        assert!(cleaned["hooks"].get("PreToolUse").is_none());
+
+        let owned = dispatch_command(exe, "Stop").unwrap();
+        let mixed = format!(r#"[[hooks.Stop]]
+matcher = "user-matcher"
+[[hooks.Stop.hooks]]
+type = "command"
+command = "echo --codex-plus-hook Stop"
+[[hooks.Stop.hooks]]
+type = "command"
+command = {owned:?}
+[[hooks.Stop.hooks]]
+type = "command"
+command = "another"
+"#);
+        let cleaned: DocumentMut = sync_config_text(&mixed, exe, &[]).unwrap().parse().unwrap();
+        let group = &cleaned["hooks"]["Stop"][0];
+        assert_eq!(group["matcher"].as_str(), Some("user-matcher"));
+        assert_eq!(array_len(&group["hooks"]), 2);
+        assert_eq!(group["hooks"][0]["command"].as_str(), Some("echo --codex-plus-hook Stop"));
+        assert_eq!(group["hooks"][1]["command"].as_str(), Some("another"));
     }
 
     #[test]

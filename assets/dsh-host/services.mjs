@@ -18,6 +18,7 @@ import { lstat, readFile, readdir, stat, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve as resolvePath, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { hostCall, hostCallStream } from './host-call.mjs'
+import { withStateLock, writeState } from './settings-services.mjs'
 import { FsError } from './shims/dsh-fs.mjs'
 import { DomainError } from './shims/dsh-storage-domain.mjs'
 import { SessionQueryError, SubprocessExecutableNotFoundError, UserQuestionError, WebError } from './shims/dsh-errors.mjs'
@@ -846,11 +847,11 @@ export function createLlm() {
           if (provider === 'codex') throw new Error('provider codex 由 Codex++ 提供，不能顶替')
           if (adapters.has(provider) && !owned.has(provider)) throw new Error(`an adapter for provider "${provider}" is already registered`)
         }
-        for (const provider of owned) adapters.delete(provider)
-        owned.clear()
+        // providerInfo 来自插件，可能抛错。整组准备好后再替换，避免留下拿不到撤销句柄的半组注册。
+        const next = new Map()
         for (const provider of list) {
           const info = typeof adapter.providerInfo === 'function' ? adapter.providerInfo(provider) : undefined
-          adapters.set(provider, {
+          next.set(provider, {
             id: provider,
             name: String(info?.name ?? adapter.name ?? provider),
             stream: (options) => adapter.stream(options),
@@ -859,6 +860,11 @@ export function createLlm() {
               ? adapter.resolveModel(provider, model)
               : typeof adapter.resolveModelInfo === 'function' ? adapter.resolveModelInfo(model) : { provider, id: model, name: model }),
           })
+        }
+        for (const provider of owned) adapters.delete(provider)
+        owned.clear()
+        for (const [provider, entry] of next) {
+          adapters.set(provider, entry)
           owned.add(provider)
         }
       }
@@ -1574,22 +1580,33 @@ function normalizeSchedule(input, now = Date.now()) {
 /** ctx.schedule：记录存在插件数据目录的 schedules.json（MCP 进程与钩子常驻进程共用），由配套拓展包的定时任务每分钟检查。 */
 export function createSchedule(dataDir, emit) {
   const path = dataDir ? join(dataDir, 'schedules.json') : undefined
-  let memory = { sessions: {}, history: [] }
+  const memory = { sessions: {}, history: [] }
   const read = () => {
-    if (!path || !existsSync(path)) return memory
+    if (!path) return memory
     try {
       return JSON.parse(readFileSync(path, 'utf8'))
-    } catch {
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error
       return { sessions: {}, history: [] }
     }
   }
-  const write = (value) => {
-    memory = value
-    if (!path) return
-    mkdirSync(dirname(path), { recursive: true })
-    const temp = `${path}.${process.pid}.tmp`
-    writeFileSync(temp, JSON.stringify(value))
-    renameSync(temp, path)
+  const edit = (update) => withStateLock(path, () => {
+    const state = read()
+    const result = update(state)
+    // 任务在抢锁前已被删除、改期或领取时，返回 undefined 跳过写入。
+    if (result !== undefined && path) writeState(path, state)
+    return result
+  })
+  const recordsOf = (state, sessionId) => {
+    const key = String(sessionId ?? '')
+    return Object.hasOwn(state.sessions, key) ? state.sessions[key] : []
+  }
+  const due = (record, now) => {
+    try {
+      return record && !record.done && scheduleDue(record, now)
+    } catch {
+      return false
+    }
   }
   const changed = () => emit?.('schedule/changed', [])
   const view = (record) => {
@@ -1608,16 +1625,17 @@ export function createSchedule(dataDir, emit) {
   const service = {
     async create(sessionId, input) {
       const record = normalizeSchedule(input)
-      const state = read()
       const id = String(sessionId ?? '')
       if (!id) throw new ScheduleInputError('定时任务要指定会话')
-      state.sessions[id] = [...(state.sessions[id] ?? []), record]
-      write(state)
+      await edit((state) => {
+        state.sessions = { ...state.sessions, [id]: [...recordsOf(state, id), record] }
+        return record
+      })
       changed()
       return view(record)
     },
     async list({ sessionId } = {}) {
-      return (read().sessions[String(sessionId ?? '')] ?? []).map(view)
+      return recordsOf(read(), sessionId).map(view)
     },
     async catalog() {
       return Object.entries(read().sessions).flatMap(([sessionId, records]) => records.map((record) => ({ ...view(record), sessionId, status: record.done ? 'done' : 'active' })))
@@ -1626,56 +1644,58 @@ export function createSchedule(dataDir, emit) {
       return read().history.filter((item) => !sessionId || item.sessionId === sessionId)
     },
     async delete({ sessionId, id } = {}) {
-      const state = read()
-      const list = state.sessions[String(sessionId ?? '')] ?? []
-      const rest = list.filter((record) => record.id !== id)
-      if (rest.length === list.length) return false
-      state.sessions[String(sessionId)] = rest
-      write(state)
+      const removed = await edit((state) => {
+        const list = recordsOf(state, sessionId)
+        const rest = list.filter((record) => record.id !== id)
+        if (rest.length === list.length) return
+        state.sessions[String(sessionId)] = rest
+        return true
+      })
+      if (!removed) return false
       changed()
       return true
     },
     async update({ sessionId, id, ...input } = {}) {
-      const state = read()
-      const list = state.sessions[String(sessionId ?? '')] ?? []
-      const index = list.findIndex((record) => record.id === id)
-      if (index < 0) throw new ScheduleInputError(`没有定时任务 ${id}`)
-      const next = { ...normalizeSchedule({ prompt: list[index].prompt, title: list[index].title, ...input }), id }
-      list[index] = next
-      write(state)
+      const next = await edit((state) => {
+        const list = recordsOf(state, sessionId)
+        const index = list.findIndex((record) => record.id === id)
+        if (index < 0) throw new ScheduleInputError(`没有定时任务 ${id}`)
+        list[index] = { ...normalizeSchedule({ prompt: list[index].prompt, title: list[index].title, ...input }), id }
+        return list[index]
+      })
       changed()
       return view(next)
     },
     /** 每分钟由配套拓展包的后台调用：到点的往会话里发起一轮。返回本次触发的记录。 */
     async tick(now = new Date(), deliver = (sessionId, prompt) => hostCall('sessions', 'startTurn', { id: sessionId, input: prompt })) {
-      const state = read()
       const fired = []
-      for (const [sessionId, records] of Object.entries(state.sessions)) {
-        for (const record of records) {
-          if (record.done) continue
-          let due = false
-          try {
-            due = scheduleDue(record, now)
-          } catch {
-            due = false
-          }
-          if (!due) continue
-          record.lastFiredAt = now.getTime()
-          if (record.kind === 'after' || record.kind === 'at') record.done = true
+      for (const [sessionId, records] of Object.entries(read().sessions)) {
+        for (const candidate of records) {
+          if (!due(candidate, now)) continue
+          // 逐条在锁内重查并领取，先持久化本次触发时间。等上一条交付期间，后面的任务仍能被取消或改期。
+          const record = await edit((state) => {
+            const current = recordsOf(state, sessionId).find((item) => item.id === candidate.id)
+            if (!due(current, now)) return
+            current.lastFiredAt = now.getTime()
+            if (current.kind === 'after' || current.kind === 'at') current.done = true
+            return current
+          })
+          if (!record) continue
           const entry = { sessionId, id: record.id, title: record.title, firedAt: now.toISOString() }
           try {
             await deliver(sessionId, `[定时任务：${record.title}]\n${record.prompt}`)
           } catch (error) {
             entry.error = String(error?.message ?? error)
           }
+          // 交付期间任务可能已改写或删除，只把结果追加到最新历史。
+          await edit((state) => {
+            state.history = [...state.history, entry].slice(-200)
+            return entry
+          })
           fired.push(entry)
-          state.history = [...state.history, entry].slice(-200)
         }
       }
-      if (fired.length) {
-        write(state)
-        changed()
-      }
+      if (fired.length) changed()
       return fired
     },
   }
@@ -1770,7 +1790,7 @@ export function createJobs(emit, { dir } = {}) {
   const writeTimers = new Map()
   const writeSnapshot = (job) => {
     const path = snapshotPath(job.id)
-    if (!path) return
+    if (!path || !jobs.has(job.id)) return
     try {
       mkdirSync(dir, { recursive: true })
       const temp = `${path}.${process.pid}.tmp`
@@ -1789,6 +1809,9 @@ export function createJobs(emit, { dir } = {}) {
     writeTimers.set(job.id, timer)
   }
   const publish = (job) => {
+    // 完整快照已包含之前追加的输出，取消排队的合并写，避免结束后又写回已移除的快照。
+    clearTimeout(writeTimers.get(job.id))
+    writeTimers.delete(job.id)
     writeSnapshot(job)
     for (const listener of listeners) {
       try { listener(view(job)) } catch {}

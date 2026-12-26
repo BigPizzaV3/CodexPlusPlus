@@ -143,8 +143,25 @@ test("supervisor lifecycle hooks are wired like the Codex one", () => {
   assert.ok(libSource.includes("claude_auto_takeover::stop_supervisor()"), "退出流程必须停掉 Claude 守护线程");
   assert.ok(commandsSource.includes("crate::claude_auto_takeover::apply_enabled(settings.claude_app_auto_takeover)"), "整份保存设置后也要立即生效");
   assert.ok(glueSource.includes("STARTUP_QUIET") && glueSource.includes("state.started_at = Some(Instant::now())"), "守护线程要有启动静默期");
-  // 退出用户的 Claude 之前先体检，起不来就不退。
-  assert.ok(glueSource.indexOf("core::check_launch_ready()") < glueSource.indexOf("quiesce(instance, &command_line)"));
+  const takeover = glueSource.match(/fn run_takeover\([\s\S]*?\n\}/)?.[0];
+  assert.ok(takeover, "缺少接管执行入口");
+  const body = takeover.replace(/\s+/g, "");
+  const stages = [
+    "core::check_launch_ready()",
+    "if !attempt.allowed()",
+    "core::ClaudeExitTarget::capture(&core::scan_now(), &attempt.instance)",
+    "quiesce(attempt, &target)",
+    "if !core::scan_now().all_exited() || !attempt.allowed()",
+    'claude_local_backend::perform("launch")',
+    "core::reopen_official_if(|| attempt.allowed())",
+  ];
+  let offset = 0;
+  for (const stage of stages) {
+    const step = stage.replace(/\s+/g, "");
+    const index = body.indexOf(step, offset);
+    assert.ok(index >= 0, `Claude 接管步骤缺失或顺序错误 ${stage}`);
+    offset = index + step.length;
+  }
 });
 
 test("claude auto-takeover is off by default on both sides", () => {

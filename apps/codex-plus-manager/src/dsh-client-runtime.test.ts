@@ -14,7 +14,16 @@ async function runtime() {
     createElement: (type: unknown, props: Record<string, unknown> | null, ...children: unknown[]) => ({ type, props: { ...(props ?? {}), children } }),
     useSyncExternalStore: (_subscribe: unknown, get: () => unknown) => get(),
   };
-  const libs = { react: React, reactDomClient: { createRoot: () => ({ render: (element: unknown) => renderTree(element), unmount() {} }) }, reactDom: {}, jsxRuntime: {} };
+  const roots: number[] = [];
+  const reactDomClient = {
+    createRoot() {
+      const index = roots.push(0) - 1;
+      return { render: renderTree, unmount() { roots[index]++; } };
+    },
+  };
+  const libs = { react: React, reactDomClient, reactDom: {}, jsxRuntime: {} };
+  const view = { sessionId: "s-1" };
+  const intervals = new Set<() => void>();
   const themeCalls: string[] = [];
   // 假 document：记下键盘监听，测试用 key() 派发按键事件。
   const documentListeners = new Map<string, Set<(event: any) => void>>();
@@ -43,7 +52,7 @@ async function runtime() {
   )(
     () => [],
     new Map(),
-    () => "s-1",
+    () => view.sessionId,
     true,
     () => ({ current: null, apply: (id: string) => themeCalls.push(id) }),
     fakeDocument,
@@ -61,7 +70,7 @@ async function runtime() {
     on: () => () => {},
     emit() {},
     setTimeout: () => () => {},
-    setInterval: () => () => {},
+    setInterval: (tick: () => void) => { intervals.add(tick); return () => intervals.delete(tick); },
     ask: async (question: any) => ({ value: question.options[1].value, text: null }),
     registerCommand: (definition: any) => { calls.push(["command", definition]); return () => {}; },
     registerShortcut: (definition: any) => { calls.push(["shortcut", definition]); return () => {}; },
@@ -70,10 +79,80 @@ async function runtime() {
     registerSidePanel: (definition: any) => { calls.push(["sidePanel", definition]); return () => {}; },
     registerToolView: (definition: any) => { calls.push(["toolView", definition]); return () => {}; },
   };
-  return { ...run, ctx, calls, failures, themeCalls, key };
+  return { ...run, ctx, calls, failures, themeCalls, key, roots, view, intervals };
 }
 
 const modules = (plugin: unknown) => [{ id: "demo", factory: () => plugin }];
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+// 只模拟插槽所在的消息树，注册、重画、移除检查和页面关闭都走真实的宿主分片。
+class MessageNode {
+  nodeType = 1;
+  dataset: Record<string, string> = {};
+  attrs = new Map<string, string>();
+  parentElement: MessageNode | null = null;
+  children: MessageNode[] = [];
+  attached = false;
+  get isConnected(): boolean { return this.attached || !!this.parentElement?.isConnected; }
+  get lastElementChild() { return this.children.at(-1); }
+  set textContent(_value: string) { for (const child of [...this.children]) child.remove(); }
+  setAttribute(key: string, value: string) { this.attrs.set(key, value); }
+  getAttribute(key: string) { return this.attrs.get(key) ?? null; }
+  querySelector() { return new MessageNode(); }
+  querySelectorAll(selector: string): MessageNode[] {
+    return this.children.flatMap((child) => [
+      ...(child.attrs.has(selector.slice(1, -1)) ? [child] : []),
+      ...child.querySelectorAll(selector),
+    ]);
+  }
+  appendChild(child: MessageNode) { child.parentElement = this; this.children.push(child); }
+  insertBefore(child: MessageNode) { child.remove(); this.appendChild(child); }
+  remove() {
+    if (this.parentElement) this.parentElement.children.splice(this.parentElement.children.indexOf(this), 1);
+    this.parentElement = null;
+  }
+}
+
+async function extensionHost(bridge = (_path: string, _payload: any): unknown => ({})) {
+  const sources = await Promise.all([
+    "01-registry", "91-extension-runtime", "91-extension-api", "92-extension-slots", "92-extension-host",
+  ].map((name) => readFile(new URL(`../../../assets/inject/renderer-inject/${name}.js`, import.meta.url), "utf8")));
+  const message = new MessageNode();
+  const info = { id: "m", conversationId: "s", role: "assistant", text: "A" };
+  const failures: string[] = [];
+  const scope = {
+    window: { __codexSessionDeleteBridge: bridge, removeEventListener() {}, setTimeout, clearTimeout, setInterval, clearInterval },
+    document: {
+      createElement: () => new MessageNode(),
+      querySelectorAll: (selector: string) => message.querySelectorAll(selector),
+    },
+    codexPlusPageClass: "page", codexPlusRailSelector: "rail", codexPlusRailDestinationSelector: "dest",
+    actionGroupClass: "actions", moreMenuClass: "menu", escapeHtml: String,
+    applyCodexPlusTheme() {}, applyCodexPlusZoom() {}, mountCodexPlusPage() {}, setCodexPlusSidebarNavActive() {},
+    restoreCodexPlusPageBackButton() {}, message, info, failures,
+  };
+  return new Function(...Object.keys(scope), `${sources.join("\n")}
+    installCodexPlusCommandHandlers = () => {};
+    setCodexPlusExtensionNavActive = () => {};
+    const returnFromCodexPlusPage = closeCodexPlusPage;
+    codexPlusRefreshExtensionHosts = refreshCodexPlusMessageSlots;
+    syncCodexPlusMessageObserver = () => {};
+    codexPlusMessageNodes = () => message.attached ? [{ role: info.role, node: message }] : [];
+    codexPlusMessageInfo = () => info;
+    codexPlusMessageSlotHosts = () => ({ decorationParent: message });
+    const ctx = codexPlusCreateExtension(() => {}, { scriptKey: "user:dsh" });
+    ctx.fail = (error) => failures.push(error.message);
+    return { ctx, failures, message, info, registry: codexPlusRegistry, refresh: refreshCodexPlusMessageSlots,
+      prune: () => pruneRemovedCodexPlusUiSlots([{ removedNodes: [message] }]),
+      open: () => openCodexPlusModalForExtension(...codexPlusRegistry.pages.entries().next().value),
+      close: closeCodexPlusPage };
+  `)(...Object.values(scope));
+}
 
 /** 把 createElement 记下的结构展开：函数组件调用、类组件 render、Fragment 摊平，最后只剩字符串与宿主元素。 */
 function renderTree(node: any): any {
@@ -93,6 +172,356 @@ function renderTree(node: any): any {
 }
 
 describe("dsh 前端插件运行时", () => {
+  it("失败模块按逆序撤销已有注册、拒绝迟到注册，其他模块仍能收到 ready 和事件", async () => {
+    const k = await runtime();
+    const host = await extensionHost();
+    const seen: string[] = [];
+    let failed: any;
+    const command = { name: "broken", ui: { kind: "action", run() {} } };
+    await k.run(host.ctx, [
+      ...modules({ apply(ctx: any) {
+        failed = ctx;
+        ctx.on("ready", () => seen.push("failed-ready"));
+        ctx.on("probe", () => seen.push("failed-event"));
+        ctx.effect(() => () => seen.push("first"));
+        ctx.on("dispose", () => seen.push("dispose"));
+        ctx.effect(function* () { yield () => seen.push("a"); yield () => seen.push("b"); });
+        ctx.shortcuts.observeFixedInput(() => seen.push("key"));
+        ctx.commandUi.register(command);
+        ctx.slots.register({ name: "demo.child" }, () => null);
+        throw new Error("broken");
+      } }),
+      ...modules({ apply(ctx: any) {
+        ctx.on("ready", () => seen.push("ready"));
+        ctx.on("probe", () => seen.push("event"));
+        return () => seen.push("ok-cleanup");
+      } }),
+    ]);
+    failed.on("ready", () => seen.push("late-ready"));
+    failed.commandUi.register(command);
+    failed.slots.register({ name: "demo.child" }, () => null);
+    k.key("keydown", "KeyA");
+    host.ctx.emit("probe");
+    assert.equal(host.failures.length, 1);
+    assert.match(host.failures[0], /broken/);
+    assert.equal(host.registry.commands.size, 0);
+    assert.deepEqual(k.slotEntries("demo.child"), []);
+    await host.ctx.dispose();
+    assert.deepEqual(seen, ["b", "a", "dispose", "first", "ready", "event", "ok-cleanup"]);
+  });
+
+  it("模块启动或异步 effect 超时后只撤销一次，迟到的 ready 和插槽不会生效", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    for (const kind of ["apply", "effect"]) {
+      const k = await runtime();
+      const gate = deferred<void>();
+      const started = deferred<void>();
+      const seen: string[] = [];
+      const pending = k.run(k.ctx, modules({ apply(ctx: any) {
+        ctx.slots.register({ name: "demo.early" }, () => null);
+        ctx.on("ready", () => seen.push("early-ready"));
+        const late = async () => {
+          started.resolve();
+          await gate.promise;
+          ctx.on("ready", () => seen.push("late-ready"));
+          ctx.slots.register({ name: "demo.late" }, () => null);
+          return () => seen.push("late-cleanup");
+        };
+        if (kind === "apply") return late();
+        ctx.effect(late);
+      } }));
+      await started.promise;
+      t.mock.timers.tick(15001);
+      await pending;
+      assert.match(k.failures[0], /超过 15 秒/);
+      assert.deepEqual(k.slotEntries("demo.early"), []);
+      gate.resolve();
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(k.slotEntries("demo.late"), []);
+      assert.deepEqual(seen, ["late-cleanup"]);
+    }
+  });
+
+  it("失败模块的撤销函数一直等待时，启动期限过后其他模块仍可 ready", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const k = await runtime();
+    const host = await extensionHost();
+    const started = deferred<void>();
+    const gate = deferred<void>();
+    let ready = false;
+    const run = k.run(host.ctx, [
+      ...modules({ apply(ctx: any) {
+        ctx.slots.register({ name: "demo.stuck" }, () => null);
+        ctx.effect(() => () => { started.resolve(); return gate.promise; });
+        throw new Error("failed");
+      } }),
+      ...modules({ apply(ctx: any) { ctx.on("ready", () => { ready = true; }); } }),
+    ]);
+    await started.promise;
+    assert.deepEqual(k.slotEntries("demo.stuck"), []);
+    t.mock.timers.tick(15001);
+    await new Promise((done) => setImmediate(done));
+    const readyBeforeRelease = ready;
+    gate.resolve();
+    await run;
+    await host.ctx.dispose();
+    assert.equal(readyBeforeRelease, true);
+    assert.equal(host.failures.length, 1);
+  });
+
+  it("失败模块覆盖同名快捷键和插槽工厂时恢复原模块的贡献", async () => {
+    const k = await runtime();
+    let shortcuts: any;
+    let props: any;
+    const keys: string[] = [];
+    const register = (ctx: any, name: string) => {
+      ctx.shortcuts.register({
+        id: "shared", label: () => name, defaults: { "web:mac": { code: "KeyJ", secondCode: "KeyK" } },
+        resolve: () => ({ status: "handled", run: () => keys.push(name) }),
+      });
+      ctx.slots.registerFactory({ name: "card" }, () => name);
+    };
+    await k.run(k.ctx, [
+      ...modules({ apply(ctx: any) {
+        shortcuts = ctx.shortcuts;
+        register(ctx, "ok");
+        ctx.slots.register({ name: "conversation.approval.detail" }, (value: any) => { props = value; return null; });
+      } }),
+      ...modules({ apply(ctx: any) { register(ctx, "failed"); throw new Error("failed"); } }),
+    ]);
+    k.key("keydown", "KeyJ");
+    k.key("keydown", "KeyK");
+    k.calls.find(([kind]) => kind === "slot")![1].render({ container: {} });
+    assert.deepEqual(keys, ["ok"]);
+    assert.equal(shortcuts.catalog.getSnapshot()[0].label, "ok");
+    assert.deepEqual(renderTree(props.renderFactorySlot("card", {})), ["ok"]);
+    assert.equal(k.failures.length, 1);
+  });
+
+  it("同名 remote 方法被覆盖时，回滚新模块不会重新挂载已经撤销的旧方法", async () => {
+    const k = await runtime();
+    const descriptor = { namespace: "demo", method: "watch", mode: "stream" };
+    let revoke!: () => Promise<void>;
+    let first: any;
+    await k.run(k.ctx, [
+      ...modules({ async apply(ctx: any) {
+        first = ctx;
+        revoke = await ctx.remote.$mount({ descriptors: [descriptor] });
+      } }),
+      ...modules({ async apply(ctx: any) {
+        await ctx.remote.$mount({ descriptors: [descriptor] });
+        await revoke();
+        throw new Error("failed");
+      } }),
+    ]);
+    assert.equal(k.failures.length, 1);
+    assert.equal(first.get("remote.demo"), undefined);
+  });
+
+  it("初始化中卸载拓展时等待迟到的清理，正常注册的多项清理也传回异步结果", async () => {
+    const k = await runtime();
+    const host = await extensionHost();
+    const started = deferred<void>();
+    const gate = deferred<void>();
+    const seen: string[] = [];
+    const run = k.run(host.ctx, modules({ apply(ctx: any) {
+      ctx.slots.inject("demo", () => [() => seen.push("first"), async () => { await gate.promise; seen.push("second"); }]);
+      ctx.effect(async () => {
+        started.resolve();
+        await gate.promise;
+        return () => seen.push("late-cleanup");
+      });
+    } }));
+    await started.promise;
+    const disposal = host.ctx.dispose();
+    assert.equal(typeof disposal?.then, "function");
+    assert.deepEqual(seen, ["first"]);
+    gate.resolve();
+    await Promise.all([disposal, run]);
+    assert.deepEqual(seen, ["first", "second", "late-cleanup"]);
+    assert.deepEqual(host.failures, []);
+  });
+
+  it("RPC 提前取消不打开，等待 open / pull 及分批 yield 期间取消只关一次并丢弃迟到数据", async () => {
+    for (const when of ["before", "open", "pull", "yield"]) {
+      const k = await runtime();
+      const controller = new AbortController();
+      const calls: string[] = [];
+      const gate = deferred<void>();
+      const started = deferred<void>();
+      (k.ctx as any).backend = { async call(method: string, params: any) {
+        calls.push(method);
+        if ((method === "rpcOpen" && when === "open") || (method === "rpcPull" && when === "pull")) {
+          started.resolve();
+          await gate.promise;
+        }
+        if (method === "rpcOpen") return { ok: true, id: "stream" };
+        assert.equal(params.id, "stream");
+        if (method === "rpcPull") return { items: [1, 2], done: true };
+        return { ok: true };
+      } };
+      let stream: any;
+      await k.run(k.ctx, modules({ apply(ctx: any) {
+        stream = ctx.connection.rpc.open("/api", "demo", {}, controller.signal);
+      } }));
+      if (when === "before") controller.abort();
+      const first = stream.next();
+      if (when === "open" || when === "pull") await started.promise;
+      if (when === "yield") assert.deepEqual(await first, { value: 1, done: false });
+      controller.abort();
+      gate.resolve();
+      assert.deepEqual(await (when === "yield" ? stream.next() : first), { value: undefined, done: true });
+      await new Promise((resolve) => setImmediate(resolve));
+      const expected = when === "before" ? [] : when === "open" ? ["rpcOpen", "rpcClose"] : ["rpcOpen", "rpcPull", "rpcClose"];
+      assert.deepEqual(calls, expected, when);
+      assert.deepEqual(k.failures, []);
+    }
+  });
+
+  it("真实拓展在 rpcOpen 期间卸载，等待迟到的 id 对应的 rpcClose 完成才停止后台", async () => {
+    const k = await runtime();
+    const opened = deferred<void>();
+    const closed = deferred<void>();
+    const closing = deferred<void>();
+    const calls: string[] = [];
+    const host = await extensionHost(async (path, payload) => {
+      if (path === "/extensions/backend/stop") calls.push("stop");
+      if (path !== "/extensions/backend/call") return {};
+      calls.push(payload.method);
+      if (payload.method === "rpcOpen") {
+        await opened.promise;
+        return { result: { ok: true, id: "late" } };
+      }
+      if (payload.method === "rpcClose") {
+        closing.resolve();
+        assert.equal(payload.params.id, "late");
+        await closed.promise;
+      }
+      return { result: { ok: true } };
+    });
+    let stream: any;
+    await k.run(host.ctx, modules({ apply(ctx: any) { stream = ctx.connection.rpc.open("/api", "watch"); } }));
+    const first = stream.next();
+    const disposal = host.ctx.dispose();
+    assert.deepEqual(calls, ["rpcOpen"]);
+    opened.resolve();
+    await closing.promise;
+    assert.deepEqual(calls, ["rpcOpen", "rpcClose"]);
+    closed.resolve();
+    await disposal;
+    assert.equal((await first).done, true);
+    assert.deepEqual(calls, ["rpcOpen", "rpcClose", "stop"]);
+    assert.deepEqual(host.failures, []);
+  });
+
+  it("remote 流句柄在等待下行时取消，停止上行并丢弃迟到的批次", async () => {
+    const k = await runtime();
+    const started = deferred<void>();
+    const gate = deferred<void>();
+    const calls: string[] = [];
+    (k.ctx as any).backend = { async call(method: string) {
+      calls.push(method);
+      if (method === "rpcOpen") return { ok: true, id: "stream" };
+      if (method === "rpcPull") {
+        started.resolve();
+        await gate.promise;
+        return { items: ["late"], done: true };
+      }
+      return { ok: true };
+    } };
+    let handle: any;
+    await k.run(k.ctx, modules({ async apply(ctx: any) {
+      await ctx.remote.$mount({ descriptors: [{ namespace: "demo", method: "watch", mode: "stream", uplink: true }] });
+      handle = ctx.remote.demo.watch();
+    } }));
+    const first = handle[Symbol.asyncIterator]().next();
+    await started.promise;
+    handle.dispose();
+    handle.dispose();
+    handle.send("late");
+    gate.resolve();
+    assert.equal((await first).done, true);
+    assert.deepEqual(calls, ["rpcOpen", "rpcPull", "rpcClose"]);
+    assert.deepEqual(k.failures, []);
+  });
+
+  it("当前会话在恢复订阅时立即同步，轮询只通知变化，返回首页时清空", async () => {
+    const k = await runtime();
+    let selection: any;
+    await k.run(k.ctx, modules({ apply(ctx: any) { selection = ctx.uiWorkspace.selection; } }));
+    const seen: unknown[] = [];
+    const subscribe = () => selection.subscribe(() => seen.push(selection.getSnapshot().sessionId));
+    const first = subscribe();
+    assert.deepEqual(seen, []);
+    assert.equal(k.intervals.size, 1);
+    first();
+    assert.equal(k.intervals.size, 0);
+    k.view.sessionId = "s-2";
+    const second = subscribe();
+    assert.deepEqual(selection.getSnapshot(), { sessionId: "s-2" });
+    assert.deepEqual(seen, ["s-2"]);
+    k.intervals.forEach((tick) => tick());
+    k.view.sessionId = "";
+    k.intervals.forEach((tick) => tick());
+    assert.deepEqual(seen, ["s-2", undefined]);
+    second();
+    assert.equal(k.intervals.size, 0);
+  });
+
+  it("消息流式重画、虚拟化移除、重新挂载与注销逐个卸载 React root，同批移动保留", async () => {
+    const k = await runtime();
+    const host = await extensionHost();
+    host.message.attached = true;
+    await k.run(host.ctx, modules({ apply(ctx: any) {
+      ctx.slots.register({ name: "conversation.chat.assistant-actions" }, () => null);
+    } }));
+    for (const text of ["AB", "ABC", "ABC"]) {
+      host.info.text = text;
+      host.refresh();
+    }
+    host.prune();
+    await Promise.resolve();
+    assert.deepEqual(k.roots, [1, 1, 0]);
+    host.message.attached = false;
+    host.prune();
+    host.prune();
+    await Promise.resolve();
+    assert.deepEqual(k.roots, [1, 1, 1]);
+    host.message.attached = true;
+    host.refresh();
+    host.info.conversationId = "other";
+    host.refresh();
+    await host.ctx.dispose();
+    assert.deepEqual(k.roots, [1, 1, 1, 1, 1]);
+    assert.deepEqual(host.failures, []);
+  });
+
+  it("独立页面切换、关闭与注销各卸载一次，保留 onCleanup 及 render 内同步关闭", async () => {
+    const k = await runtime();
+    const host = await extensionHost();
+    await k.run(host.ctx, modules({ apply(ctx: any) {
+      ctx.slots.register({ name: "sidebar.panellist" }, () => null);
+    } }));
+    let cleaned = 0;
+    const page = host.registry.pages.values().next().value;
+    page.onCleanup = () => cleaned++;
+    host.open();
+    host.open();
+    host.close();
+    host.close();
+    const render = page.render;
+    page.render = (props: any) => { props.close(); return render(props); };
+    host.open();
+    page.render = render;
+    host.open();
+    await host.ctx.dispose();
+    assert.equal(cleaned, 4);
+    host.close();
+    assert.equal(cleaned, 4);
+    assert.deepEqual(k.roots, [1, 1, 1, 1]);
+    assert.deepEqual(host.failures, []);
+  });
+
   it("可选依赖缺了照样加载，必需依赖缺了不加载；配置交给 apply，全部 apply 后发 ready", async () => {
     const k = await runtime();
     const seen: string[] = [];

@@ -1,6 +1,7 @@
 //! 小鲸鱼的全机用量索引。只解析本地 rollout 的用量与轮次元数据；费用仅按用户价格估算。
 
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, NaiveDate};
+use crate::rollout::{self, RolloutOwner};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -394,6 +395,7 @@ struct DirectoryCursor {
 }
 struct HistoryIndex {
     files: BTreeMap<PathBuf, FileIndex>,
+    owners: HashMap<PathBuf, RolloutOwner>,
     discovery: Vec<DirectoryCursor>,
     discovering: bool,
     roots: Vec<PathBuf>,
@@ -407,6 +409,7 @@ impl HistoryIndex {
     fn new() -> Self {
         Self {
             files: BTreeMap::new(),
+            owners: HashMap::new(),
             discovery: Vec::new(),
             discovering: false,
             roots: Vec::new(),
@@ -419,11 +422,11 @@ impl HistoryIndex {
         }
     }
     fn update(&mut self, home: &Path) {
-        if !self.discovering
+        let refresh_files = !self.discovering
             && self
                 .last_scan
-                .is_none_or(|last| last.elapsed() >= Duration::from_secs(10))
-        {
+                .is_none_or(|last| last.elapsed() >= Duration::from_secs(10));
+        if refresh_files {
             self.roots = ["sessions", "archived_sessions"]
                 .into_iter()
                 .filter_map(|p| fs::canonicalize(home.join(p)).ok())
@@ -441,6 +444,18 @@ impl HistoryIndex {
             self.discovering = true;
             self.discovery_errors = false;
             self.last_scan = Some(Instant::now());
+        }
+        // 续接文件可早于主表登记出现。补查归属时保留已有目录扫描进度。
+        if refresh_files || self.files.values().any(|file| !file.verified && file.session.is_some()) {
+            match rollout::recorded_owners(home) {
+                Ok(owners) => {
+                    self.owners = owners;
+                }
+                Err(_) => {
+                    self.owners.clear();
+                    self.discovery_errors = true;
+                }
+            }
         }
         for _ in 0..DISCOVERY_BUDGET {
             let Some(cursor) = self.discovery.last_mut() else {
@@ -469,7 +484,7 @@ impl HistoryIndex {
                 } else {
                     self.discovery_errors = true;
                 }
-            } else if kind.is_file() && entry.path().extension().is_some_and(|ext| ext == "jsonl") {
+            } else if kind.is_file() && rollout::is_rollout(&entry.path()) {
                 let Ok(path) = fs::canonicalize(entry.path()) else {
                     continue;
                 };
@@ -477,7 +492,10 @@ impl HistoryIndex {
                     continue;
                 }
                 if !self.files.contains_key(&path) {
-                    if rollout_id(&path).is_none() {
+                    if rollout_id(&path).is_none()
+                        && !self.owners.contains_key(&path)
+                        && !entry.file_name().to_string_lossy().starts_with("rollout-")
+                    {
                         continue;
                     }
                     if self.files.len() >= MAX_FILES {
@@ -499,7 +517,8 @@ impl HistoryIndex {
         for step in 0..paths.len() {
             let position = (start + step) % paths.len();
             let file = self.files.get_mut(&paths[position]).unwrap();
-            let allowed = budget.min(FILE_READ_BUDGET);
+            let compressed = rollout::compressed(&paths[position]);
+            let allowed = if compressed { budget } else { budget.min(FILE_READ_BUDGET) };
             let valid = fs::canonicalize(&paths[position]).ok().is_some_and(|path| {
                 path == paths[position] && self.roots.iter().any(|root| path.starts_with(root))
             }) && fs::symlink_metadata(&paths[position])
@@ -509,9 +528,25 @@ impl HistoryIndex {
                 file.unreadable = true;
                 continue;
             }
-            match file.read(&paths[position], allowed) {
+            let expected_id = match self.owners.get(&paths[position]) {
+                Some(RolloutOwner::Known(id)) => crate::whale_usage::normalize_session_id(id),
+                Some(RolloutOwner::Ambiguous) => None,
+                _ => rollout_id(&paths[position]),
+            };
+            if file.expected_id != expected_id {
+                *file = FileIndex::new();
+            }
+            match file.read(&paths[position], allowed, expected_id) {
                 Ok(consumed) => budget = budget.saturating_sub(consumed),
-                Err(_) => file.unreadable = true,
+                Err(_) => {
+                    file.unreadable = true;
+                    file.decoder = None;
+                }
+            }
+            // 只保留一个跨查询的解压器，下一次从尚未读完的分片继续。
+            if file.decoder.is_some() {
+                self.next_file = position;
+                break;
             }
             self.next_file = (position + 1) % paths.len();
             if budget == 0 {
@@ -538,10 +573,15 @@ impl HistoryIndex {
         }
     }
     fn response(&self, query: &Query, today: NaiveDate, now: i64) -> Value {
-        let mut effective: BTreeMap<&str, &FileIndex> = BTreeMap::new();
-        for file in self.files.values().filter(|f| f.verified) {
-            let id = file.session.as_deref().unwrap();
-            if effective.get(id).is_none_or(|old| {
+        // 原件与归档副本按物理分片去重，同一会话的不同续接段都参与轮次汇总。
+        let mut effective = BTreeMap::<String, &FileIndex>::new();
+        for (path, file) in self.files.iter().filter(|(_, f)| f.verified) {
+            // 老文件名可能没有 UUID。只有主表也登记了该逻辑会话，才会通过 verified。
+            let id = rollout_id(path).unwrap_or_else(|| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                format!("{}:{}", file.session.as_deref().unwrap_or(""), name.trim_end_matches(".zst"))
+            });
+            if effective.get(&id).is_none_or(|old| {
                 file.modified > old.modified
                     || file.modified == old.modified && file.offset > old.offset
             }) {
@@ -881,6 +921,8 @@ struct FileIndex {
     archived_days: BTreeMap<(NaiveDate, String), Archived>,
     undated_archived: usize,
     offset: u64,
+    compressed_bytes: Option<u64>,
+    decoder: Option<zstd::stream::read::Decoder<'static, std::io::BufReader<File>>>,
     pending: Vec<u8>,
     skipping: bool,
     identity: Option<(u64, u64)>,
@@ -908,6 +950,8 @@ impl FileIndex {
             archived_days: BTreeMap::new(),
             undated_archived: 0,
             offset: 0,
+            compressed_bytes: None,
+            decoder: None,
             pending: Vec::new(),
             skipping: false,
             identity: None,
@@ -922,7 +966,7 @@ impl FileIndex {
             plan_type: None,
         }
     }
-    fn read(&mut self, path: &Path, budget: u64) -> std::io::Result<u64> {
+    fn read(&mut self, path: &Path, budget: u64, expected_id: Option<String>) -> std::io::Result<u64> {
         let before = fs::symlink_metadata(path)?;
         if !before.file_type().is_file() || fs::canonicalize(path)? != path {
             return Err(std::io::Error::new(
@@ -941,24 +985,42 @@ impl FileIndex {
         let identity = file_identity(&meta);
         let created = meta.created().ok();
         let modified = meta.modified().ok();
-        if meta.len() < self.offset
+        let compressed = rollout::compressed(path);
+        let content_changed = if compressed {
+            self.compressed_bytes != Some(meta.len()) || self.modified != modified || self.unreadable
+        } else {
+            meta.len() < self.offset || meta.len() == self.offset && self.modified != modified
+        };
+        if content_changed
             || self.offset > 0
-                && (self.identity != identity
-                    || self.created != created
-                    || meta.len() == self.offset && self.modified != modified)
+                && (self.identity != identity || self.created != created)
         {
             *self = Self::new();
         }
-        self.expected_id = rollout_id(path);
+        self.expected_id = expected_id;
         self.identity = identity;
         self.created = created;
         self.modified = modified;
         self.unreadable = false;
-        file.seek(SeekFrom::Start(self.offset))?;
         let mut bytes = Vec::new();
-        file.take(budget).read_to_end(&mut bytes)?;
+        if compressed {
+            self.compressed_bytes = Some(meta.len());
+            if self.catching_up {
+                if self.decoder.is_none() {
+                    self.decoder = Some(zstd::stream::read::Decoder::new(file)?);
+                }
+                self.decoder.as_mut().unwrap().take(budget).read_to_end(&mut bytes)?;
+                self.catching_up = bytes.len() as u64 == budget;
+                if !self.catching_up {
+                    self.decoder = None;
+                }
+            }
+        } else {
+            file.seek(SeekFrom::Start(self.offset))?;
+            file.take(budget).read_to_end(&mut bytes)?;
+            self.catching_up = self.offset + (bytes.len() as u64) < meta.len();
+        }
         self.offset += bytes.len() as u64;
-        self.catching_up = self.offset < meta.len();
         for part in bytes.split_inclusive(|b| *b == b'\n') {
             if !self.skipping {
                 if self.pending.len() + part.len() <= MAX_LINE {
@@ -977,6 +1039,13 @@ impl FileIndex {
                 self.pending.clear();
                 self.skipping = false;
             }
+        }
+        // 压缩流到达完整帧末尾后，最后一条 JSON 不一定带换行。
+        if compressed && !self.catching_up && !self.pending.is_empty()
+            && serde_json::from_slice::<Value>(&self.pending).is_ok()
+        {
+            let line = std::mem::take(&mut self.pending);
+            self.accept(&line);
         }
         // 追平前不按年龄归档：同一历史轮次可能跨越两次读取预算。
         if !self.catching_up {
@@ -1021,9 +1090,7 @@ impl FileIndex {
         let payload = &event["payload"];
         if kind == "session_meta" {
             if self.session.is_none() {
-                self.session = payload["id"]
-                    .as_str()
-                    .or_else(|| payload["session_id"].as_str())
+                self.session = rollout::session_meta_id(&event)
                     .and_then(crate::whale_usage::normalize_session_id);
                 self.verified = self.session.is_some() && self.session == self.expected_id;
             }
@@ -1219,9 +1286,7 @@ fn record_timestamp(record: &Record) -> Option<i64> {
         .map(|t| t.timestamp_millis())
 }
 fn rollout_id(path: &Path) -> Option<String> {
-    let stem = path.file_stem()?.to_str()?;
-    let id = stem.get(stem.len().checked_sub(36)?..)?;
-    crate::whale_usage::normalize_session_id(id)
+    Some(rollout::physical_id(path)?.to_string())
 }
 fn parse_limits(value: &Value, observed: Option<i64>) -> Vec<Value> {
     ["primary", "secondary"]
@@ -1308,6 +1373,42 @@ mod tests {
             now.to_rfc3339(),
             (now - ChronoDuration::days(2)).to_rfc3339(),
         )
+    }
+
+    #[test]
+    fn compressed_and_registered_continuations_count_each_physical_segment_once() {
+        for (compressed, fragment) in [(false, B), (true, B), (true, "legacy-segment")] {
+            let f = Fixture::new();
+            let (now, _) = times();
+            let initial = f.write(
+                A,
+                &[context(&now, "model", "turn"), tokens(&now, 100, 0, 20)],
+            );
+            let mut current = initial.with_file_name(format!("rollout-{fragment}.jsonl"));
+            let bytes = fs::read(&initial).unwrap();
+            if compressed {
+                current = current.with_extension("jsonl.zst");
+                let without_newline = bytes.strip_suffix(b"\n").unwrap();
+                fs::write(&current, zstd::encode_all(without_newline, 1).unwrap()).unwrap();
+            } else {
+                fs::write(&current, bytes).unwrap();
+            }
+            fs::remove_file(initial).unwrap();
+            assert_eq!(f.query(json!({}))["status"], "partial");
+            let db = rusqlite::Connection::open(f.temp.path().join("state_5.sqlite")).unwrap();
+            db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT)")
+                .unwrap();
+            db.execute(
+                "INSERT INTO threads VALUES(?1,?2)",
+                [A, current.to_str().unwrap()],
+            )
+            .unwrap();
+            for _ in 0..2 {
+                let report = f.query(json!({}));
+                assert_eq!(report["status"], "ok", "{report}");
+                assert_eq!(report["periods"]["all"]["usage"]["totalTokens"], 120);
+            }
+        }
     }
 
     #[test]
@@ -1443,6 +1544,39 @@ mod tests {
     }
 
     #[test]
+    fn compressed_history_resumes_decoding_across_the_query_budget() {
+        let fixture = Fixture::new();
+        let (now, _) = times();
+        let path = fixture.write(A, &[]);
+        let compressed = path.with_extension("jsonl.zst");
+        let mut encoder =
+            zstd::stream::write::Encoder::new(fs::File::create(&compressed).unwrap(), 1).unwrap();
+        encoder.write_all(&fs::read(&path).unwrap()).unwrap();
+        let noise = json!({"type":"ignored","payload":{"content":"x".repeat(16384)}}).to_string();
+        for _ in 0..=READ_BUDGET / noise.len() as u64 {
+            writeln!(encoder, "{noise}").unwrap();
+        }
+        writeln!(encoder, "{}", context(&now, "model", "turn")).unwrap();
+        writeln!(encoder, "{}", tokens(&now, 100, 0, 20)).unwrap();
+        encoder.finish().unwrap();
+        fs::remove_file(path).unwrap();
+        let home = fs::canonicalize(fixture.temp.path()).unwrap();
+        let mut index = HistoryIndex::new();
+        let query = Query::parse(&json!({}), Local::now().date_naive()).unwrap();
+        let mut read = || {
+            index.update(&home);
+            let now = Local::now();
+            index.response(&query, now.date_naive(), now.timestamp_millis())
+        };
+        assert_eq!(read()["status"], "partial");
+        for _ in 0..2 {
+            let report = read();
+            assert_eq!(report["status"], "ok");
+            assert_eq!(report["periods"]["all"]["usage"]["totalTokens"], 120);
+        }
+    }
+
+    #[test]
     fn file_budget_resumes_without_reporting_large_log_as_zero() {
         let f = Fixture::new();
         let (now, _) = times();
@@ -1548,6 +1682,10 @@ mod tests {
         let archive = f.temp.path().join("archived_sessions");
         fs::create_dir_all(&archive).unwrap();
         fs::copy(&path, archive.join(path.file_name().unwrap())).unwrap();
+        fs::write(
+            archive.join(path.file_name().unwrap()).with_extension("jsonl.zst"),
+            zstd::encode_all(fs::File::open(&path).unwrap(), 1).unwrap(),
+        ).unwrap();
         let r = f.query(json!({"turnId":"turn-2","sessionId":A}));
         assert_eq!(r["periods"]["all"]["usage"]["totalTokens"], 170);
         assert_eq!(r["pagination"]["total"], 1);

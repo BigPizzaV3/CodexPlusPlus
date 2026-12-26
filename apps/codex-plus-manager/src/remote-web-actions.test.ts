@@ -121,7 +121,7 @@ test("全文搜索与归档条件随游标翻页，保留仅正文命中的结�
   const paths: string[] = [];
   const state = { threads: [], query: "路径 & +", archived: true };
   const load = new Function("state", "api", "renderThreads", `
-    let searchTimer, changeRequest, changeTimer = 1, listRequest, nextCursor, paged, refreshPending;
+    let searchTimer, changeRequest, changeTimer = 1, listRequest, nextCursor, loadedPages = 1, refreshPending;
     const listActive = () => true;
     ${section("async function loadThreads(", "const isRunning =")}
     return loadThreads;
@@ -135,6 +135,54 @@ test("全文搜索与归档条件随游标翻页，保留仅正文命中的结�
   assert.deepEqual(state.threads, [{ id: "one", snippet: "正文" }, { id: "two" }]);
   assert.deepEqual(paths.map(path => Object.fromEntries(new URL(path, "http://localhost").searchParams)), [
     { query: state.query, archived: "true" }, { query: state.query, archived: "true", cursor: "x+/" },
+  ]);
+});
+
+test("会话列表根据新游标刷新已加载页，完整首页清除旧记录和分页状态", async () => {
+  const state = { threads: [] as { id: string }[], recentThreads: [], query: "", archived: false };
+  const responses = [
+    { threads: [{ id: "a" }], nextCursor: "second" },
+    { threads: [{ id: "b" }], nextCursor: "old-third" },
+    { threads: [{ id: "partial" }], nextCursor: "failed-second" },
+    new Error("offline"),
+    { threads: [{ id: "a", title: "changed" }], nextCursor: "new-second" },
+    { threads: [{ id: "c" }], nextCursor: "new-third" },
+    { threads: [{ id: "a" }], nextCursor: null },
+    { threads: [{ id: "d" }], nextCursor: "more" },
+  ];
+  const paths: string[] = [];
+  const errors: string[] = [];
+  const list = new Function("state", "api", "renderThreads", "toast", `
+    let searchTimer, changeRequest, changeTimer = 1, listRequest, nextCursor, loadedPages = 1, refreshPending;
+    const listActive = () => true;
+    ${section("async function loadThreads(", "const isRunning =")}
+    return { loadThreads, cursor: () => nextCursor };
+  `)(state, async (_: string, path: string) => {
+    paths.push(path);
+    const page = responses.shift();
+    if (page instanceof Error) throw page;
+    return page;
+  }, noop, (message: string) => errors.push(message));
+  await list.loadThreads();
+  await list.loadThreads(true);
+  assert.deepEqual(state.threads, [{ id: "a" }, { id: "b" }]);
+  await list.loadThreads();
+  assert.deepEqual(errors, ["读取会话失败：offline"]);
+  assert.deepEqual(state.threads, [{ id: "a" }, { id: "b" }], "刷新中断时保留完整的旧列表");
+  assert.equal(list.cursor(), "old-third");
+  await list.loadThreads();
+  assert.deepEqual(state.threads, [{ id: "a", title: "changed" }, { id: "c" }]);
+  assert.equal(list.cursor(), "new-third");
+  await list.loadThreads();
+  assert.deepEqual(state.threads, [{ id: "a" }]);
+  assert.deepEqual(state.recentThreads, state.threads);
+  assert.equal(list.cursor(), null);
+  await list.loadThreads();
+  assert.deepEqual(state.threads, [{ id: "d" }]);
+  assert.equal(list.cursor(), "more");
+  assert.deepEqual(paths, [
+    "/threads", "/threads?cursor=second", "/threads", "/threads?cursor=failed-second",
+    "/threads", "/threads?cursor=new-second", "/threads", "/threads",
   ]);
 });
 
@@ -503,6 +551,152 @@ test("移动端换源后重新订阅当前会话，关闭的连接不能再触�
   assert.equal(state.socket, null);
 });
 
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+function draftFixture(inputId: "input" | "mInput") {
+  const state = { current: null as string | null, draftCwd: "/project" };
+  const inputs = { input: { value: "" }, mInput: { value: "" } };
+  const posts: { path: string; body: unknown }[] = [];
+  const revoked: string[] = [], errors: string[] = [];
+  const hooks = { upload: async () => {}, post: async () => {}, refresh: async () => {} };
+  const api = async (_method: string, path: string, body: unknown) => {
+    posts.push({ path, body });
+    await hooks.post();
+    return { threadId: "created" };
+  };
+  const upload = async (file: { name: string }) => {
+    await hooks.upload();
+    return { name: file.name, path: "/files/" + file.name, kind: "image" };
+  };
+  const urls = {
+    createObjectURL: (file: { name: string }) => "preview:" + file.name,
+    revokeObjectURL: (url: string) => revoked.push(url),
+  };
+  const actions = new Function("state", "$", "api", "upload", "loadThreads", "toast", "URL", "noop", `
+    const m = { onDraft: noop }, autosize = noop, renderAttach = noop, connectSocket = noop;
+    const holdOfflineSend = noop, cancelOfflineSend = noop, shrinkImage = async file => file;
+    ${section("const savedDrafts =", "/** 新聊天：和 Codex 桌面")}
+    ${section("async function addPending(", "function renderAttach()")}
+    ${section("async function sendMessage(", "async function interrupt()")}
+    function selectThread(id) { switchConversation(id); }
+    return { switchConversation, editDraft, addPending, sendMessage, files: () => activeDraft.pending.map(file => file.name) };
+  `)(state, (id: keyof typeof inputs) => inputs[id], api, upload, () => hooks.refresh(),
+    (text: string) => errors.push(text), urls, noop);
+  const input = inputs[inputId];
+  return {
+    state, posts, input, revoked, errors, hooks,
+    select: actions.switchConversation, files: actions.files,
+    edit(text: string) { input.value = text; actions.editDraft(input); },
+    add: (name: string) => actions.addPending({ name, type: "image/png" }),
+    send: () => actions.sendMessage(inputId),
+  };
+}
+
+test("桌面与聊天样式按会话隔离草稿、上传任务和迟到的发送回执", async () => {
+  for (const inputId of ["input", "mInput"] as const) {
+    const f = draftFixture(inputId);
+    f.select("a");
+    f.edit("草稿 A");
+    await f.add("a.png");
+    const upload = deferred();
+    f.hooks.upload = () => upload.promise;
+    const slow = f.add("slow.png");
+    f.select("b");
+    assert.equal(f.input.value, "");
+    assert.deepEqual(f.files(), []);
+    f.edit("发送 B");
+    await f.send();
+    assert.deepEqual(f.posts, [{ path: "/threads/b/messages", body: { text: "发送 B", attachments: [] } }]);
+    upload.resolve();
+    await slow;
+    assert.deepEqual(f.files(), []);
+    f.select("a");
+    assert.equal(f.input.value, "草稿 A");
+    assert.deepEqual(f.files(), ["a.png", "slow.png"]);
+    const response = deferred();
+    f.hooks.post = () => response.promise;
+    const sending = f.send();
+    f.edit("修改后再改回");
+    f.edit("草稿 A");
+    await f.add("next.png");
+    f.select("b");
+    f.edit("草稿 B");
+    response.resolve();
+    await sending;
+    assert.equal(f.input.value, "草稿 B");
+    assert.deepEqual(f.revoked, ["preview:a.png", "preview:slow.png"]);
+    f.select("a");
+    assert.equal(f.input.value, "草稿 A", "同文重写也是新版本");
+    assert.deepEqual(f.files(), ["next.png"]);
+    assert.deepEqual(f.errors, []);
+  }
+});
+
+test("同一会话发送成功只移除提交时的附件，失败保留待重试草稿", async () => {
+  const f = draftFixture("mInput");
+  f.select("a");
+  f.edit("发送");
+  await f.add("first.png");
+  const response = deferred();
+  f.hooks.post = () => response.promise;
+  const sending = f.send();
+  await f.add("next.png");
+  response.resolve();
+  await sending;
+  assert.equal(f.input.value, "");
+  assert.deepEqual(f.files(), ["next.png"]);
+  assert.deepEqual(f.revoked, ["preview:first.png"]);
+  f.hooks.post = async () => { throw Error("失败"); };
+  f.edit("重试");
+  await f.send();
+  assert.equal(f.input.value, "重试");
+  assert.deepEqual(f.files(), ["next.png"]);
+  assert.deepEqual(f.errors, ["失败"]);
+});
+
+test("新聊天的两步发送绑定原项目，创建和列表刷新中的导航、编辑优先", async () => {
+  const f = draftFixture("input");
+  f.edit("第一句");
+  await f.add("start.png");
+  f.select(null, "/other");
+  assert.deepEqual(f.files(), []);
+  f.select(null, "/project");
+  const response = deferred();
+  f.hooks.post = () => response.promise;
+  const creating = f.send();
+  f.select("a");
+  f.edit("下一段");
+  await f.add("a.png");
+  response.resolve();
+  await creating;
+  assert.deepEqual(f.posts, [
+    { path: "/threads", body: { cwd: "/project", text: undefined } },
+    { path: "/threads/created/messages", body: { text: "第一句", attachments: [
+      { path: "/files/start.png", name: "start.png", kind: "image" },
+    ] } },
+  ]);
+  assert.equal(f.state.current, "a");
+  assert.equal(f.input.value, "下一段");
+  assert.deepEqual(f.files(), ["a.png"]);
+  f.select(null);
+  assert.equal(f.input.value, "");
+  assert.deepEqual(f.files(), []);
+  f.edit("再建会话");
+  f.hooks.refresh = async () => { f.edit("刷新时在写"); };
+  await f.send();
+  assert.equal(f.state.current, null);
+  assert.equal(f.input.value, "刷新时在写");
+  f.hooks.refresh = async () => {};
+  await f.send();
+  assert.equal(f.state.current, "created");
+  assert.equal(f.input.value, "");
+  assert.deepEqual(f.errors, []);
+});
+
 function offlineFixture() {
   const me = { kind: "device", id: "paired-device", role: "message" };
   const state = { current: "original", me, busy: false, currentArchived: false };
@@ -555,8 +749,9 @@ test("两种会话视图仅在确认后暂存一条纯文字，前台联网并�
     await f.flush();
     assert.deepEqual(f.calls, ["GET /me", "POST original"]);
   }
-  assert.match(script, /holdOfflineSend\("input", text, pending, send\)/);
-  assert.match(script, /holdOfflineSend\("mInput", text, ui.pending, send\)/);
+  assert.match(script, /return sendMessage\("input"\)/);
+  assert.match(script, /return sendMessage\("mInput"\)/);
+  assert.match(script, /holdOfflineSend\(inputId, text, draft.pending, \(\) => sendMessage\(inputId\)\)/);
   assert.match(script, /function onWake\(\) \{[\s\S]*?void flushOfflineSend\(\)/);
 });
 

@@ -2228,33 +2228,21 @@ fn classify_member_quota(
     let mut has_non_subscription = false;
     let mut has_stop = false;
     let mut has_next_permitted = false;
-    for (relay, _) in relays {
-        let mut relay_permitted = false;
-        let mut last_action = None;
-        for view in relay.credential_views() {
-            match crate::gateway::quota::dispatch_decision(gateway, &view) {
-                Ok(()) => {
-                    relay_permitted = true;
-                    if !crate::official_login::member_uses_official_login_transport(&view) {
-                        has_non_subscription = true;
-                    }
-                    break;
-                }
-                Err(blocked) => {
-                    last_action = Some(blocked.action);
-                }
+    for (relay, model) in relays {
+        let mut gate = crate::gateway::quota::DispatchGate::default();
+        match gate.check_member_for(gateway, relay, model, RequestPurpose::General, Instant::now()) {
+            Ok(keys) if !keys.is_empty() => {
+                has_available = true;
+                has_non_subscription |= !crate::official_login::member_uses_official_login_transport(relay);
             }
-        }
-        if relay_permitted {
-            has_available = true;
-        } else if let Some(action) = last_action {
-            match action {
+            Ok(_) => {}
+            Err(error) => match error.action {
                 crate::gateway::store::SubscriptionLimitAction::Stop => has_stop = true,
                 crate::gateway::store::SubscriptionLimitAction::NextPermitted => {
                     has_next_permitted = true;
                 }
                 crate::gateway::store::SubscriptionLimitAction::ApiFallback => {}
-            }
+            },
         }
     }
     if has_available {
@@ -2558,12 +2546,19 @@ fn sort_by_quota(relays: &mut [(RelayProfile, String)]) {
     });
 }
 
+#[derive(Default)]
+struct PermittedMember {
+    relay: RelayProfile,
+    model: String,
+    keys: key_pool::KeyOrder,
+}
+
 /// 在原顺序通过 DispatchGate 后，只交换放行的官方订阅。单个订阅沿用组原有的固定和顶替规则。
-fn sort_subscription_slots(gateway: &GatewaySettings, permitted: &mut [(RelayProfile, String)]) -> bool {
+fn sort_subscription_slots(gateway: &GatewaySettings, permitted: &mut [PermittedMember]) -> bool {
     let slots: Vec<_> = permitted
         .iter()
         .enumerate()
-        .filter(|(_, (relay, _))| crate::official_login::member_uses_official_login_transport(relay))
+        .filter(|(_, member)| crate::official_login::member_uses_official_login_transport(&member.relay))
         .map(|(index, _)| index)
         .collect();
     if slots.len() < 2 {
@@ -2573,7 +2568,7 @@ fn sort_subscription_slots(gateway: &GatewaySettings, permitted: &mut [(RelayPro
         .iter()
         .map(|&index| std::mem::take(&mut permitted[index]))
         .collect();
-    subscriptions.sort_by_cached_key(|(relay, _)| best_reset_priority_rank(gateway, relay));
+    subscriptions.sort_by_cached_key(|member| best_reset_priority_rank(gateway, &member.keys));
     for (index, subscription) in slots.into_iter().zip(subscriptions) {
         permitted[index] = subscription;
     }
@@ -3032,10 +3027,10 @@ fn sticky_ttl(sticky: GroupSticky) -> Option<Duration> {
 }
 
 /// 把会话上次回答的上游挪到最前面；它已经不在候选里（被移出组、关掉）就不动。
-fn prefer_remembered(relays: &mut Vec<(RelayProfile, String)>, remembered: &(String, String)) {
+fn prefer_remembered(relays: &mut Vec<PermittedMember>, remembered: &(String, String)) {
     if let Some(index) = relays
         .iter()
-        .position(|(relay, model)| relay.id == remembered.0 && *model == remembered.1)
+        .position(|member| member.relay.id == remembered.0 && member.model == remembered.1)
     {
         let item = relays.remove(index);
         relays.insert(0, item);
@@ -3258,7 +3253,7 @@ fn resolve_plan_with(
         RequestPurpose::General
     };
     let memory_stage = GatewayMemoryStage::from_model(requested_model);
-    let (model, mapped_to_default, group, group_id, image_group, mut sticky_ttl, mut relays) =
+    let (model, mapped_to_default, group, group_id, image_group, mut sticky_ttl, relays) =
         if is_claude_review(agent, requested_model) {
             let (name, _) = crate::model_suffix::parse_model_suffix(binding.claude_auto_mode_model.trim());
             let (target, group, relays) = expand_strict_target(
@@ -3429,30 +3424,15 @@ fn resolve_plan_with(
     };
     let mut recalled_fallback = false;
     let mut recalled_pair: Option<(String, String)> = None;
-    if !check_reset_order
-        && let Some(answer) = remembered(sticky_ttl)
-        && !should_yield_quota_fallback(&answer)
-    {
-        recalled_fallback = answer.fallback.is_fallback();
-        let pair = (answer.relay, answer.model);
-        prefer_remembered(&mut relays, &pair);
-        recalled_pair = Some(pair);
-    }
+    // 先按本轮组成员原顺序划定允许范围，任何会话固定都只能在范围内调整先后。
     let mut gate = crate::gateway::quota::DispatchGate::default();
     let mut permitted = Vec::new();
     let mut blocked = None;
     let mut skipped_log: Vec<serde_json::Value> = Vec::new();
     for (relay, model) in relays {
-        // 一家登录了多个账号时逐个账号查：任一账号放行，这家就留下，到发请求时再按账号逐个把关。
-        let mut verdict = Ok(());
-        for view in relay.credential_views() {
-            verdict = gate.check_for(gateway, &view, purpose);
-            if verdict.is_ok() {
-                break;
-            }
-        }
-        match verdict {
-            Ok(()) => permitted.push((relay, model)),
+        match gate.check_member_for(gateway, &relay, &model, purpose, now) {
+            Ok(keys) if !keys.is_empty() => permitted.push(PermittedMember { relay, model, keys }),
+            Ok(_) => continue,
             Err(error) => {
                 if advance && skipped_log.len() < 16 {
                     let retry_after_secs = crate::gateway::quota::quota_for_relay(&relay)
@@ -3488,15 +3468,14 @@ fn resolve_plan_with(
     if reset_priority && sticky_ttl != Some(LONG_SESSION_STICKY_TTL) {
         sticky_ttl = Some(SESSION_STICKY_TTL);
     }
-    if check_reset_order
-        && let Some(answer) = remembered(sticky_ttl)
+    if let Some(answer) = remembered(sticky_ttl)
         && !should_yield_quota_fallback(&answer)
-        && !permitted.iter().any(|(relay, model)| {
+        && !permitted.iter().any(|member| {
             reset_priority
-                && relay.id == answer.relay
-                && *model == answer.model
-                && crate::official_login::member_uses_official_login_transport(relay)
-                && best_reset_priority_rank(gateway, relay) == ResetRank::Limited
+                && member.relay.id == answer.relay
+                && member.model == answer.model
+                && crate::official_login::member_uses_official_login_transport(&member.relay)
+                && best_reset_priority_rank(gateway, &member.keys) == ResetRank::Limited
         })
     {
         recalled_fallback = answer.fallback.is_fallback();
@@ -3525,8 +3504,8 @@ fn resolve_plan_with(
                 "agent": agent.as_str(),
                 "requestedModel": requested_model.trim(),
                 "model": model,
-                "provider": permitted.first().map(|(relay, _)| relay.name.as_str()).unwrap_or_default(),
-                "providerId": permitted.first().map(|(relay, _)| relay.id.as_str()).unwrap_or_default(),
+                "provider": permitted.first().map(|member| member.relay.name.as_str()).unwrap_or_default(),
+                "providerId": permitted.first().map(|member| member.relay.id.as_str()).unwrap_or_default(),
                 "hint": "请求的模型不在共享供应商里（或所在供应商已关闭），已按「未知模型」策略改发到默认模型；可在本地服务的 Agent 接入设置里改成原样转发",
             }),
         );
@@ -3541,7 +3520,7 @@ fn resolve_plan_with(
     let cooldown_off = crate::extension_gateway::builtin_replaced("builtin:key-cooldown");
     let breaker_off = crate::extension_gateway::builtin_replaced("builtin:key-breaker");
     let rate_limit_off = crate::extension_gateway::builtin_replaced("builtin:local-rate-limit");
-    for (relay, upstream_model) in permitted {
+    for PermittedMember { relay, model: upstream_model, keys: mut order } in permitted {
         let provider = gateway.provider(&relay.id);
         let window = provider.and_then(|provider| provider.window_for(&upstream_model));
         let max_output_tokens =
@@ -3551,17 +3530,14 @@ fn resolve_plan_with(
             .filter(|_| !rate_limit_off)
             .map(GatewayProvider::key_limits)
             .unwrap_or_default();
-        // 带上上游模型：只因别的模型被限流而冷却的 Key 照常可用（#3229）。
         let no_credentials = crate::gateway::store::ProviderCredentials::default();
-        let order = key_pool::order_credentials_for(
+        key_pool::sort_available(
+            &mut order.available,
             &relay,
-            &upstream_model,
             provider.map_or(&no_credentials, |provider| &provider.credentials),
             gateway.key_policy.mode,
             conversation.as_deref().filter(|_| purpose == RequestPurpose::General),
-            now,
             advance,
-            purpose,
         );
         if let Some(soonest) = order.soonest {
             cooling = Some(cooling.map_or(soonest, |current| current.min(soonest)));
@@ -3685,6 +3661,7 @@ fn resolve_plan_with(
             cooldown_off,
             breaker_off,
             breaker_probe_at,
+            use_registered_limits: !rate_limit_off,
         },
         candidates,
         cooling,
@@ -4260,13 +4237,15 @@ mod tests {
     /// （池里有家把 codex-auto-review 列进模型表就发给它，否则改写成主模型）。
     #[test]
     fn auto_review_requests_follow_binding_review_model() {
+        // 登录刷新测试会在进程内注册名为 chatgpt 的官方账号，本例用独立的 API 供应商。
+        const REVIEW_PROVIDER: &str = "review-route-chatgpt";
         let mut gateway = gateway("deepseek-v4-pro");
         gateway
             .providers
-            .insert(0, provider("chatgpt", "gpt-5.5\ncodex-auto-review"));
+            .insert(0, provider(REVIEW_PROVIDER, "gpt-5.5\ncodex-auto-review"));
         assert_eq!(
             routed(&gateway, "codex-auto-review"),
-            vec![pair("chatgpt", "codex-auto-review")]
+            vec![pair(REVIEW_PROVIDER, "codex-auto-review")]
         );
         gateway.providers.remove(0);
         assert_eq!(
@@ -4279,7 +4258,7 @@ mod tests {
 
         gateway
             .providers
-            .insert(0, provider("chatgpt", "gpt-5.5\ncodex-auto-review"));
+            .insert(0, provider(REVIEW_PROVIDER, "gpt-5.5\ncodex-auto-review"));
         gateway.bindings.get_mut("claude").unwrap().auto_review_model =
             " kimi/kimi-k3 ".to_string();
         assert_eq!(
@@ -4293,7 +4272,7 @@ mod tests {
             vec![pair("ds", "deepseek-v4-flash"), pair("kimi", "kimi-k3")]
         );
         // 只影响审批请求，其它模型照旧。
-        assert_eq!(routed(&gateway, "gpt-5.5"), vec![pair("chatgpt", "gpt-5.5")]);
+        assert_eq!(routed(&gateway, "gpt-5.5"), vec![pair(REVIEW_PROVIDER, "gpt-5.5")]);
     }
 
     fn user_turn(text: &str) -> serde_json::Value {
@@ -6241,6 +6220,7 @@ mod tests {
         assert_eq!(review.key.purpose, RequestPurpose::AutoReview);
         assert_eq!(review.upstream_model, "shared-review");
         pipeline::record_candidate_failure(&review, &quota_error, true);
+        assert!(!quota::DispatchGate::default().after_exhaustion(&settings, &review.relay));
         assert_ne!(quota::quota_for_relay(&review.relay).unwrap().official_allowed, Some(false));
         assert!(plan(&settings, "codex-auto-review").unwrap().cooling.is_some());
         let normal = plan(&settings, "shared-review").unwrap().candidates.remove(0);
@@ -6260,6 +6240,125 @@ mod tests {
         assert!(plan(&settings, "codex-auto-review").is_err(), "显式停用仍生效");
         key_pool::reset(id);
         quota::forget(id);
+    }
+
+    #[test]
+    fn sticky_api_cannot_cross_new_limits_in_auto_or_custom_groups() {
+        use crate::gateway::quota::SubscriptionBlocked;
+        use crate::gateway::store::{SubscriptionLimitAction, SubscriptionPolicy};
+
+        for custom in [false, true] {
+            let model = if custom { "sticky-custom-cap" } else { "sticky-auto-cap" };
+            let target = if custom { "group/sticky-custom-cap" } else { model };
+            let mut gw = reset_gateway(target, vec![
+                reset_subscription("sticky-capped", model, 100_000),
+                provider("sticky-paid", model),
+            ]);
+            gw.bindings.get_mut("codex").unwrap().subscription_reset_priority = false;
+            if custom {
+                gw.groups = vec![group(model, GroupMode::InOrder, vec![
+                    member(&format!("sticky-capped/{model}")),
+                    member(&format!("sticky-paid/{model}")),
+                ])];
+            }
+            let conversation = Some(model);
+            let first = resolve_plan(&gw, &ToolId::Codex, target, conversation).unwrap();
+            remember_answer(&first, &first.candidates[1]);
+            let sticky = resolve_plan(&gw, &ToolId::Codex, target, conversation).unwrap();
+            assert_eq!(reset_ids(&sticky)[0], "sticky-paid");
+            for (on_limit, status) in [
+                (SubscriptionLimitAction::Stop, 429),
+                (SubscriptionLimitAction::NextPermitted, 403),
+                (SubscriptionLimitAction::ApiFallback, 200),
+            ] {
+                gw.providers[0].subscription_policy = Some(SubscriptionPolicy {
+                    default_used_percent_limit: Some(0), on_limit, ..Default::default()
+                });
+                for session in [conversation, None] {
+                    let planned = resolve_plan(&gw, &ToolId::Codex, target, session);
+                    if status == 200 {
+                        assert_eq!(reset_ids(&planned.unwrap()), ["sticky-paid"]);
+                    } else {
+                        assert_eq!(planned.unwrap_err().downcast_ref::<SubscriptionBlocked>().unwrap().status, status);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quota_preflight_excludes_disabled_and_wrong_model_accounts_even_with_cooling() {
+        use crate::gateway::quota::{self, SubscriptionBlocked};
+        use crate::gateway::store::{CredentialSettings, SubscriptionLimitAction, SubscriptionPolicy};
+
+        let model = "eligible-quota-model";
+        let mut sub = reset_subscription("eligible-quota", model, 100_000);
+        let exhausted = reset_subscription("eligible-exhausted", model, 100_000);
+        sub.relay.accounts.push(crate::settings::RelayAccount {
+            id: "second".into(), name: "Second".into(), auth_contents: exhausted.relay.auth_contents,
+        });
+        let second = sub.relay.account_view("second").unwrap();
+        quota::record_official_limit_reached(&second, Some(Duration::from_secs(60)));
+        let key = key_pool::expand_keys(&second).remove(0).key;
+        key_pool::record_failure(&key, model, &key_pool::FailureClass::QuotaExhausted {
+            reset_after: Some(Duration::from_secs(60)),
+        }, Instant::now());
+        let mut gw = gateway("group/eligible-quota");
+        gw.providers = vec![sub, provider("eligible-paid", model)];
+        gw.groups = vec![group("eligible-quota", GroupMode::InOrder, vec![
+            member("eligible-quota/eligible-quota-model"), member("eligible-paid/eligible-quota-model"),
+        ])];
+        for settings in [
+            CredentialSettings { disabled: true, ..Default::default() },
+            CredentialSettings { models: vec!["other".into()], ..Default::default() },
+        ] {
+            gw.providers[0].credentials.settings.insert("official".into(), settings);
+            for (on_limit, status) in [(SubscriptionLimitAction::Stop, 429), (SubscriptionLimitAction::NextPermitted, 403)] {
+                gw.providers[0].subscription_policy = Some(SubscriptionPolicy { on_limit, ..Default::default() });
+                for mode in [GroupMode::InOrder, GroupMode::Rotate, GroupMode::Weighted] {
+                    gw.groups[0].mode = mode;
+                    let err = preview_plan(&gw, &ToolId::Claude, "group/eligible-quota", None).unwrap_err();
+                    assert_eq!(err.downcast_ref::<SubscriptionBlocked>().unwrap().status, status);
+                }
+            }
+        }
+        gw.providers[0].credentials.settings.clear();
+        let restored = preview_plan(&gw, &ToolId::Claude, "group/eligible-quota", None).unwrap();
+        assert_eq!(restored.candidates[0].key.key_id, "official");
+        key_pool::reset("eligible-quota");
+    }
+
+    #[test]
+    fn subscription_limits_exclude_accounts_before_rotation_and_weighting() {
+        use crate::gateway::{quota, store::{CredentialRotation, SubscriptionPolicy}};
+
+        for (rotation, expected) in [
+            (CredentialRotation::Rotate, vec!["second", "third", "second", "third"]),
+            (CredentialRotation::Weighted, vec!["second", "third", "third", "second", "third", "third"]),
+        ] {
+            let id = format!("quota-before-{rotation:?}");
+            let model = "quota-before-rotation";
+            let mut provider = reset_subscription(&id, model, 100_000);
+            provider.subscription_policy = Some(SubscriptionPolicy::default());
+            provider.credentials.rotation = Some(rotation);
+            provider.credentials.settings.entry("third".into()).or_default().weight = Some(2);
+            for slot in ["second", "third"] {
+                let account = reset_subscription(&format!("{id}-{slot}"), model, 100_000);
+                provider.relay.accounts.push(crate::settings::RelayAccount {
+                    id: slot.into(), name: slot.into(), auth_contents: account.relay.auth_contents,
+                });
+            }
+            // 仅有额度缓存，尚未给主账号记 Key 冷却，也不能把它的轮换份额给紧邻的账号。
+            quota::record_official_limit_reached(&provider.relay, Some(Duration::from_secs(60)));
+            let gateway = reset_gateway(model, vec![provider]);
+            for slot in expected {
+                let plan = resolve_plan(&gateway, &ToolId::Codex, model, None).unwrap();
+                assert_eq!(plan.candidates.len(), 2);
+                assert_eq!(plan.candidates[0].key.key_id, slot);
+            }
+            key_pool::reset(&id);
+            quota::forget(&id);
+        }
     }
 
     #[test]

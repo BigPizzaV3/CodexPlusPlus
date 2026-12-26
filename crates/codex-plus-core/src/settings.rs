@@ -2293,6 +2293,12 @@ impl Default for BackendSettings {
 }
 
 impl BackendSettings {
+    /// 新设备导入时也需要给归一化、授权字段和工具分片留出实际的落盘空间。
+    pub fn validate_backup_size(&self) -> anyhow::Result<()> {
+        let fresh = settings_to_object(&BackendSettings::default());
+        SettingsStore::serialize_for_save(self, &fresh, &[]).map(drop)
+    }
+
     pub fn dream_skin_installed(&self) -> bool {
         // 兼容已发布的增强开关和旧版换肤链接：显式启用本身也表示用户选择了皮肤。
         self.codex_app_dream_skin_enabled || self.codex_app_dream_skin_installed.unwrap_or_else(|| {
@@ -3213,6 +3219,17 @@ pub struct SettingsStore {
     path: PathBuf,
 }
 
+pub fn normalize_provider_sync_provider_list(values: Vec<String>) -> Vec<String> {
+    let mut providers = values
+        .into_iter()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty() && !value.chars().any(char::is_control))
+        .collect::<Vec<_>>();
+    providers.sort();
+    providers.dedup();
+    providers
+}
+
 const RETENTION_POLICIES_KEY: &str = "sessionRetentionPolicies";
 // 后端回执绑定完整的已启用策略，前端可见的规则摘要不能单独授权。
 const RETENTION_APPROVAL_KEY: &str = "_sessionRetentionApproval";
@@ -3311,7 +3328,18 @@ fn generic_retention_policies(
     Ok(policies)
 }
 
-struct SettingsFileLock(File);
+pub(crate) struct SettingsFileLock(File);
+
+/// 用稳定的旁路锁覆盖整个读取、修改、原子替换过程。目标文件的 inode 会在提交时改变。
+pub(crate) fn lock_json_file(path: &Path) -> anyhow::Result<SettingsFileLock> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let lock = path.with_extension("json.lock");
+    let file = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(lock)?;
+    file.lock_exclusive().context("获取设置写锁失败")?;
+    Ok(SettingsFileLock(file))
+}
 
 impl Drop for SettingsFileLock {
     fn drop(&mut self) {
@@ -3421,14 +3449,28 @@ impl SettingsStore {
     }
 
     fn write_lock(&self) -> anyhow::Result<SettingsFileLock> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
+        lock_json_file(&self.path)
+    }
+
+    /// 历史会话修复可能耗时较长。只将同步目标写到锁内读到的最新配置。
+    pub fn save_provider_sync_selection(&self, provider: &str) -> anyhow::Result<()> {
+        let provider = provider.trim();
+        if provider.is_empty() {
+            return Ok(());
         }
-        // 锁文件保持稳定，不能锁会被 atomic rename 替换的 settings inode。
-        let path = self.path.with_extension("json.lock");
-        let file = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
-        file.lock_exclusive().context("获取设置写锁失败")?;
-        Ok(SettingsFileLock(file))
+        anyhow::ensure!(!provider.chars().any(char::is_control), "同步目标无效");
+        let _lock = self.write_lock()?;
+        let mut raw = self.load_raw_object()?;
+        let mut saved: Vec<String> = raw.remove("providerSyncSavedProviders")
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
+        saved.push(provider.to_owned());
+        raw.insert("providerSyncSavedProviders".into(), serde_json::to_value(normalize_provider_sync_provider_list(saved))?);
+        raw.insert("providerSyncLastSelectedProvider".into(), Value::String(provider.to_owned()));
+        raw.remove("revision");
+        let bytes = serialize_settings_bounded(&raw)?;
+        atomic_write_secret(&self.path, &bytes)
     }
 
     pub fn revision(&self) -> anyhow::Result<String> {
@@ -3652,6 +3694,11 @@ impl SettingsStore {
         Ok(committed)
     }
 
+    /// 导入预览要一并计算本机保留字段。最终提交仍在写锁内重新校验。
+    pub fn validate_save(&self, settings: &BackendSettings) -> anyhow::Result<()> {
+        self.prepare_save_bytes(settings).map(drop)
+    }
+
     fn prepare_save_bytes(&self, settings: &BackendSettings) -> anyhow::Result<Vec<u8>> {
         // `save()` 是整体覆盖写，manager 的 save_settings 走的就是这条路。
         // 历史事故：load 失败退回默认设置（只剩 1 条默认 profile），前端把它原样
@@ -3682,9 +3729,19 @@ impl SettingsStore {
                 existing_profile_count
             );
         }
-        // 先限制输入序列化大小，再复制/归一化；转义后的体积也计入预算。
-        serialize_settings_bounded(settings)?;
-        let mut settings = normalize_settings_config_sections(settings.clone());
+        Self::serialize_for_save(settings, &raw, &policies)
+    }
+
+    fn serialize_for_save(
+        settings: &BackendSettings,
+        raw: &Map<String, Value>,
+        policies: &[SessionRetentionPolicy],
+    ) -> anyhow::Result<Vec<u8>> {
+        // 版本号只用于写锁下的比较，不占用文件预算。归一化前后都要计算转义后的大小。
+        let mut settings = settings.clone();
+        settings.settings_revision.clear();
+        serialize_settings_bounded(&settings)?;
+        let mut settings = normalize_settings_config_sections(settings);
         settings.codex_extra_args = normalize_codex_extra_args(&settings.codex_extra_args);
         // 完整表单保存只保留已有授权，不能代替权限页上的明确开启。
         let requested = raw.get("usageHistoryEnabled") == Some(&Value::Bool(true));
@@ -3699,12 +3756,11 @@ impl SettingsStore {
             USAGE_DETAIL_CONSENT_KEY.into(),
             Value::Bool(settings.usage_history_enabled),
         );
-        next.remove("revision");
         // 完整表单不能擦除新版本或拓展写入的未知字段；profile 以稳定 ID 对齐。
-        preserve_unknown_settings_fields(&mut next, &raw)?;
-        write_retention_fields(&mut next, &policies)?;
+        preserve_unknown_settings_fields(&mut next, raw)?;
+        write_retention_fields(&mut next, policies)?;
         next.remove("revision");
-        update_weixin_outbound_revision(&mut next, &raw);
+        update_weixin_outbound_revision(&mut next, raw);
         serialize_settings_bounded(&Value::Object(next))
     }
 
@@ -5106,7 +5162,7 @@ fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendS
     settings.ccs_db_path = settings.ccs_db_path.trim().to_string();
     settings.ccs_import_sources.retain(|id, _| settings.relay_profiles.iter().any(|profile| &profile.id == id));
     let (common, extracted_context) =
-        split_context_config_sections(&settings.relay_common_config_contents);
+        crate::relay_config::split_context_config_sections(&settings.relay_common_config_contents);
     let context = join_config_sections(&[
         settings.relay_context_config_contents.as_str(),
         extracted_context.as_str(),
@@ -5277,35 +5333,6 @@ fn migrate_protocol_proxy_auto_retry_attempts_raw(raw: &mut Map<String, Value>) 
     );
 }
 
-fn split_context_config_sections(config: &str) -> (String, String) {
-    let mut common = Vec::new();
-    let mut context = Vec::new();
-    let mut in_context_table = false;
-
-    for line in config.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_context_table = is_context_table_header(trimmed);
-        }
-        if in_context_table {
-            context.push(line);
-        } else {
-            common.push(line);
-        }
-    }
-
-    (
-        normalize_text_config(common.join("\n")),
-        normalize_text_config(context.join("\n")),
-    )
-}
-
-fn is_context_table_header(header: &str) -> bool {
-    header.starts_with("[mcp_servers.")
-        || header.starts_with("[skills.")
-        || header.starts_with("[plugins.")
-}
-
 fn join_config_sections(sections: &[&str]) -> String {
     let joined = sections
         .iter()
@@ -5407,11 +5434,9 @@ fn atomic_write_stream_inner(
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        if secret {
-            options.mode(0o600);
-        } else if let Some(permissions) = &existing_permissions {
-            options.mode(permissions.mode() & 0o600);
-        }
+        // 新建或恢复已移走的配置没有可继承的权限，不能让 umask 决定它是否对其他用户可读。
+        let mode = existing_permissions.as_ref().map_or(0o600, |p| p.mode() & 0o600);
+        options.mode(mode);
     }
     // 创建失败时临时路径不属于本次写入，不能进入下方的失败清理。
     let mut temp_file = options.open(&temp_path)
@@ -6052,6 +6077,27 @@ mod tests {
         check(b"old");
         atomic_write(&path, b"new").unwrap();
         check(b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_creates_private_files_and_secret_writes_tighten_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        atomic_write_with(&path, |file| {
+            assert_eq!(file.metadata()?.permissions().mode() & 0o077, 0);
+            std::io::Write::write_all(file, b"{}")
+        })
+        .unwrap();
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(), 0o600);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        atomic_write(&path, b"{}").unwrap();
+        assert_eq!(mode(), 0o640);
+        atomic_write_secret(&path, b"{}").unwrap();
+        assert_eq!(mode(), 0o600);
     }
 
     #[test]
@@ -7211,6 +7257,24 @@ experimental_bearer_token = "sk-existing""#
     }
 
     #[test]
+    fn saving_provider_sync_selection_keeps_concurrent_settings_and_unknown_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        std::fs::write(&path, br#"{"providerSyncEnabled":false,"providerSyncSavedProviders":["other"," other "],"future":{"version":4}}"#).unwrap();
+        store.save_provider_sync_selection(" new ").unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["providerSyncLastSelectedProvider"], "new");
+        assert_eq!(saved["providerSyncSavedProviders"], serde_json::json!(["new", "other"]));
+        assert_eq!(saved["providerSyncEnabled"], false);
+        assert_eq!(saved["future"]["version"], 4);
+        let invalid = br#"{"providerSyncSavedProviders":false}"#;
+        std::fs::write(&path, invalid).unwrap();
+        assert!(store.save_provider_sync_selection("third").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), invalid);
+    }
+
+    #[test]
     fn settings_store_update_persists_manager_agent_focus() {
         // #2902：记号存进设置文件，只认已知的三个值（沿用旧的使用模式取值）。
         let dir = temp_dir();
@@ -7742,6 +7806,39 @@ experimental_bearer_token = "sk-existing""#
             saved_profile["authContents"],
             "{\"OPENAI_API_KEY\":\"sk-a\"}"
         );
+    }
+
+    #[test]
+    fn common_template_only_moves_actual_context_tables_and_round_trips_multiline_examples() {
+        let dir = temp_dir();
+        let path = dir.join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        let template = r#"developer_instructions = """
+[mcp_servers.sample]
+command = "example"
+[features]
+goals = false
+"""
+matrix = [
+  [1, 2],
+  [3, 4]
+]
+[mcp_servers.sample]
+command = "real"
+[features]
+goals = true
+"#;
+        store.update(json!({"relayCommonConfigContents":template})).unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let common = saved["relayCommonConfigContents"].as_str().unwrap();
+        let context = saved["relayContextConfigContents"].as_str().unwrap();
+        let parsed: toml::Value = toml::from_str(common).unwrap();
+        assert!(parsed.get("mcp_servers").is_none());
+        assert_eq!(parsed["features"]["goals"].as_bool(), Some(true));
+        assert!(parsed["developer_instructions"].as_str().unwrap().contains("goals = false"));
+        let joined: toml::Value = toml::from_str(&format!("{common}\n{context}")).unwrap();
+        assert_eq!(joined, toml::from_str::<toml::Value>(template).unwrap());
+        assert_eq!(store.load().unwrap().relay_common_config_contents, common);
     }
 
     #[test]

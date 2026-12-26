@@ -51,7 +51,8 @@ test("backend loads and saves publish only the native predictions policy flags",
     postJson: async () => response,
     refreshCodexPlusBackendToggles: () => {},
   });
-  vm.runInContext([extract(serviceTier, "loadBackendSettingsState"), extract(settingsPage, "setBackendSetting")].join("\n"), context);
+  const setters = settingsPage.slice(settingsPage.indexOf("  async function setBackendSetting("), settingsPage.indexOf("  function syncCodexPlusBackendToggleButtons("));
+  vm.runInContext([extract(serviceTier, "loadBackendSettingsState"), setters].join("\n"), context);
   assert.equal(await context.loadBackendSettingsState(), true);
   response = { ...response, codexAppNativePredictions: false };
   await context.setBackendSetting("codexAppNativePredictions", false);

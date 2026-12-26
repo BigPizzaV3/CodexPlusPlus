@@ -2832,7 +2832,7 @@ fn kill_tree(child: &mut Child) {
 // 配置读写
 // ---------------------------------------------------------------------------
 
-fn with_lock<T>(run: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+pub(crate) fn with_lock<T>(run: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
     let path = lock_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("无法创建目录 {}", parent.display()))?;

@@ -412,6 +412,115 @@ async fn helper_ws_interrupt_drains_unknown_upstream_and_preserves_continuation(
 }
 
 #[tokio::test]
+async fn helper_ws_pretty_unlabelled_completions_release_the_named_lane() {
+    if isolated("helper_ws_pretty_unlabelled_completions_release_the_named_lane").await {
+        return;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _fixture = Fixture::new(profile(listener.local_addr().unwrap()));
+    let upstream = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        for id in ["first", "second"] {
+            assert_eq!(next(&mut ws).await["stream_id"], "named");
+            let pretty = serde_json::to_string_pretty(&completed(id, "")).unwrap();
+            ws.send(Message::Text(pretty.into())).await.unwrap();
+        }
+        let _ = ws.next().await;
+    });
+    let (url, task) = helper(1).await;
+    let mut ws = client(&format!("{url}/responses"), &[]).await;
+    for id in ["first", "second"] {
+        send(&mut ws, create("named")).await;
+        let event = next(&mut ws).await;
+        assert_eq!(event["stream_id"], "named");
+        assert_eq!(event["response"]["id"], id);
+    }
+    ws.close(None).await.unwrap();
+    drop(ws);
+    finish(task).await;
+    finish(upstream).await;
+}
+
+#[tokio::test]
+async fn helper_ws_unlabelled_terminal_uses_response_id_or_fails_ambiguous_lanes() {
+    if isolated("helper_ws_unlabelled_terminal_uses_response_id_or_fails_ambiguous_lanes").await {
+        return;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _fixture = Fixture::new(profile(listener.local_addr().unwrap()));
+    let upstream = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        for _ in 0..2 {
+            let request = next(&mut ws).await;
+            let lane = &request["stream_id"];
+            send(
+                &mut ws,
+                json!({
+                    "type":"response.created", "stream_id":lane, "response":{"id":lane}
+                }),
+            )
+            .await;
+        }
+        send(&mut ws, completed("b", "")).await;
+        send(&mut ws, completed("a", "")).await;
+        next(&mut ws).await;
+        next(&mut ws).await;
+        send(&mut ws, completed("unknown", "")).await;
+        assert_eq!(next(&mut ws).await["stream_id"], "a");
+        send(&mut ws, completed("retry", "a")).await;
+        assert_eq!(next(&mut ws).await["stream_id"], "a");
+        send(
+            &mut ws,
+            json!({"type":"response.created", "stream_id":"a", "response":{"id":"current"}}),
+        )
+        .await;
+        // 上一轮迟到的重复完成帧应丢弃，未知冲突 ID 必须释放当前流。
+        send(&mut ws, completed("retry", "")).await;
+        send(&mut ws, completed("conflicting", "")).await;
+        assert_eq!(next(&mut ws).await["stream_id"], "a");
+        send(&mut ws, completed("reused", "")).await;
+        let _ = ws.next().await;
+    });
+    let (url, task) = helper(1).await;
+    let mut ws = client(&format!("{url}/responses"), &[]).await;
+    for lane in ["a", "b"] {
+        send(&mut ws, create(lane)).await;
+    }
+    for _ in 0..2 {
+        assert_eq!(next(&mut ws).await["type"], "response.created");
+    }
+    for lane in ["b", "a"] {
+        let event = next(&mut ws).await;
+        assert_eq!(event["stream_id"], lane);
+        assert_eq!(event["response"]["id"], lane);
+    }
+    for lane in ["a", "b", "a"] {
+        send(&mut ws, create(lane)).await;
+    }
+    let mut failed = HashSet::new();
+    for _ in 0..2 {
+        let error = next(&mut ws).await;
+        assert_eq!(error["status"], 502);
+        failed.insert(error["stream_id"].as_str().unwrap().to_string());
+    }
+    assert_eq!(failed, HashSet::from(["a".to_string(), "b".to_string()]));
+    assert_eq!(next(&mut ws).await["response"]["id"], "retry");
+    send(&mut ws, create("a")).await;
+    send(&mut ws, create("a")).await;
+    assert_eq!(next(&mut ws).await["response"]["id"], "current");
+    let conflict = next(&mut ws).await;
+    assert_eq!(conflict["stream_id"], "a");
+    assert_eq!(conflict["status"], 502);
+    assert_eq!(next(&mut ws).await["response"]["id"], "reused");
+    ws.close(None).await.unwrap();
+    drop(ws);
+    finish(task).await;
+    finish(upstream).await;
+}
+
+#[tokio::test]
 async fn helper_ws_named_lanes_share_connection_run_in_parallel_and_keep_fifo() {
     if isolated("helper_ws_named_lanes_share_connection_run_in_parallel_and_keep_fifo").await {
         return;

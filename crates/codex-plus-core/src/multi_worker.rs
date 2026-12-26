@@ -314,7 +314,7 @@ async fn codex_browser_id(debug_port: u16) -> anyhow::Result<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_process_arguments(pid: u32) -> anyhow::Result<Vec<String>> {
+pub(crate) fn macos_process_arguments(pid: u32) -> anyhow::Result<Vec<String>> {
     // KERN_PROCARGS2 返回 NUL 分隔的原始 argv，路径含空格时也不靠 ps 文本猜测。
     unsafe extern "C" {
         fn sysctl(
@@ -653,6 +653,32 @@ pub async fn codex_instance_identity_matches(
         codex_browser_id(identity.debug_port).await? == identity.browser_id
             && process.is_alive()?,
     )
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn wait_for_generation_exit(
+    mut exited: impl FnMut() -> anyhow::Result<bool>,
+    mut wait: impl FnMut(),
+) {
+    // 临时读不到进程状态时继续等待。页面重载、CDP 中断都不影响专用代理的生命周期。
+    while !matches!(exited(), Ok(true)) {
+        wait();
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn wait_for_codex_instance_exit(identity: &CodexInstanceIdentity) -> anyhow::Result<()> {
+    anyhow::ensure!(valid_stop_identity(identity), "多开实例身份字段不完整");
+    wait_for_generation_exit(
+        || codex_process_generation_exited(identity.process_id, Some(identity.process_birth_id)),
+        || std::thread::sleep(std::time::Duration::from_secs(1)),
+    );
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+pub fn wait_for_codex_instance_exit(_identity: &CodexInstanceIdentity) -> anyhow::Result<()> {
+    anyhow::bail!("当前系统无法安全确认多开进程身份")
 }
 
 #[cfg(windows)]
@@ -1030,6 +1056,23 @@ pub fn codex_user_data_is_absent(
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn macos_process_ids_for_image(executable: &Path) -> anyhow::Result<Vec<u32>> {
+    let uid = unsafe { libc::geteuid() };
+    let snapshot = macos_process_snapshot()?;
+    Ok(snapshot
+        .into_iter()
+        .filter_map(|(pid, process)| {
+            let image = process.image;
+            (process.uid == uid
+                && (image == executable
+                    || image.file_name() == executable.file_name()
+                        && image.canonicalize().is_ok_and(|path| path == executable)))
+            .then_some(pid)
+        })
+        .collect())
+}
+
+#[cfg(target_os = "macos")]
 fn macos_process_snapshot() -> anyhow::Result<std::collections::BTreeMap<u32, MacosSnapshotProcess>> {
     let output = std::process::Command::new("ps")
         .args(["-axww", "-o", "pid=,uid=,stat=,comm="])
@@ -1148,7 +1191,7 @@ fn macos_snapshot_user_data_is_absent_with(
 }
 
 #[cfg(target_os = "macos")]
-fn macos_listener_process_ids(port: u16) -> anyhow::Result<Vec<u32>> {
+pub(crate) fn macos_listener_process_ids(port: u16) -> anyhow::Result<Vec<u32>> {
     let output = std::process::Command::new("/usr/sbin/lsof")
         .args(["-nP", "-a", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-t"])
         .output()?;
@@ -1417,6 +1460,23 @@ mod tests {
             &removed_image, &temp.path().join("missing-user-data"), debug_port, helper_port
         ).is_err());
         assert!(debug.local_addr().is_ok() && helper.local_addr().is_ok());
+    }
+
+    #[test]
+    fn worker_lifetime_retries_inconclusive_queries_until_the_verified_generation_exits() {
+        let mut queries = [
+            Ok(Some((42, false))),
+            Err(anyhow::anyhow!("transient process query failure")),
+            Ok(Some((42, false))),
+            Ok(Some((43, false))),
+        ]
+        .into_iter();
+        let mut waits = 0;
+        wait_for_generation_exit(
+            || process_generation_exited_with(123, Some(42), |_| queries.next().unwrap()),
+            || waits += 1,
+        );
+        assert_eq!(waits, 3);
     }
 
     #[test]

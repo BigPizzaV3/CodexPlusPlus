@@ -2426,6 +2426,64 @@ impl UnsupportedNativeWebSearch {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct UnsupportedToolChoice(pub(crate) &'static str);
+
+/// 两种允许列表只在外层包装和函数名位置上有区别，统一成模式和投影后的函数名。
+pub(crate) fn allowed_functions(choice: &Value) -> anyhow::Result<Option<(&str, Vec<String>)>> {
+    if choice["type"] != "allowed_tools" {
+        return Ok(None);
+    }
+    let allowed = choice.get("allowed_tools").unwrap_or(choice);
+    let mode = match allowed.get("mode") {
+        None => "auto",
+        Some(Value::String(mode)) if matches!(mode.as_str(), "auto" | "required") => mode.as_str(),
+        _ => return Err(UnsupportedToolChoice("不支持的 allowed_tools.mode").into()),
+    };
+    let tools = allowed["tools"]
+        .as_array()
+        .filter(|tools| !tools.is_empty())
+        .ok_or(UnsupportedToolChoice("allowed_tools 需要非空的工具列表"))?;
+    let mut names = Vec::new();
+    for tool in tools {
+        let name = chat_function_name(tool)
+            .filter(|name| tool["type"] == "function" && !name.trim().is_empty())
+            .ok_or(UnsupportedToolChoice(
+                "当前协议只能转换允许列表中的具名函数",
+            ))?;
+        names.push(flatten_namespace_tool_name(
+            chat_function_namespace(tool),
+            name,
+        ));
+    }
+    Ok(Some((mode, names)))
+}
+
+/// 先完成命名空间和历史工具投影，再收窄最终声明，避免把历史中的工具重新加回允许列表。
+pub(crate) fn restrict_chat_tools(chat: &mut Value) -> anyhow::Result<()> {
+    let Some((mode, names)) = allowed_functions(&chat["tool_choice"])? else {
+        return Ok(());
+    };
+    let required = mode == "required";
+    let tools = chat
+        .get_mut("tools")
+        .and_then(Value::as_array_mut)
+        .ok_or(UnsupportedToolChoice("allowed_tools 缺少可用的函数声明"))?;
+    tools.retain(|tool| {
+        chat_function_name(tool).is_some_and(|name| names.iter().any(|n| n == name))
+    });
+    if tools.is_empty() {
+        return Err(UnsupportedToolChoice("allowed_tools 与可用的函数声明没有交集").into());
+    }
+    chat["tool_choice"] = if required {
+        json!("required")
+    } else {
+        json!("auto")
+    };
+    Ok(())
+}
+
 /// 附件尚无 Chat 映射，必须在任何上游发送之前明确拒绝。
 #[derive(Debug)]
 pub(crate) struct UnsupportedInputFile {
@@ -2450,51 +2508,85 @@ impl UnsupportedInputFile {
     }
 }
 
-fn validate_chat_attachments(body: &Value) -> anyhow::Result<()> {
-    fn content(value: &Value, path: &str) -> anyhow::Result<()> {
-        if value.get("type").and_then(Value::as_str) == Some("input_file") {
+pub(crate) fn validate_converted_attachments(
+    body: &Value,
+    target: RelayProtocol,
+) -> anyhow::Result<()> {
+    let nonempty = |value: &Value| value.as_str().is_some_and(|text| !text.trim().is_empty());
+    let validate = |part: &Value, path: &str| -> anyhow::Result<()> {
+        let kind = part.get("type").and_then(Value::as_str);
+        if kind == Some("input_file") && target != RelayProtocol::Gemini {
             return Err(UnsupportedInputFile {
                 param: path.to_string(),
             }
             .into());
         }
-        if let Some(parts) = value.as_array() {
-            for (index, part) in parts.iter().enumerate() {
-                if part.get("type").and_then(Value::as_str) == Some("input_file") {
-                    return Err(UnsupportedInputFile {
-                        param: format!("{path}[{index}]"),
-                    }
-                    .into());
-                }
+        let unsupported_id = match kind {
+            Some("input_file") => {
+                !part["file_id"].is_null()
+                    && !nonempty(&part["file_data"])
+                    && !nonempty(&part["file_url"])
             }
+            Some("image") => part["source"]["type"] == "file",
+            Some("input_image" | "image_url") => {
+                let image = part.get("image_url").unwrap_or(&part["url"]);
+                !part["file_id"].is_null() && !nonempty(image) && !nonempty(&image["url"])
+            }
+            Some("computer_screenshot") if !part["file_id"].is_null() => {
+                return Err(
+                    crate::vision::VlmPreprocessError::ImageFormatRejected(format!(
+                        "{path} 的 computer_screenshot.file_id 无法跨协议转发"
+                    ))
+                    .into(),
+                );
+            }
+            _ => false,
+        };
+        if unsupported_id {
+            return Err(
+                crate::vision::VlmPreprocessError::ImageFormatRejected(format!(
+                    "{path} 的 file_id 无法跨协议转发，请提供文件内容或 URL"
+                ))
+                .into(),
+            );
         }
         Ok(())
-    }
-    fn item(value: &Value, path: &str) -> anyhow::Result<()> {
-        content(value, path)?;
-        let kind = value.get("type").and_then(Value::as_str);
-        if matches!(kind, None | Some("message" | "agent_message")) {
-            if let Some(parts) = value.get("content") {
-                content(parts, &format!("{path}.content"))?;
+    };
+    let Some(input) = body.get("input") else {
+        return Ok(());
+    };
+    let items = input
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(std::slice::from_ref(input));
+    for (index, item) in items.iter().enumerate() {
+        let path = if input.is_array() {
+            format!("input[{index}]")
+        } else {
+            "input".to_string()
+        };
+        validate(item, &path)?;
+        let key = match item.get("type").and_then(Value::as_str) {
+            None | Some("message" | "agent_message") => "content",
+            Some("function_call_output" | "custom_tool_call_output" | "computer_call_output") => {
+                "output"
             }
-        } else if kind == Some("function_call_output") {
-            if let Some(parts) = value.get("output") {
-                content(parts, &format!("{path}.output"))?;
-            }
-        }
-        Ok(())
-    }
-    if let Some(input) = body.get("input") {
-        if let Some(items) = input.as_array() {
-            for (index, value) in items.iter().enumerate() {
-                item(value, &format!("input[{index}]"))?;
+            _ => continue,
+        };
+        let Some(content) = item.get(key) else {
+            continue;
+        };
+        if let Some(parts) = content.as_array() {
+            for (i, part) in parts.iter().enumerate() {
+                validate(part, &format!("{path}.{key}[{i}]"))?;
             }
         } else {
-            item(input, "input")?;
+            validate(content, &format!("{path}.{key}"))?;
         }
     }
     Ok(())
 }
+
 fn remove_unsupported_native_search(body: &mut Value) -> anyhow::Result<()> {
     let choice = body.get("tool_choice");
     if choice
@@ -2640,7 +2732,7 @@ fn responses_to_chat_completions_with_context(
     if !execute_web_search {
         remove_unsupported_native_search(&mut body)?;
     }
-    validate_chat_attachments(&body)?;
+    validate_converted_attachments(&body, RelayProtocol::ChatCompletions)?;
     expand_local_compaction_history(&mut body);
     // #3106：剩下的是原生上游签发的加密压缩项，Chat 协议无法表达，换成占位说明，其余历史照常转换。
     // 代理入口已按候选决定过是切换还是降级（见 open_responses_proxy_request_once），这里兜底。
@@ -2746,9 +2838,15 @@ fn responses_to_chat_completions_with_context(
     // item 上，却不会把它们提升进下一轮请求的 tools 数组。这里补上这一跳：先登记进
     // tool context（模型调用回来时才能还原 namespace），再用既有 namespace 链路展开
     // 成 mcp__<server>__<tool>，否则上游只看到命名空间外壳，调不到内层工具。
-    let mut has_chat_tools = false;
-    if !converted.is_empty() {
-        has_chat_tools = true;
+    let has_chat_tools = !converted.is_empty();
+    if has_chat_tools
+        && body["tool_choice"] == "none"
+        && !(body["parallel_tool_calls"] == false && is_inline_compaction_request(&body))
+    {
+        // 普通请求禁用时也排除历史补回的声明。本地摘要要保留工具上下文以复用前缀，
+        // 由下面的常规转换同时转发 none 和 parallel_tool_calls=false。
+        result["tool_choice"] = json!("none");
+    } else if has_chat_tools {
         let mut tools = converted;
         // Gemini 的 function_declarations 只接受字符串枚举值：Codex 工具 schema
         // 里出现 `enum: [true, false]` 这类布尔/数字值时会整轮 400
@@ -2769,18 +2867,25 @@ fn responses_to_chat_completions_with_context(
                 }
             }
         }
-        result["tools"] = json!(tools);
-    }
-
-    if has_chat_tools {
         if let Some(tool_choice) = body
             .get("tool_choice")
             .and_then(|value| {
                 responses_tool_choice_to_chat(value, &tool_context, execute_web_search)
             })
         {
+            if tool_choice["type"] == "function"
+                && !tools.iter().any(|tool| {
+                    chat_function_name(tool)
+                        .is_some_and(|name| tool_choice["function"]["name"] == name)
+                })
+            {
+                return Err(UnsupportedToolChoice("指定的 Chat 函数缺少声明").into());
+            }
             result["tool_choice"] = tool_choice;
+        } else if body["tool_choice"]["type"] == "custom" {
+            return Err(UnsupportedToolChoice("指定的自定义工具缺少声明").into());
         }
+        result["tools"] = Value::Array(tools);
         if execute_web_search {
             // 服务端搜索由代理二段编排执行；同轮混入客户端工具会破坏 tool_call
             // 配对。禁用并行工具调用，降低上游一次返回混合 tool_calls 的概率。
@@ -2788,6 +2893,12 @@ fn responses_to_chat_completions_with_context(
         } else if let Some(value) = body.get("parallel_tool_calls") {
             result["parallel_tool_calls"] = value.clone();
         }
+    }
+    if body["tool_choice"]["type"] == "allowed_tools" {
+        if !has_chat_tools {
+            return Err(UnsupportedToolChoice("allowed_tools 缺少可用的 Chat 函数声明").into());
+        }
+        restrict_chat_tools(&mut result)?;
     }
 
     apply_chat_response_format(&mut result, &body, model);
@@ -3344,6 +3455,9 @@ fn chat_completion_to_response_with_context(
         });
     }
 
+    if let Some(tier) = crate::request_log::response_service_tier(&body) {
+        response["service_tier"] = json!(tier);
+    }
     if choice.get("finish_reason").and_then(Value::as_str) == Some("length") {
         response["incomplete_details"] = json!({ "reason": "max_output_tokens" });
     }
@@ -5177,10 +5291,7 @@ impl ChatSseToResponsesConverter {
     /// 本次请求的用量（请求日志 / 网关用量统计用），按上游原始 usage 解析，
     /// 口径与非流式请求一致（#2803）。
     pub(crate) fn request_usage(&self) -> Option<crate::request_log::RequestUsage> {
-        self.state
-            .upstream_usage
-            .as_ref()
-            .and_then(crate::request_log::usage_from_usage_value)
+        self.state.request_usage()
     }
 
     pub(crate) fn final_response_usage(&self) -> Option<crate::request_log::FinalResponseUsage> {
@@ -5271,7 +5382,7 @@ impl ChatSseToResponsesConverter {
         if !self.defer_completion && !self.has_terminal_event() {
             self.fail_incomplete_into(&mut tail);
         } else if !self.failed {
-            self.state.finalize_into(&mut tail);
+            self.failed = self.state.finalize_into(&mut tail);
         }
         output.extend_from_slice(tail.as_bytes());
         output
@@ -5431,6 +5542,15 @@ impl ChatSseToResponsesConverter {
             return;
         }
         let data = data_parts.join("\n");
+        if data.trim().is_empty()
+            || matches!(
+                event_name.as_deref(),
+                Some("ping" | "keep-alive" | "heartbeat")
+            )
+            || matches!(data.trim(), "ping" | "[PING]" | "keep-alive")
+        {
+            return;
+        }
         if data.trim() == "[DONE]" {
             self.saw_done = true;
             if self.defer_completion {
@@ -5445,13 +5565,23 @@ impl ChatSseToResponsesConverter {
                 self.fail_incomplete_into(output);
                 return;
             }
-            self.state.finalize_into(output);
+            self.failed = self.state.finalize_into(output);
             return;
         }
 
-        let Ok(chunk) = serde_json::from_str::<Value>(&data) else {
+        let Some(chunk) = serde_json::from_str::<Value>(&data)
+            .ok()
+            .filter(Value::is_object)
+        else {
             if at_eof || self.state.hold_tools {
                 self.fail_incomplete_into(output);
+            } else {
+                self.failed = true;
+                self.state.failed_into(
+                    output,
+                    "Chat 上游返回无法解析的 SSE 数据事件".to_string(),
+                    Some("stream_error".to_string()),
+                );
             }
             return;
         };
@@ -9776,7 +9906,7 @@ async fn upstream_request_parts_with_meta(
                 )
             {
                 // 不支持的附件必须在任何上游（包括 VLM）收到请求前拒绝。
-                validate_chat_attachments(&request_json)?;
+                validate_converted_attachments(&request_json, relay.protocol)?;
             }
             guard_proxy_image_text(&mut request_json, relay);
         }
@@ -12603,8 +12733,19 @@ struct TextItemState {
     output_index: Option<u32>,
     item_id: String,
     text: String,
+    refusal: bool,
     added: bool,
     done: bool,
+}
+
+impl TextItemState {
+    fn part(&self) -> Value {
+        if self.refusal {
+            json!({ "type": "refusal", "refusal": self.text })
+        } else {
+            json!({ "type": "output_text", "text": self.text, "annotations": [] })
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -12651,6 +12792,7 @@ struct ChatSseState {
     latest_usage: Option<Value>,
     /// 上游原始 usage，逐块合并：Anthropic 的输入在 message_start、输出在 message_delta 里分开到。
     upstream_usage: Option<Value>,
+    service_tier: Option<String>,
     final_response_usage: Option<crate::request_log::FinalResponseUsage>,
     /// 进行 web search 后再请求模型时，二段 usage 需要累加到这一段之上。
     usage_baseline: Option<Value>,
@@ -12685,6 +12827,7 @@ impl Default for ChatSseState {
             output_items: Vec::new(),
             latest_usage: None,
             upstream_usage: None,
+            service_tier: None,
             final_response_usage: None,
             usage_baseline: None,
             turn_usage: None,
@@ -12699,6 +12842,12 @@ impl Default for ChatSseState {
 }
 
 impl ChatSseState {
+    fn request_usage(&self) -> Option<crate::request_log::RequestUsage> {
+        let mut usage = crate::request_log::usage_from_usage_value(self.upstream_usage.as_ref()?)?;
+        usage.service_tier = self.service_tier.clone();
+        Some(usage)
+    }
+
     fn with_request(original_request: &Value) -> Self {
         Self::with_request_and_web_search(original_request, false)
     }
@@ -12729,6 +12878,9 @@ impl ChatSseState {
         }
         if let Some(created) = chunk.get("created").and_then(Value::as_u64) {
             self.created_at = created;
+        }
+        if let Some(tier) = crate::request_log::response_service_tier(chunk) {
+            self.service_tier = Some(tier.to_string());
         }
         self.ensure_response_started_into(output);
 
@@ -12796,6 +12948,9 @@ impl ChatSseState {
                     self.refusal
                         .get_or_insert_with(String::new)
                         .push_str(refusal);
+                    self.flush_inline_think_at_boundary_into(output);
+                    self.finalize_reasoning_into(output);
+                    self.push_text_delta_into(refusal, true, output);
                 }
             }
 
@@ -12827,7 +12982,7 @@ impl ChatSseState {
     fn push_content_delta_into(&mut self, delta: &str, output: &mut String) {
         if self.inline_think.plain {
             self.finalize_reasoning_into(output);
-            self.push_text_delta_into(delta, output);
+            self.push_text_delta_into(delta, false, output);
             return;
         }
         self.inline_think.push(delta);
@@ -12841,7 +12996,7 @@ impl ChatSseState {
             self.inline_think.buffer.clear();
             if !text.is_empty() {
                 self.finalize_reasoning_into(output);
-                self.push_text_delta_into(&text, output);
+                self.push_text_delta_into(&text, false, output);
             }
         }
     }
@@ -12859,7 +13014,7 @@ impl ChatSseState {
             }
         } else {
             self.finalize_reasoning_into(output);
-            self.push_text_delta_into(text, output);
+            self.push_text_delta_into(text, false, output);
         }
     }
 
@@ -12945,7 +13100,10 @@ impl ChatSseState {
         );
     }
 
-    fn push_text_delta_into(&mut self, delta: &str, output: &mut String) {
+    fn push_text_delta_into(&mut self, delta: &str, refusal: bool, output: &mut String) {
+        if self.text.refusal != refusal {
+            self.finalize_text_into(output);
+        }
         if !self.text.added || self.text.done {
             let output_index = self.next_output_index();
             let item_id = if self.text.done {
@@ -12957,6 +13115,7 @@ impl ChatSseState {
             self.text.output_index = Some(output_index);
             self.text.item_id = item_id.clone();
             self.text.added = true;
+            self.text.refusal = refusal;
             push_sse(
                 output,
                 "response.output_item.added",
@@ -12980,18 +13139,23 @@ impl ChatSseState {
                     "item_id": self.text.item_id,
                     "output_index": output_index,
                     "content_index": 0,
-                    "part": { "type": "output_text", "text": "", "annotations": [] }
+                    "part": self.text.part()
                 }),
             );
         }
 
         self.text.text.push_str(delta);
         let output_index = self.text.output_index.unwrap_or(0);
+        let event = if refusal {
+            "response.refusal.delta"
+        } else {
+            "response.output_text.delta"
+        };
         push_sse(
             output,
-            "response.output_text.delta",
+            event,
             json!({
-                "type": "response.output_text.delta",
+                "type": event,
                 "item_id": self.text.item_id,
                 "output_index": output_index,
                 "content_index": 0,
@@ -13132,9 +13296,10 @@ impl ChatSseState {
         }
     }
 
-    fn finalize_into(&mut self, output: &mut String) {
+    /// 返回实际写出的终态是否为失败，供转换器和请求日志共用。
+    fn finalize_into(&mut self, output: &mut String) -> bool {
         if self.completed {
-            return;
+            return false;
         }
         self.ensure_response_started_into(output);
         self.flush_inline_think_at_boundary_into(output);
@@ -13162,7 +13327,7 @@ impl ChatSseState {
                 }),
             );
             self.completed = true;
-            return;
+            return true;
         }
 
         let finish_reason = self.finish_reason.as_deref();
@@ -13197,7 +13362,7 @@ impl ChatSseState {
         }
         self.final_response_usage = crate::request_log::converted_final_response_usage(
             &response,
-            self.upstream_usage.as_ref().and_then(crate::request_log::usage_from_usage_value),
+            self.request_usage(),
         );
         let event_name = if status == "failed" {
             "response.failed"
@@ -13214,6 +13379,7 @@ impl ChatSseState {
         );
         output.push_str("data: [DONE]\n\n");
         self.completed = true;
+        status == "failed"
     }
 
     fn complete_web_search_calls_into(&mut self, output: &mut String, status: &str) {
@@ -13435,22 +13601,27 @@ impl ChatSseState {
             "type": "message",
             "status": "completed",
             "role": "assistant",
-            "content": [{ "type": "output_text", "text": self.text.text, "annotations": [] }]
+            "content": [self.text.part()]
         });
         if self.fill_message_phase {
             item["phase"] = json!(filled_message_phase(&self.text.text, !self.tools.is_empty()));
         }
         self.output_items.push((output_index, item.clone()));
         self.text.done = true;
+        let (event, field) = if self.text.refusal {
+            ("response.refusal.done", "refusal")
+        } else {
+            ("response.output_text.done", "text")
+        };
         push_sse(
             output,
-            "response.output_text.done",
+            event,
             json!({
-                "type": "response.output_text.done",
+                "type": event,
                 "item_id": self.text.item_id,
                 "output_index": output_index,
                 "content_index": 0,
-                "text": self.text.text
+                (field): self.text.text
             }),
         );
         push_sse(
@@ -13461,7 +13632,7 @@ impl ChatSseState {
                 "item_id": self.text.item_id,
                 "output_index": output_index,
                 "content_index": 0,
-                "part": { "type": "output_text", "text": self.text.text, "annotations": [] }
+                "part": self.text.part()
             }),
         );
         push_sse(
@@ -13683,6 +13854,8 @@ impl ChatSseState {
         self.inline_think = InlineThinkState::default();
         self.tools.clear();
         self.finish_reason = None;
+        self.refusal = None;
+        self.service_tier = None;
         self.usage_baseline = self.turn_usage.clone();
         self.latest_usage = None;
         self.upstream_usage = None;
@@ -13695,7 +13868,7 @@ impl ChatSseState {
     }
 
     fn base_response(&self, status: &str, output: Vec<Value>) -> Value {
-        json!({
+        let mut response = json!({
             "id": self.final_response_id.as_deref().unwrap_or(&self.response_id),
             "object": "response",
             "created_at": self.created_at,
@@ -13703,7 +13876,11 @@ impl ChatSseState {
             "model": self.model,
             "output": output,
             "usage": self.latest_usage.clone().unwrap_or_else(default_responses_usage)
-        })
+        });
+        if let Some(tier) = &self.service_tier {
+            response["service_tier"] = json!(tier);
+        }
+        response
     }
 
     fn next_output_index(&mut self) -> u32 {
@@ -15233,6 +15410,9 @@ fn image_part_to_chat(part: &Value) -> Option<Value> {
         Some(raw) => json!({ "url": raw.as_str().unwrap_or_default() }),
         None => json!({ "url": part.get("url").and_then(Value::as_str).unwrap_or_default() }),
     };
+    if let Some(detail) = part.get("detail").filter(|detail| detail.is_string()) {
+        image_url["detail"] = detail.clone();
+    }
     // Chat Completions 只接受 auto / low / high；遇到 Responses 独有的 original 时规范化为 high（#3878）。
     if image_url
         .get("detail")
@@ -15328,6 +15508,9 @@ fn responses_content_to_chat_content(
         // 透传路径，一律 fail closed。
         if content.get("type").and_then(Value::as_str) == Some("encrypted_content") {
             return Err(UnsupportedEncryptedAgentContent.into());
+        }
+        if let Some(image) = image_part_to_chat(content) {
+            return Ok(Value::Array(vec![image]));
         }
         return Ok(content.clone());
     };
@@ -17393,10 +17576,6 @@ fn chat_usage_to_responses_usage(usage: Option<&Value>) -> Value {
         .or_else(|| usage.get("cachedContentTokenCount"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let cache_creation = usage
-        .get("cache_creation_input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
     let cache_creation_5m = usage
         .get("cache_creation_5m_input_tokens")
         .and_then(Value::as_u64)
@@ -17433,7 +17612,7 @@ fn chat_usage_to_responses_usage(usage: Option<&Value>) -> Value {
         input_tokens_include_cache = false;
     }
 
-    let created = effective_cache_creation_tokens(cache_creation, cache_creation_5m, cache_creation_1h);
+    let created = crate::request_log::cache_creation_tokens(usage).unwrap_or(0);
     // Chat 转换后的 input_tokens 单列普通输入。中转已拆开上报时，不能再扣一次命中数（#3980）。
     let usage_input_tokens = if input_tokens_include_cache && cached_tokens <= input_tokens {
         input_tokens.saturating_sub(cached_tokens).saturating_sub(created)
@@ -17501,18 +17680,6 @@ fn chat_usage_to_responses_usage(usage: Option<&Value>) -> Value {
         result["cache_ttl"] = json!(cache_ttl);
     }
     result
-}
-
-fn effective_cache_creation_tokens(
-    cache_creation: u64,
-    cache_creation_5m: u64,
-    cache_creation_1h: u64,
-) -> u64 {
-    if cache_creation > 0 {
-        cache_creation
-    } else {
-        cache_creation_5m.saturating_add(cache_creation_1h)
-    }
 }
 
 fn response_status(finish_reason: Option<&str>) -> &'static str {
@@ -17684,6 +17851,9 @@ fn guard_inline_image_data_urls(value: &mut Value) -> bool {
 /// 无图时原样返回 `response_output_text` 的结果，保持既有行为不变。
 fn tool_output_content(output: &Value) -> Value {
     let Some(parts) = output.as_array() else {
+        if let Some(image) = image_part_to_chat(output) {
+            return Value::Array(vec![image]);
+        }
         return json!(response_output_text(output));
     };
     if !parts.iter().any(is_image_part) {
@@ -18777,6 +18947,75 @@ pub(crate) mod response_compatibility_tests {
             return serde_json::from_str(data).expect("failed event should be JSON");
         }
         panic!("SSE should contain one response.failed event");
+    }
+
+    #[test]
+    fn refusals_keep_content_and_signal_filtered_streams_with_or_without_done() {
+        for finish in ["stop", "content_filter"] {
+            for suffix in ["", "\n\ndata: [DONE]\n\n"] {
+                let mut converter = ChatSseToResponsesConverter::default();
+                let first = json!({"choices":[{"delta":{"refusal":"cannot "}}]});
+                let last =
+                    json!({"choices":[{"delta":{"refusal":"answer"},"finish_reason":finish}]});
+                let mut output = converter
+                    .push_bytes(format!("data: {first}\n\ndata: {last}{suffix}").as_bytes());
+                output.extend(converter.finish());
+                let sse = String::from_utf8(output).unwrap();
+                assert_eq!(converter.has_failed(), finish == "content_filter");
+                assert_eq!(sse.matches("event: response.refusal.delta").count(), 2);
+                assert_eq!(sse.matches("event: response.refusal.done").count(), 1);
+                if finish == "stop" {
+                    let event = completed_response_from_sse(&sse);
+                    assert_eq!(
+                        event["response"]["output"][0]["content"],
+                        json!([{"type":"refusal","refusal":"cannot answer"}])
+                    );
+                } else {
+                    let event = failed_response_from_sse(&sse);
+                    assert!(
+                        event["response"]["error"]["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("cannot answer")
+                    );
+                    assert!(!sse.contains("event: response.completed"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_chat_data_stops_conversion_but_heartbeats_are_ignored() {
+        for (middle, failure) in [
+            ("data: {bad", true),
+            ("data: []", true),
+            (
+                ": comment\n\ndata: \n\nevent: ping\ndata: heartbeat\n\ndata: [PING]",
+                false,
+            ),
+        ] {
+            let mut converter = ChatSseToResponsesConverter::default();
+            let stream = format!(
+                "data: {}\n\n{middle}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                json!({"choices":[{"delta":{"content":"A"}}]}),
+                json!({"choices":[{"delta":{"content":"C"},"finish_reason":"stop"}]}),
+            );
+            let mut output = Vec::new();
+            for chunk in stream.as_bytes().chunks(3) {
+                output.extend(converter.push_bytes(chunk));
+            }
+            output.extend(converter.finish());
+            let sse = String::from_utf8(output).unwrap();
+            assert_eq!(converter.has_failed(), failure);
+            if failure {
+                assert_eq!(sse.matches("event: response.failed").count(), 1);
+                assert!(!sse.contains("event: response.completed"));
+                assert!(!sse.contains("\"delta\":\"C\""));
+            } else {
+                let event = completed_response_from_sse(&sse);
+                assert_eq!(event["response"]["output"][0]["content"][0]["text"], "AC");
+            }
+        }
     }
 
     #[test]
@@ -19955,6 +20194,42 @@ pub(crate) mod response_compatibility_tests {
     }
 
     #[test]
+    fn original_images_keep_detail_and_unresolvable_file_references_are_rejected() {
+        for (detail, expected) in [("low", "low"), ("high", "high"), ("original", "high")] {
+            let request = json!({"model":"m", "input":[{"role":"user", "content":[
+                {"type":"input_image","image_url":"https://example.test/a.png","detail":detail}
+            ]}]});
+            let chat = responses_to_chat_completions(request).unwrap();
+            assert_eq!(
+                chat["messages"][0]["content"][0]["image_url"]["detail"],
+                expected
+            );
+        }
+        let image = json!({"type":"input_image","file_id":"fixture-private-id"});
+        for input in [
+            json!([image]),
+            json!({"role":"user","content":[image]}),
+            json!({"role":"user","content":{
+                "type":"input_image","image_url":{"url":"  "},"file_id":"fixture-private-id"
+            }}),
+            json!([{"type":"function_call_output", "call_id":"c","output":[image]}]),
+            json!([{"type":"computer_call_output","output":{
+                "type":"computer_screenshot","file_id":"fixture-private-id"
+            }}]),
+        ] {
+            let request = json!({"model":"m","input":input});
+            for error in [
+                responses_to_chat_completions(request.clone()).unwrap_err(),
+                crate::gemini_bridge::responses_to_gemini_request(request).unwrap_err(),
+            ] {
+                let message = error.to_string();
+                assert!(message.contains("file_id"));
+                assert!(!message.contains("fixture-private-id"));
+            }
+        }
+    }
+
+    #[test]
     fn responses_to_chat_omits_implicit_auto_tool_choice_but_keeps_explicit_ones() {
         let base = |choice: Value| {
             json!({
@@ -19973,7 +20248,17 @@ pub(crate) mod response_compatibility_tests {
         let null_choice = responses_to_chat_completions(base(Value::Null)).unwrap();
         assert!(null_choice.get("tool_choice").is_none(), "null 不应发给 Chat 上游：{null_choice}");
 
-        assert_eq!(responses_to_chat_completions(base(json!("none"))).unwrap()["tool_choice"], "none");
+        let disabled = responses_to_chat_completions(base(json!("none"))).unwrap();
+        assert_eq!(disabled["tool_choice"], "none");
+        assert!(disabled.get("tools").is_none());
+        let mut same_prompt = base(json!("none"));
+        same_prompt["input"] = json!([{"role":"user", "content":COMPACTION_SUMMARY_INSTRUCTION}]);
+        let disabled = responses_to_chat_completions(same_prompt).unwrap();
+        assert_eq!(disabled["tool_choice"], "none");
+        assert!(disabled.get("tools").is_none());
+        assert!(responses_to_chat_completions(base(json!({
+            "type":"function", "name":"missing"
+        }))).is_err());
         assert_eq!(responses_to_chat_completions(base(json!("required"))).unwrap()["tool_choice"], "required");
         assert_eq!(
             responses_to_chat_completions(base(json!({ "type": "function", "name": "get_time" })))
@@ -22089,6 +22374,21 @@ mod proxy_auto_retry_tests {
     }
 
     #[test]
+    fn failed_status_in_a_completed_envelope_is_not_a_successful_receipt() {
+        let mut transformer = ResponsesSseTransformer::default();
+        let event = json!({"type":"response.completed","response":{
+            "status":"failed", "error":{"code":"server_error","message":"fixture denial"}
+        }});
+        let out = transformer.push_bytes(format!("data: {event}\n\n").as_bytes());
+        let frame = String::from_utf8(out).unwrap();
+        assert!(frame.contains("event: response.failed"));
+        assert!(frame.contains("fixture denial"));
+        assert!(transformer.has_failed());
+        assert!(!transformer.has_completed());
+        assert!(transformer.final_response_usage().is_none());
+    }
+
+    #[test]
     fn native_eof_requires_explicit_valid_terminal_json() {
         for tail in [
             "event: response.completed\ndata: {",
@@ -22827,6 +23127,20 @@ impl ResponsesSseTransformer {
             None | Some("" | "message") if untyped_stream_error(&data_json) => "error",
             other => other.unwrap_or_default(),
         };
+        // 有的中转用 completed 包装业务失败。原生透传和跨协议转换必须观察到同一终态。
+        if event_type == "response.completed"
+            && let Some(message) =
+                crate::gateway::chat_outbound::response_failure(&data_json["response"])
+        {
+            let mut failed = data_json;
+            failed["type"] = json!("response.failed");
+            failed["response"]["status"] = json!("failed");
+            if !failed["response"]["error"].is_object() {
+                failed["response"]["error"] = json!({"message": message});
+            }
+            let frame = format!("event: response.failed\ndata: {failed}\n\n");
+            return self.process_event_inner(frame.as_bytes(), normalize);
+        }
         if self.strip_backend_events && is_backend_private_event(event_type) {
             return Vec::new();
         }
@@ -24301,6 +24615,30 @@ mod image_policy_tests {
             };
             assert_eq!(image, &data, "{raw}");
             assert_eq!(vision.received_requests().await.unwrap().len(), index + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn send_as_is_preserves_detail_and_rejects_unusable_file_ids_in_each_bridge() {
+        let image = json!({
+            "type":"input_image", "image_url":"https://example.test/a.png", "detail":"low"
+        });
+        let input = json!({"role":"user", "content":image});
+        let chat = convert(RelayProtocol::ChatCompletions, "send-as-is", input.clone(), "", "")
+            .await
+            .unwrap();
+        assert_eq!(chat["messages"][0]["content"][0]["image_url"]["detail"], "low");
+        let gemini = convert(RelayProtocol::Gemini, "send-as-is", input, "", "")
+            .await
+            .unwrap();
+        assert_eq!(gemini["contents"][0]["parts"][0]["fileData"]["fileUri"], image["image_url"]);
+        for protocol in BRIDGES {
+            let input = json!([{"type":"function_call_output","call_id":"c","output":[
+                {"type":"input_image","file_id":"opaque-fixture"}
+            ]}]);
+            let error = convert(protocol, "send-as-is", input, "", "").await.unwrap_err();
+            assert!(error.downcast_ref::<VlmPreprocessError>().is_some_and(VlmPreprocessError::is_client_rejection));
+            assert!(!error.to_string().contains("opaque-fixture"));
         }
     }
 

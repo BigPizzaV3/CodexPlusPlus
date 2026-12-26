@@ -6,7 +6,7 @@ import { keepIfSame, usePolling } from "./use-polling";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppCore } from "./app-core";
 
-export type AutoTakeoverDeps = Pick<AppCore, "settings" | "run" | "call" | "showResultNotice" | "setSettings" | "route"> & {
+export type AutoTakeoverDeps = Pick<AppCore, "settings" | "settingsForm" | "run" | "call" | "showResultNotice" | "route"> & {
   saveSettingsValue: (next: BackendSettings, silent?: boolean) => Promise<BackendSettings | null>;
   setWatcher: Dispatch<SetStateAction<WatcherResult | null>>;
 };
@@ -14,11 +14,11 @@ export type AutoTakeoverDeps = Pick<AppCore, "settings" | "run" | "call" | "show
 /** 自动接管官方 App 的开关与状态轮询。 */
 export function useAutoTakeover({
   settings,
+  settingsForm,
   run,
   call,
   showResultNotice,
   saveSettingsValue,
-  setSettings,
   route,
   setWatcher,
 }: AutoTakeoverDeps) {
@@ -45,9 +45,8 @@ export function useAutoTakeover({
   /** 开关必须走既有设置保存链路，才能在设置文件里持久化并被守护线程读到。 */
   const setAutoTakeover = async (enabled: boolean) => {
     if (!settings) return;
-    const saved = await saveSettingsValue({ ...settings.settings, codexAppAutoTakeover: enabled }, false);
+    const saved = await saveSettingsValue({ ...settingsForm, codexAppAutoTakeover: enabled }, false);
     if (!saved) return;
-    setSettings((current) => (current ? { ...current, settings: saved } : current));
     if (enabled) {
       await refreshAutoTakeover(true, true);
     } else {

@@ -291,19 +291,27 @@ pub struct EnabledCodexAssets {
 
 /// 展开 `${extensionDir}`、`${config.键}`。
 fn expand(text: &str, root: &Path, config: &Value) -> String {
-    let mut out = text.replace("${extensionDir}", &root.to_string_lossy());
-    while let Some(start) = out.find("${config.") {
-        let Some(end) = out[start..].find('}').map(|end| start + end) else {
-            break;
-        };
-        let key = &out[start + "${config.".len()..end];
-        let replacement = match config.get(key) {
-            Some(Value::String(text)) => text.clone(),
-            Some(Value::Null) | None => String::new(),
-            Some(other) => other.to_string(),
-        };
-        out.replace_range(start..=end, &replacement);
+    // 仅扫描原模板。配置和路径里的占位符属于数据，不能二次展开或递归替换。
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((prefix, tail)) = rest.split_once("${") {
+        out.push_str(prefix);
+        if let Some(after) = tail.strip_prefix("extensionDir}") {
+            out.push_str(&root.to_string_lossy());
+            rest = after;
+        } else if let Some((key, after)) = tail.strip_prefix("config.").and_then(|value| value.split_once('}')) {
+            match config.get(key) {
+                Some(Value::String(value)) => out.push_str(value),
+                Some(Value::Null) | None => {}
+                Some(other) => out.push_str(&other.to_string()),
+            }
+            rest = after;
+        } else {
+            out.push_str("${");
+            rest = tail;
+        }
     }
+    out.push_str(rest);
     out
 }
 
@@ -355,17 +363,44 @@ fn snake_case(key: &str) -> String {
     out
 }
 
-/// 同步状态：记下自己写过的配置项名，下次只增删这些。
+/// 归属只在同一 Codex home 下成立，且必须和上次写入的内容一致。
+/// 旧版全局 state.json 只有名称，不能据此接管任何 home 的同名条目。
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct SyncState {
-    #[serde(default)]
-    mcp_servers: Vec<String>,
-    #[serde(default)]
-    agents: Vec<String>,
+    mcp_servers: BTreeMap<String, String>,
+    agents: BTreeMap<String, String>,
+    role_files: BTreeMap<String, String>,
 }
 
-fn sync_dir(manager: &UserScriptManager) -> PathBuf {
-    manager.tool_exec_dir().with_file_name(".codex-sync")
+fn sync_dir(manager: &UserScriptManager, home: &Path) -> anyhow::Result<PathBuf> {
+    let home = home.canonicalize()?;
+    let key = crate::update::sha256_hex(home.as_os_str().as_encoded_bytes());
+    Ok(manager.tool_exec_dir().with_file_name(".codex-sync").join(key))
+}
+
+pub(crate) fn read_optional_text(path: &Path) -> anyhow::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("无法读取 {}", path.display())),
+    }
+}
+
+pub(crate) fn write_if_unchanged(path: &Path, before: Option<&str>, after: &str) -> anyhow::Result<()> {
+    if before == Some(after) {
+        return Ok(());
+    }
+    if read_optional_text(path)?.as_deref() != before {
+        anyhow::bail!("{} 在同步期间被修改，未覆盖", path.display());
+    }
+    crate::settings::atomic_write_secret(path, after.as_bytes())
+        .with_context(|| format!("无法写入 {}", path.display()))
+}
+
+fn entry_fingerprint(item: &Item) -> String {
+    // into_value 会递归包含子表，直接格式化 Table 会漏掉 [mcp_servers.*.env] 等嵌套内容。
+    let value = item.clone().into_value().expect("配置项有值");
+    crate::update::sha256_hex(value.to_string().as_bytes())
 }
 
 /// 把 config.toml 文本里 Codex++ 拥有的 agents / mcp_servers 条目调整成 `wanted`。
@@ -395,23 +430,31 @@ fn sync_config_text(
             .get_mut(section)
             .and_then(Item::as_table_mut)
             .with_context(|| format!("{section} 必须是 TOML 表，未修改配置"))?;
-        for name in owned {
-            if !wanted.contains_key(name) {
-                table.remove(name);
+        for (name, fingerprint) in owned {
+            if !wanted.contains_key(name) && let Some(current) = table.get(name) {
+                if entry_fingerprint(current) == *fingerprint {
+                    table.remove(name);
+                } else {
+                    conflicts.push(format!("{section}.{name}"));
+                }
             }
         }
         for (name, entry) in wanted {
-            let ours = owned.contains(name);
-            if table.contains_key(name) && !ours {
-                conflicts.push(format!("{section}.{name}"));
-                continue;
+            let entry = Item::Table(entry.clone());
+            let fingerprint = entry_fingerprint(&entry);
+            if let Some(current) = table.get(name) {
+                let existing = entry_fingerprint(current);
+                if owned.get(name) != Some(&existing) {
+                    conflicts.push(format!("{section}.{name}"));
+                    continue;
+                }
+                if existing == fingerprint {
+                    out.insert(name.clone(), fingerprint);
+                    continue;
+                }
             }
-            // 已有且内容一致就不动，保留原有格式。
-            let same = table.get(name).and_then(Item::as_table).is_some_and(|existing| existing.to_string() == entry.to_string());
-            if !same {
-                table.insert(name, Item::Table(entry.clone()));
-            }
-            out.push(name.clone());
+            table.insert(name, entry);
+            out.insert(name.clone(), fingerprint);
         }
     }
     Ok((document.to_string(), next))
@@ -543,10 +586,19 @@ fn sync_skills(home: &Path, wanted: &[(String, PathBuf)], report: &mut Map<Strin
 
 /// 把启用中拓展的技能、子 agent、MCP 服务器、全局指令同步进 Codex home。
 pub fn sync(home: &Path, manager: &UserScriptManager, enabled: &[EnabledCodexAssets]) -> anyhow::Result<Value> {
+    let _guard = crate::relay_config::native_auth_write_guard(home)?;
     let mut report = Map::new();
-    let state_dir = sync_dir(manager);
+    let state_dir = sync_dir(manager, home)?;
     let state_path = state_dir.join("state.json");
-    let state: SyncState = std::fs::read_to_string(&state_path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+    let state_text = read_optional_text(&state_path)?;
+    let mut state: SyncState = match state_text.as_deref() {
+        Some(text) => serde_json::from_str(text).context("无法读取拓展同步状态")?,
+        None => SyncState::default(),
+    };
+    let path = home.join("config.toml");
+    let before_config = read_optional_text(&path)?;
+    let agents_md = home.join("AGENTS.md");
+    let before_instructions = read_optional_text(&agents_md)?;
 
     // 技能。
     let skills = enabled
@@ -558,6 +610,7 @@ pub fn sync(home: &Path, manager: &UserScriptManager, enabled: &[EnabledCodexAss
     // 子 agent：角色配置文件写在 Codex++ 数据目录，config.toml 里只放描述和路径。
     let agents_dir = state_dir.join("agents");
     let mut agents = BTreeMap::new();
+    let mut roles = BTreeMap::new();
     for item in enabled {
         for agent in &item.assets.agents {
             let name = format!("{}-{}", item.id, agent.name);
@@ -571,12 +624,8 @@ pub fn sync(home: &Path, manager: &UserScriptManager, enabled: &[EnabledCodexAss
             if let Some(instructions) = &agent.instructions {
                 role["developer_instructions"] = value(expand(instructions, &item.root, &item.config));
             }
-            std::fs::create_dir_all(&agents_dir)?;
             let file = agents_dir.join(format!("{name}.toml"));
-            let text = role.to_string();
-            if std::fs::read_to_string(&file).ok().as_deref() != Some(text.as_str()) {
-                crate::settings::atomic_write(&file, text.as_bytes())?;
-            }
+            roles.insert(name.clone(), role.to_string());
             let mut entry = Table::new();
             entry["description"] = value(agent.description.as_str());
             entry["config_file"] = value(file.to_string_lossy().as_ref());
@@ -588,13 +637,6 @@ pub fn sync(home: &Path, manager: &UserScriptManager, enabled: &[EnabledCodexAss
                 entry["nickname_candidates"] = value(list);
             }
             agents.insert(name, entry);
-        }
-    }
-    // 不再需要的角色文件顺手删掉（只删自己目录里的单个文件）。
-    for entry in std::fs::read_dir(&agents_dir).into_iter().flatten().flatten() {
-        let stem = entry.path().file_stem().map(|stem| stem.to_string_lossy().to_string()).unwrap_or_default();
-        if !agents.contains_key(&stem) {
-            let _ = std::fs::remove_file(entry.path());
         }
     }
 
@@ -612,24 +654,52 @@ pub fn sync(home: &Path, manager: &UserScriptManager, enabled: &[EnabledCodexAss
             servers.insert(format!("{}-{}", item.id, server.name), entry);
         }
     }
-    let path = home.join("config.toml");
-    let before = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error).context("无法读取 Codex 配置"),
-    };
+    // 先核对角色文件，再决定能否接管对应的 [agents.*]。手改过的角色随其配置一起保留。
     let mut conflicts = Vec::new();
-    let (updated, next_state) = sync_config_text(&before, &state, &agents, &servers, &mut conflicts)?;
-    if updated != before {
-        if std::fs::read_to_string(&path).unwrap_or_default() != before {
-            anyhow::bail!("Codex 配置在同步期间被修改，未覆盖");
+    let mut old_roles = BTreeMap::new();
+    for name in agents.keys().chain(state.agents.keys()) {
+        if old_roles.contains_key(name) {
+            continue;
         }
-        crate::settings::atomic_write(&path, updated.as_bytes()).context("无法写入 Codex 配置")?;
+        anyhow::ensure!(
+            !name.is_empty() && name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'),
+            "拓展同步状态中有无效的角色名"
+        );
+        let file = agents_dir.join(format!("{name}.toml"));
+        old_roles.insert(name.clone(), read_optional_text(&file)?);
     }
-    std::fs::create_dir_all(&state_dir)?;
-    crate::settings::atomic_write(&state_path, serde_json::to_string_pretty(&next_state)?.as_bytes())?;
-    report.insert("agents".into(), json!(next_state.agents));
-    report.insert("mcpServers".into(), json!(next_state.mcp_servers));
+    for (name, previous) in &old_roles {
+        if let Some(text) = previous
+            && state.role_files.get(name) != Some(&crate::update::sha256_hex(text.as_bytes()))
+        {
+            conflicts.push(format!("agents.{name}"));
+            state.agents.remove(name);
+            agents.remove(name);
+        }
+    }
+    let (updated, mut next_state) = sync_config_text(
+        before_config.as_deref().unwrap_or_default(), &state, &agents, &servers, &mut conflicts,
+    )?;
+    for name in next_state.agents.keys() {
+        let role = &roles[name];
+        let file = agents_dir.join(format!("{name}.toml"));
+        write_if_unchanged(&file, old_roles[name].as_deref(), role)?;
+        next_state.role_files.insert(name.clone(), crate::update::sha256_hex(role.as_bytes()));
+    }
+    if before_config.is_some() || !updated.is_empty() {
+        write_if_unchanged(&path, before_config.as_deref(), &updated)?;
+    }
+    write_if_unchanged(&state_path, state_text.as_deref(), &serde_json::to_string_pretty(&next_state)?)?;
+    for name in state.agents.keys() {
+        if !next_state.agents.contains_key(name) && !conflicts.contains(&format!("agents.{name}")) {
+            let file = agents_dir.join(format!("{name}.toml"));
+            if old_roles[name].is_some() && read_optional_text(&file)? == old_roles[name] {
+                std::fs::remove_file(file)?;
+            }
+        }
+    }
+    report.insert("agents".into(), json!(next_state.agents.keys().collect::<Vec<_>>()));
+    report.insert("mcpServers".into(), json!(next_state.mcp_servers.keys().collect::<Vec<_>>()));
     if !conflicts.is_empty() {
         report.insert("conflicts".into(), json!(conflicts));
     }
@@ -639,18 +709,11 @@ pub fn sync(home: &Path, manager: &UserScriptManager, enabled: &[EnabledCodexAss
         .iter()
         .filter_map(|item| item.assets.instructions.as_ref().map(|text| format!("## {}\n\n{}", item.name, expand(text, &item.root, &item.config).trim())))
         .collect::<Vec<_>>();
-    let agents_md = home.join("AGENTS.md");
-    let before = std::fs::read_to_string(&agents_md).unwrap_or_default();
+    let before = before_instructions.as_deref().unwrap_or_default();
     let block = (!blocks.is_empty()).then(|| blocks.join("\n\n"));
     if block.is_some() || before.contains(INSTRUCTIONS_START) {
-        let after = sync_instructions_text(&before, block.as_deref());
-        if after != before {
-            if after.trim().is_empty() && !agents_md.exists() {
-                // 没有原文件、也没有要写的：什么都不做。
-            } else {
-                crate::settings::atomic_write(&agents_md, after.as_bytes()).context("无法写入 AGENTS.md")?;
-            }
-        }
+        let after = sync_instructions_text(before, block.as_deref());
+        write_if_unchanged(&agents_md, before_instructions.as_deref(), &after)?;
     }
     report.insert("instructions".into(), json!(blocks.len()));
     Ok(Value::Object(report))

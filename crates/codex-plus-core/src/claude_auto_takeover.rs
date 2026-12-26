@@ -19,7 +19,6 @@
 //! 纯逻辑（解析、分类、判据）无 IO，便于单测；探测与退出在文件后半部分，触发源在管理器进程。
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use crate::auto_takeover::{AppProbe, InstanceKey, SessionSnapshot, TakeoverDecision, TakeoverInputs};
 
@@ -195,7 +194,9 @@ impl ClaudeScan {
             ok: true,
             ..Self::default()
         };
-        for process in parse_listing(listing) {
+        let processes = parse_listing(listing);
+        scan.unreadable = processes.len() != listing.lines().filter(|line| !line.trim().is_empty()).count();
+        for process in processes {
             if process.command_line.is_empty() {
                 scan.unreadable = true;
                 continue;
@@ -231,6 +232,14 @@ impl ClaudeScan {
                 .mains
                 .iter()
                 .any(|(_, kind)| *kind != InstanceKind::EnhancedCopy)
+    }
+
+    fn mains_exited(&self) -> bool {
+        self.ok && !self.unreadable && !self.copy_running && self.mains.is_empty()
+    }
+
+    pub fn all_exited(&self) -> bool {
+        self.mains_exited() && self.children.is_empty()
     }
 
     pub fn command_line(&self, pid: u32) -> Option<&str> {
@@ -284,13 +293,13 @@ pub fn probe_from_scan(
     probe.app = match target {
         None => AppProbe::NotRunning,
         Some(pid) => match identity(pid) {
-            Some((key, age)) => {
+            Some((key, age)) if key.pid == pid && !key.lstart.trim().is_empty() => {
                 if !probe.attached {
                     probe.instance_age_secs = age;
                 }
                 AppProbe::Running(key)
             }
-            None => AppProbe::Unknown,
+            _ => AppProbe::Unknown,
         },
     };
     probe
@@ -384,25 +393,50 @@ pub fn scan_now() -> ClaudeScan {
     ClaudeScan::from_listing(listing.as_deref(), &copy_root())
 }
 
-/// 实例代际键（pid + 启动时刻）与已运行秒数。
-pub fn instance_identity(pid: u32) -> Option<(InstanceKey, Option<u64>)> {
-    match crate::watcher::inspect_process_instance(pid) {
-        crate::watcher::ProcessInstanceState::Running {
-            started_at_secs,
-            birth_id,
-        } => {
-            let incarnation = birth_id
-                .or_else(|| started_at_secs.map(|secs| secs.to_string()))
-                .unwrap_or_default();
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_secs())
-                .ok();
-            let age = started_at_secs.zip(now).map(|(started, now)| now.saturating_sub(started));
-            Some((InstanceKey::new(pid, incarnation), age))
-        }
-        _ => None,
+#[derive(Clone, Copy)]
+struct ProcessIdentity {
+    birth: u64,
+    started_secs: u64,
+    parent_pid: Option<u32>,
+}
+
+#[cfg(target_os = "macos")]
+fn process_identity(pid: u32) -> Option<ProcessIdentity> {
+    let identity = crate::watcher::macos_process_identity(pid).ok()??;
+    Some(ProcessIdentity {
+        birth: identity.birth_micros,
+        started_secs: identity.birth_micros / 1_000_000,
+        parent_pid: Some(identity.parent_pid),
+    })
+}
+
+#[cfg(windows)]
+fn process_identity(pid: u32) -> Option<ProcessIdentity> {
+    use crate::windows_integration::{VerifiedStopProcess, process_started_at_secs_from_birth_id};
+    let process = VerifiedStopProcess::capture(pid, false).ok()??;
+    if !process.is_alive().ok()? {
+        return None;
     }
+    Some(ProcessIdentity {
+        birth: process.birth_id,
+        started_secs: process_started_at_secs_from_birth_id(process.birth_id)?,
+        parent_pid: process.parent_id().ok(),
+    })
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn process_identity(_pid: u32) -> Option<ProcessIdentity> {
+    None
+}
+
+/// 必须读到精确出生时间才授权退出，空身份和按已运行秒数估算的时间都不能确定代际。
+pub fn instance_identity(pid: u32) -> Option<(InstanceKey, Option<u64>)> {
+    let identity = process_identity(pid)?;
+    let age = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|now| now.as_secs().saturating_sub(identity.started_secs));
+    Some((InstanceKey::new(pid, identity.birth.to_string()), age))
 }
 
 /// 扫描 + 折算，一步到位。返回扫描结果给调用方复用（退出时要用命令行定位应用）。
@@ -437,9 +471,12 @@ pub fn check_launch_ready() -> Result<(), (&'static str, String)> {
 }
 
 /// 接管失败时把官方 Claude 原样开回去（不带任何参数），别让用户什么都没有。
-pub fn reopen_official() -> anyhow::Result<()> {
+pub fn reopen_official_if(allowed: impl Fn() -> bool) -> anyhow::Result<()> {
     let status = crate::claude_local_backend::status()?;
     anyhow::ensure!(status.supported, "未检测到官方 Claude Desktop");
+    if !scan_now().all_exited() || !allowed() {
+        anyhow::bail!("接管已取消或另有 Claude 在运行，已跳过重开");
+    }
     claude_local::launch_claude(Path::new(&status.source_app), |_| {})
 }
 
@@ -450,147 +487,165 @@ pub enum ExitStage {
     Graceful,
     /// macOS：SIGTERM（Electron 照样走退出流程）；Windows 同 Kill。
     Terminate,
-    /// macOS：SIGKILL；Windows：`taskkill /F /T`。
+    /// macOS：SIGKILL；Windows：对已核验的单个进程句柄调用 TerminateProcess。
     Kill,
 }
 
-/// macOS 上从主进程命令行取出 `.app` 路径（`…/Claude.app/Contents/MacOS/Claude …`）。
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn macos_bundle_path(command_line: &str) -> Option<&str> {
-    let index = command_line.find("/Contents/MacOS/Claude")?;
-    let bundle = &command_line[..index];
-    bundle.ends_with(".app").then_some(bundle)
+struct TrackedProcess {
+    process: ClaudeProcess,
+    birth: u64,
 }
 
-/// 发送终止信号前再次核对 PID 仍指向预期的非副本 Claude 进程，防止 PID 复用误杀无关进程。
-fn pid_matches_claude_process(scan: &ClaudeScan, pid: u32, expected_command_line: &str) -> bool {
-    if !scan.ok || expected_command_line.trim().is_empty() {
-        return false;
+/// 只包含退出前已确认属于该主进程的子进程。退出后不再从新扫描结果扩充清理范围。
+pub struct ClaudeExitTarget {
+    main: TrackedProcess,
+    children: Vec<TrackedProcess>,
+}
+
+impl ClaudeExitTarget {
+    pub fn capture(scan: &ClaudeScan, instance: &InstanceKey) -> Option<Self> {
+        Self::capture_with(scan, instance, process_identity)
     }
-    let expected_exe = arguments(expected_command_line).into_iter().next();
-    let matches_line = |actual: &str| {
-        if actual == expected_command_line {
-            return true;
+
+    fn capture_with(
+        scan: &ClaudeScan,
+        instance: &InstanceKey,
+        identity: impl Fn(u32) -> Option<ProcessIdentity>,
+    ) -> Option<Self> {
+        let [(main, InstanceKind::Official)] = scan.mains.as_slice() else {
+            return None;
+        };
+        if !scan.ok || scan.unreadable || scan.copy_running || main.pid != instance.pid {
+            return None;
         }
-        let actual_exe = arguments(actual).into_iter().next();
-        match (expected_exe.as_deref(), actual_exe.as_deref()) {
-            (Some(expected), Some(actual)) => {
-                !expected.is_empty() && normalized(expected) == normalized(actual)
-            }
-            _ => false,
-        }
-    };
-    if is_child_process(expected_command_line) {
-        scan.children
+        let birth = instance.lstart.parse::<u64>().ok().filter(|birth| *birth != 0)?;
+        let children = scan
+            .children
             .iter()
-            .any(|process| process.pid == pid && matches_line(&process.command_line))
-    } else {
-        scan.mains.iter().any(|(process, kind)| {
-            process.pid == pid
-                && *kind != InstanceKind::EnhancedCopy
-                && matches_line(&process.command_line)
+            .filter_map(|child| {
+                let info = identity(child.pid)?;
+                (info.parent_pid == Some(main.pid) && info.birth >= birth).then(|| TrackedProcess {
+                    process: child.clone(),
+                    birth: info.birth,
+                })
+            })
+            .collect();
+        if identity(main.pid)?.birth != birth {
+            return None;
+        }
+        Some(Self {
+            main: TrackedProcess {
+                process: main.clone(),
+                birth,
+            },
+            children,
         })
     }
-}
 
-/// 请某个官方 Claude 主进程退出。只发请求、不等待；返回请求是否发出去了。
-#[allow(unused_variables)]
-pub fn request_exit(pid: u32, command_line: &str, stage: ExitStage) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        return match stage {
-            ExitStage::Graceful => match macos_bundle_path(command_line) {
-                // 按 .app 路径发 quit，不按名字：名字可能解析到补丁副本或别的同名应用。
-                // `ignoring application responses`：Claude 弹「确定退出？」时不让 osascript 卡两分钟。
-                Some(bundle) => std::process::Command::new("osascript")
-                    .args([
-                        "-e",
-                        "on run argv",
-                        "-e",
-                        "ignoring application responses",
-                        "-e",
-                        "tell application (POSIX file (item 1 of argv) as text) to quit",
-                        "-e",
-                        "end ignoring",
-                        "-e",
-                        "end run",
-                        bundle,
-                    ])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .is_ok_and(|status| status.success()),
-                None => false,
-            },
-            ExitStage::Terminate | ExitStage::Kill => {
-                // 发信号前重新核对 PID 仍属于同一个 Claude 进程，防止 PID 复用误杀无关进程。
-                let live = scan_now();
-                if !pid_matches_claude_process(&live, pid, command_line) {
-                    return false;
+    /// 主进程换代、启动参数改变、出现其他主进程或扫描不完整时，停止整个退出流程。
+    pub fn main_still_running(&self, scan: &ClaudeScan) -> Option<bool> {
+        self.main_still_running_with(scan, process_identity, scan_now)
+    }
+
+    fn main_still_running_with(
+        &self,
+        scan: &ClaudeScan,
+        identity: impl FnOnce(u32) -> Option<ProcessIdentity>,
+        rescan: impl FnOnce() -> ClaudeScan,
+    ) -> Option<bool> {
+        if !scan.ok || scan.unreadable || scan.copy_running {
+            return None;
+        }
+        match scan.mains.as_slice() {
+            [] => Some(false),
+            [(process, InstanceKind::Official)] if process == &self.main.process => {
+                match identity(process.pid) {
+                    Some(current) => (current.birth == self.main.birth).then_some(true),
+                    // 进程可能恰好在扫描与读取代际之间退出。仅接受再次完整扫描证实的退出。
+                    None => rescan().mains_exited().then_some(false),
                 }
-                std::process::Command::new("/bin/kill")
-                    .args([
-                        if stage == ExitStage::Kill { "-KILL" } else { "-TERM" },
-                        &pid.to_string(),
-                    ])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .is_ok_and(|status| status.success())
             }
-        };
-    }
-    #[cfg(windows)]
-    {
-        let live = scan_now();
-        if !pid_matches_claude_process(&live, pid, command_line) {
-            return false;
+            _ => None,
         }
-        // Windows 上关掉窗口 Claude 可能只是缩到托盘；优雅请求无效时由调用方升级成强制结束。
-        return crate::windows_integration::close_process_tree(pid, stage != ExitStage::Graceful);
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        false
+
+    pub fn request_exit(&self, stage: ExitStage, allowed: impl Fn() -> bool) -> bool {
+        self.main_still_running(&scan_now()) == Some(true)
+            && allowed()
+            && signal_verified(&self.main, stage)
+    }
+
+    pub fn reap_children(&self, allowed: impl Fn() -> bool) -> usize {
+        self.reap_children_with(scan_now, process_identity, allowed, |child| {
+            signal_verified(child, ExitStage::Kill)
+        })
+    }
+
+    fn reap_children_with(
+        &self,
+        mut scan_now: impl FnMut() -> ClaudeScan,
+        identity: impl Fn(u32) -> Option<ProcessIdentity>,
+        allowed: impl Fn() -> bool,
+        mut signal: impl FnMut(&TrackedProcess) -> bool,
+    ) -> usize {
+        let mut reaped = 0;
+        for child in &self.children {
+            // 每次发信号前都重扫。用户可能在上一次清理后立即从 Dock / 开始菜单重开。
+            let scan = scan_now();
+            if !scan.mains_exited() || !allowed() {
+                break;
+            }
+            if scan.children.contains(&child.process)
+                && identity(child.process.pid).is_some_and(|current| current.birth == child.birth)
+                && signal(child)
+            {
+                reaped += 1;
+            }
+        }
+        reaped
     }
 }
 
-/// 主进程退了以后还剩下的子进程（Windows 的 crashpad 等）一并强制结束。
-/// 调用前已确认没有别的 Claude 主进程（只剩被退出实例的遗留），补丁副本的进程不在 `children` 里。
-pub fn reap_children(scan: &ClaudeScan) -> usize {
-    if scan.children.is_empty() {
-        return 0;
+#[cfg(target_os = "macos")]
+fn signal_verified(target: &TrackedProcess, stage: ExitStage) -> bool {
+    let pid = target.process.pid;
+    if stage == ExitStage::Graceful {
+        return crate::watcher::quit_macos_application(pid, target.birth);
     }
-    // 清理前重新扫描当前进程清单，只对仍然存活且匹配的 Claude 子进程发送终止信号。
-    let live = scan_now();
-    if !live.ok {
-        return 0;
+    if !process_identity(pid).is_some_and(|current| current.birth == target.birth) {
+        return false;
     }
-    let mut reaped = 0;
-    for child in &scan.children {
-        if !pid_matches_claude_process(&live, child.pid, &child.command_line) {
-            continue;
-        }
-        if request_exit(child.pid, &child.command_line, ExitStage::Kill) {
-            reaped += 1;
-        }
-    }
-    reaped
+    let signal = if stage == ExitStage::Kill {
+        libc::SIGKILL
+    } else {
+        libc::SIGTERM
+    };
+    // SAFETY: 只向刚刚复核过的正 PID 发送信号，不按进程名或进程组定位。
+    unsafe { libc::kill(pid as i32, signal) == 0 }
 }
 
-/// 等到除副本之外一个 Claude 进程都不剩（含子进程）。
-pub fn wait_all_exited(budget: Duration) -> bool {
-    let deadline = std::time::Instant::now() + budget;
-    loop {
-        let scan = scan_now();
-        if scan.ok && !scan.unreadable && !scan.any_non_copy_running() {
-            return true;
-        }
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(200));
+#[cfg(windows)]
+fn signal_verified(target: &TrackedProcess, stage: ExitStage) -> bool {
+    // 向已核验的句柄发送请求，避免 taskkill /T 在清单外继续枚举新子进程。
+    let Ok(Some(process)) = crate::windows_integration::VerifiedStopProcess::capture(
+        target.process.pid,
+        stage != ExitStage::Graceful,
+    ) else {
+        return false;
+    };
+    if process.birth_id != target.birth {
+        return false;
     }
+    if stage == ExitStage::Graceful {
+        process.request_main_close().unwrap_or(false)
+    } else {
+        process.terminate().is_ok()
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn signal_verified(_target: &TrackedProcess, _stage: ExitStage) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -821,26 +876,139 @@ mod tests {
         assert_eq!(launch_blocker(true, true, true, false, None), None);
     }
 
-    #[test]
-    fn macos_bundle_path_comes_from_the_main_command_line() {
-        assert_eq!(macos_bundle_path(FULL_MAC), Some("/Applications/Claude.app"));
-        assert_eq!(
-            macos_bundle_path("/Users/me/Applications/Claude.app/Contents/MacOS/Claude"),
-            Some("/Users/me/Applications/Claude.app")
-        );
-        assert_eq!(macos_bundle_path("/usr/local/bin/claude"), None);
+    fn fixture_identity(pid: u32) -> Option<ProcessIdentity> {
+        Some(ProcessIdentity {
+            birth: pid as u64 * 100,
+            started_secs: pid as u64,
+            parent_pid: Some(if pid == 13 { 999 } else { 10 }),
+        })
     }
 
     #[test]
-    fn pid_reverification_rejects_recycled_and_copy_processes() {
-        let live = scan(&[(10, OFFICIAL_MAC), (11, HELPER_MAC), (30, COPY_MAC)]);
-        assert!(pid_matches_claude_process(&live, 10, OFFICIAL_MAC));
-        assert!(pid_matches_claude_process(&live, 11, HELPER_MAC));
-        // PID 不再属于 Claude（或被复用为其他程序）时拒绝发信号。
-        assert!(!pid_matches_claude_process(&live, 99, OFFICIAL_MAC));
-        assert!(!pid_matches_claude_process(&live, 10, HELPER_MAC));
-        assert!(!pid_matches_claude_process(&live, 11, OFFICIAL_MAC));
-        assert!(!pid_matches_claude_process(&live, 30, COPY_MAC));
-        assert!(!pid_matches_claude_process(&ClaudeScan::default(), 10, OFFICIAL_MAC));
+    fn takeover_requires_a_readable_single_official_generation() {
+        let live = scan(&[(10, OFFICIAL_MAC), (11, HELPER_MAC)]);
+        for key in [
+            InstanceKey::new(10, ""),
+            InstanceKey::new(10, "999"),
+            InstanceKey::new(30, "1000"),
+        ] {
+            assert!(ClaudeExitTarget::capture_with(&live, &key, fixture_identity).is_none());
+        }
+        let instance = InstanceKey::new(10, "1000");
+        for unsafe_scan in [
+            ClaudeScan::default(),
+            scan(&[(10, OFFICIAL_MAC), (12, "")]),
+            scan(&[(10, OFFICIAL_MAC), (12, OFFICIAL_MAC)]),
+            scan(&[(10, OFFICIAL_MAC), (12, COPY_MAC)]),
+            scan(&[(10, FULL_MAC)]),
+        ] {
+            assert!(ClaudeExitTarget::capture_with(&unsafe_scan, &instance, fixture_identity).is_none());
+        }
+        assert_eq!(
+            probe_from_scan(&live, |pid| Some((InstanceKey::new(pid, ""), None))).app,
+            AppProbe::Unknown
+        );
+    }
+
+    #[test]
+    fn exit_during_generation_check_requires_a_fresh_complete_scan() {
+        let live = scan(&[(10, OFFICIAL_MAC)]);
+        let target =
+            ClaudeExitTarget::capture_with(&live, &InstanceKey::new(10, "1000"), fixture_identity).unwrap();
+        assert_eq!(
+            target.main_still_running_with(&live, fixture_identity, || panic!()),
+            Some(true)
+        );
+        let reused = |_| fixture_identity(20);
+        assert_eq!(target.main_still_running_with(&live, reused, || panic!()), None);
+        for uncertain in [ClaudeScan::default(), live.clone(), scan(&[(20, OFFICIAL_MAC)])] {
+            assert_eq!(
+                target.main_still_running_with(&live, |_| None, || uncertain),
+                None
+            );
+        }
+        assert_eq!(
+            target.main_still_running_with(&live, |_| None, || scan(&[])),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn reap_only_original_children_and_stop_when_a_main_reappears() {
+        let live = scan(&[
+            (10, OFFICIAL_MAC),
+            (11, HELPER_MAC),
+            (12, HELPER_MAC),
+            (13, HELPER_MAC),
+        ]);
+        let target =
+            ClaudeExitTarget::capture_with(&live, &InstanceKey::new(10, "1000"), fixture_identity).unwrap();
+        let orphaned = scan(&[
+            (11, HELPER_MAC),
+            (12, HELPER_MAC),
+            (13, HELPER_MAC),
+            (14, HELPER_MAC),
+        ]);
+        let reopened = scan(&[(20, OFFICIAL_MAC), (21, HELPER_MAC), (12, HELPER_MAC)]);
+        for unsafe_scan in [
+            ClaudeScan::default(),
+            scan(&[(11, HELPER_MAC), (12, "")]),
+            scan(&[(11, HELPER_MAC), (30, COPY_MAC)]),
+            scan(&[(11, &format!("{HELPER_MAC} --new"))]),
+            reopened.clone(),
+        ] {
+            assert_eq!(
+                target.reap_children_with(
+                    || unsafe_scan.clone(),
+                    fixture_identity,
+                    || true,
+                    |_| panic!("不应发信号")
+                ),
+                0
+            );
+        }
+        let reused = |pid| {
+            fixture_identity(pid).map(|old| ProcessIdentity {
+                birth: old.birth + 1,
+                ..old
+            })
+        };
+        assert_eq!(
+            target.reap_children_with(|| orphaned.clone(), reused, || true, |_| panic!("PID 已复用")),
+            0
+        );
+        assert_eq!(
+            target.reap_children_with(
+                || orphaned.clone(),
+                fixture_identity,
+                || false,
+                |_| panic!("已取消")
+            ),
+            0
+        );
+        let mut signalled = Vec::new();
+        let mut scans = [orphaned.clone(), reopened].into_iter();
+        let count = target.reap_children_with(
+            || scans.next().unwrap(),
+            fixture_identity,
+            || true,
+            |child| {
+                signalled.push((child.process.pid, child.birth));
+                true
+            },
+        );
+        assert_eq!(count, 1);
+        assert_eq!(signalled, vec![(11, 1100)]);
+        let mut original = Vec::new();
+        target.reap_children_with(
+            || orphaned.clone(),
+            fixture_identity,
+            || true,
+            |child| {
+                original.push(child.process.pid);
+                true
+            },
+        );
+        assert_eq!(original, vec![11, 12], "排除其他父进程和退出后新出现的子进程");
     }
 }

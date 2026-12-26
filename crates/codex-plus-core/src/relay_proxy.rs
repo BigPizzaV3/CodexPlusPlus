@@ -1,9 +1,8 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use serde_json::Value;
 
 fn path() -> PathBuf {
     #[cfg(test)]
@@ -35,35 +34,36 @@ impl Drop for ProxyPathTestScope {
     }
 }
 
-fn load() -> anyhow::Result<BTreeMap<String, String>> {
-    let path = path();
-    let Ok(text) = fs::read_to_string(&path) else {
-        return Ok(BTreeMap::new());
+fn load(path: &Path) -> anyhow::Result<BTreeMap<String, String>> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => return Ok(BTreeMap::new()),
+        Err(error) => return Err(error).context("relay-proxies.json 读取失败"),
     };
-    let value: Value = serde_json::from_str(&text).context("relay-proxies.json 解析失败")?;
-    Ok(value
-        .as_object()
-        .into_iter()
-        .flat_map(|object| object.iter())
-        .filter_map(|(id, value)| {
-            let proxy = value.as_str()?.trim();
-            (!proxy.is_empty()).then(|| (id.clone(), proxy.to_string()))
-        })
-        .collect())
+    serde_json::from_str(&text).context("relay-proxies.json 格式无效")
 }
 
 pub fn proxy_for_profile(profile_id: &str) -> Option<String> {
-    load().ok().and_then(|items| items.get(profile_id).cloned())
+    load(&path()).ok().and_then(|mut items| non_empty_proxy(items.remove(profile_id)))
+}
+
+pub fn read_profile_proxy(profile_id: &str) -> anyhow::Result<(Option<String>, bool)> {
+    let proxy = non_empty_proxy(load(&path())?.remove(profile_id));
+    let configured = proxy.is_some() || environment_proxy(profile_id).is_some();
+    Ok((proxy, configured))
 }
 
 /// 与实际 HTTP client 共用解析规则，配置生成不能只检查 sidecar 而漏掉环境覆盖。
 pub fn configured_proxy_for_profile(profile_id: &str) -> Option<String> {
+    proxy_for_profile(profile_id).or_else(|| environment_proxy(profile_id))
+}
+
+fn environment_proxy(profile_id: &str) -> Option<String> {
     let suffix = profile_id
         .chars()
         .map(|ch| if ch.is_ascii_alphanumeric() { ch.to_ascii_uppercase() } else { '_' })
         .collect::<String>();
-    proxy_for_profile(profile_id)
-        .or_else(|| non_empty_proxy(std::env::var(format!("CODEX_PLUS_PROXY_{suffix}")).ok()))
+    non_empty_proxy(std::env::var(format!("CODEX_PLUS_PROXY_{suffix}")).ok())
         .or_else(|| non_empty_proxy(std::env::var("CODEX_PLUS_PROXY").ok()))
 }
 
@@ -94,7 +94,9 @@ fn non_empty_proxy(value: Option<String>) -> Option<String> {
 pub fn set_proxy_for_profile(profile_id: &str, proxy: &str) -> anyhow::Result<()> {
     let profile_id = profile_id.trim();
     anyhow::ensure!(!profile_id.is_empty(), "供应商 ID 不能为空");
-    let mut items = load()?;
+    let path = path();
+    let _lock = crate::settings::lock_json_file(&path)?;
+    let mut items = load(&path)?;
     let proxy = proxy.trim();
     if proxy.is_empty() {
         items.remove(profile_id);
@@ -105,7 +107,6 @@ pub fn set_proxy_for_profile(profile_id: &str, proxy: &str) -> anyhow::Result<()
         reqwest::Proxy::all(proxy).context("供应商代理地址无效")?;
         items.insert(profile_id.to_string(), proxy.to_string());
     }
-    let path = path();
     if items.is_empty() {
         match fs::remove_file(&path) {
             Ok(()) => {}
@@ -113,10 +114,7 @@ pub fn set_proxy_for_profile(profile_id: &str, proxy: &str) -> anyhow::Result<()
             Err(error) => return Err(error.into()),
         }
     } else {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        crate::settings::atomic_write(&path, serde_json::to_string_pretty(&items)?.as_bytes())?;
+        crate::settings::atomic_write_secret(&path, serde_json::to_string_pretty(&items)?.as_bytes())?;
     }
     Ok(())
 }
@@ -125,6 +123,19 @@ pub fn set_proxy_for_profile(profile_id: &str, proxy: &str) -> anyhow::Result<()
 mod tests {
     use super::*;
     use crate::settings::RelayProfile;
+
+    #[test]
+    fn unreadable_or_invalid_proxies_are_never_overwritten() {
+        let state = tempfile::tempdir().unwrap();
+        let _scope = ProxyPathTestScope::new(state.path());
+        for bytes in [b"\xff".as_slice(), br#"{"other":false}"#, b"{"] {
+            fs::write(path(), bytes).unwrap();
+            assert!(read_profile_proxy("other").is_err());
+            assert!(set_proxy_for_profile("new", "direct").is_err());
+            assert!(set_proxy_for_profile("other", "").is_err());
+            assert_eq!(fs::read(path()).unwrap(), bytes);
+        }
+    }
 
     #[test]
     fn direct_profile_can_be_set_to_no_proxy() {

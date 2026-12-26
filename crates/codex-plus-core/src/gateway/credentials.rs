@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::bail;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::gateway::key_pool;
 use crate::gateway::quota::ProviderQuota;
@@ -19,6 +19,9 @@ use crate::gateway::store::{
     ProviderCredentials,
 };
 use crate::settings::{RelayAccount, RelayProfile};
+
+/// 自定义的供应商名和主账号标签可以不同。晋升时只保留与该登录身份绑定的打码标签。
+const PRIMARY_ACCOUNT_LABEL: &str = "primaryAccountLabel";
 
 /// 登录型账号的种类：`chatgpt`（官方通道），或凭据里记的种类（`copilot` / `grok` / `chatgpt-api` /
 /// 订阅的 `sub:<id>`）。API Key 供应商返回 None。
@@ -111,7 +114,7 @@ pub fn add_account(
             if !login.name.trim().is_empty() {
                 account.name = login.name.clone();
             }
-            return Ok((format!("已更新「{}」的登录。", account.name), account.id.clone()));
+            return Ok((format!("已更新「{}」的登录。", account.name), String::new()));
         }
         let number = (relay.accounts.len() + 2..)
             .find(|number| {
@@ -139,7 +142,6 @@ pub fn add_account(
         ))
     })?;
     if !account_id.is_empty() {
-        key_pool::forget_key(provider_id, &account_id);
         crate::gateway::quota::forget_credential(&format!(
             "{provider_id}{}{account_id}",
             crate::settings::ACCOUNT_REF_SEPARATOR
@@ -176,6 +178,16 @@ pub fn remove_account(
     provider_id: &str,
     credential_id: &str,
 ) -> anyhow::Result<GatewaySettings> {
+    remove_account_if_current(store, provider_id, credential_id, None)
+}
+
+/// 弹窗确认期间账号仍可能被其他入口移除或替换。在同一次存储更新中核对当前身份。
+pub fn remove_account_if_current(
+    store: &GatewayStore,
+    provider_id: &str,
+    credential_id: &str,
+    revision: Option<&str>,
+) -> anyhow::Result<GatewaySettings> {
     // 与原生登录选择串行，避免确认到写入之间发生账号替换。测试用的独立 store 不读默认设置。
     let is_native_store = store.path == GatewayStore::default_path()
         && store.load()?.provider(provider_id).is_some_and(|p| login_kind(&p.relay).as_deref() == Some("chatgpt"));
@@ -191,6 +203,13 @@ pub fn remove_account(
         };
         if provider.relay.accounts.is_empty() {
             bail!("这家只有一个账号；不用了请直接删除这家供应商");
+        }
+        if let Some(expected) = revision
+            && !key_pool::expand_keys(&provider.relay).iter().any(|candidate| {
+                candidate.key.key_id == credential_id && credential_revision(provider, &candidate.key) == expected
+            })
+        {
+            bail!("账号或分配设置有变化，请刷新后再移除");
         }
         if let Some(settings) = &settings {
             ensure_login_not_displaced(&provider.relay, credential_id, settings)?;
@@ -210,6 +229,26 @@ pub fn remove_account(
                 if let Some(baseline) = baseline { provider.extra.insert(key, baseline); }
             }
             provider.relay.auth_contents = next.auth_contents;
+            provider.relay.api_key.clear();
+            let name = provider.relay.name.trim();
+            let automatic_name = name.is_empty() || name == "主账号"
+                || ["ChatGPT", "Copilot", "GitHub Copilot", "SuperGrok", "ChatGPT API"]
+                    .iter()
+                    .any(|prefix| name == *prefix || (name.starts_with(prefix) && name.contains(" · ")));
+            let label = if next.name.trim().is_empty() {
+                "主账号".to_string()
+            } else {
+                next.name
+            };
+            provider.extra.remove(PRIMARY_ACCOUNT_LABEL);
+            if automatic_name {
+                provider.relay.name = label;
+            } else if let Some(identity) = account_fingerprint(&provider.relay) {
+                provider.extra.insert(PRIMARY_ACCOUNT_LABEL.into(), serde_json::json!({
+                    "identity": identity,
+                    "label": crate::gateway::accounts::mask_account_name(&label),
+                }));
+            }
             // 顶上来的账号换成第一个账号的凭据 id，它的设置跟着走；被移除的第一个账号的设置不留。
             let primary_id = primary_credential_id(&provider.relay);
             provider.credentials.settings.remove(key_pool::PRIMARY_KEY_ID);
@@ -260,7 +299,6 @@ pub fn remove_account(
         Ok(forgotten)
     })?;
     for key_id in forgotten {
-        key_pool::forget_key(provider_id, &key_id);
         let reference = if is_primary_credential(&key_id) {
             provider_id.to_string()
         } else {
@@ -421,8 +459,8 @@ pub(super) fn reconcile_api_key_settings(
 
 /// 保证一家供应商至少有一个凭据未被停用。
 ///
-/// 移除账号、删减 Key 或加载已被旧版写坏的配置后，可能出现剩余凭据全部为 `disabled: true`
-/// （只剩一个凭据时界面甚至没有停用开关可恢复）。按当前顺序恢复第一个凭据的启用状态，避免整家报 502。
+/// 移除账号、删减 Key 或加载已被旧版写坏的配置后，可能出现剩余凭据全部为 `disabled: true`。
+/// 按当前顺序恢复第一个凭据的启用状态，避免整家报 502。
 pub(crate) fn ensure_enabled_credential(provider: &mut GatewayProvider) -> bool {
     if provider.credentials.settings.is_empty() {
         return false;
@@ -474,21 +512,23 @@ pub fn set_order(
 ) -> anyhow::Result<GatewaySettings> {
     let (gateway, ()) = store.update(|gateway| {
         let provider = provider_mut(gateway, provider_id)?;
-        let mut current = key_pool::expand_keys(&provider.relay)
-            .into_iter()
-            .map(|candidate| candidate.key.key_id)
-            .collect::<Vec<_>>();
-        let mut wanted = ids.to_vec();
-        current.sort();
-        wanted.sort();
-        wanted.dedup();
-        if current != wanted || wanted.len() != ids.len() {
-            bail!("Key / 账号有变化，刷新后再排");
-        }
-        provider.credentials.order = ids.to_vec();
-        Ok(())
+        let current = key_pool::expand_keys(&provider.relay);
+        apply_order(&mut provider.credentials, &current, ids.to_vec())
     })?;
     Ok(gateway)
+}
+
+fn apply_order(
+    credentials: &mut ProviderCredentials,
+    current: &[key_pool::KeyCandidate],
+    ids: Vec<String>,
+) -> anyhow::Result<()> {
+    let mut known: HashSet<_> = current.iter().map(|candidate| &candidate.key.key_id).collect();
+    if current.len() != ids.len() || !ids.iter().all(|id| known.remove(id)) {
+        bail!("Key / 账号有变化，刷新后再排");
+    }
+    credentials.order = ids;
+    Ok(())
 }
 
 /// 设一个凭据的单独设置；全是默认值时删掉这一项。权重限 1–1000，额度上限限 1–100%。
@@ -498,7 +538,24 @@ pub fn set_credential_settings(
     credential_id: &str,
     settings: CredentialSettings,
 ) -> anyhow::Result<GatewaySettings> {
-    let mut settings = settings;
+    let (gateway, ()) = store.update(|gateway| {
+        let provider = provider_mut(gateway, provider_id)?;
+        let current = key_pool::expand_keys(&provider.relay);
+        apply_settings(&mut provider.credentials, &current, credential_id, settings)?;
+        validate_enabled(&provider.credentials, &current)
+    })?;
+    Ok(gateway)
+}
+
+fn apply_settings(
+    credentials: &mut ProviderCredentials,
+    current: &[key_pool::KeyCandidate],
+    credential_id: &str,
+    mut settings: CredentialSettings,
+) -> anyhow::Result<()> {
+    if !current.iter().any(|candidate| candidate.key.key_id == credential_id) {
+        bail!("这个 Key / 账号已经不在了，刷新后再试");
+    }
     settings.weight = settings.weight.map(|weight| weight.clamp(1, 1000));
     settings.used_percent_limit = settings.used_percent_limit.map(|limit| limit.clamp(1, 100));
     settings.models = settings
@@ -508,34 +565,70 @@ pub fn set_credential_settings(
         .filter(|model| !model.is_empty())
         .collect();
     settings.models.dedup();
+    if settings.is_default() {
+        credentials.settings.remove(credential_id);
+    } else {
+        credentials.settings.insert(credential_id.to_string(), settings);
+    }
+    Ok(())
+}
+
+fn validate_enabled(credentials: &ProviderCredentials, current: &[key_pool::KeyCandidate]) -> anyhow::Result<()> {
+    if current.iter().all(|candidate| {
+        credentials.settings_for(&candidate.key.key_id).is_some_and(|settings| settings.disabled)
+    }) {
+        bail!("至少要留一个 Key / 账号不停用；整家不用请关掉这家供应商");
+    }
+    Ok(())
+}
+
+fn ordered_candidates(provider: &GatewayProvider) -> Vec<key_pool::KeyCandidate> {
+    let mut candidates = key_pool::expand_keys(&provider.relay);
+    provider.credentials.sort_by_order(&mut candidates, |candidate| &candidate.key.key_id);
+    candidates
+}
+
+/// 进程内的编辑版本。只向界面给出随机种子生成的摘要，正常刷新 token 和额度不影响编辑。
+fn credential_revision(provider: &GatewayProvider, key: &key_pool::KeyRef) -> String {
+    use std::hash::{BuildHasher, RandomState};
+    static STATE: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
+    let settings = provider.credentials.settings_for(&key.key_id);
+    let version = STATE.get_or_init(RandomState::new).hash_one((key, provider.credentials.rotation, settings));
+    format!("{version:016x}")
+}
+
+/// 弹窗一次提交。expected 是原列表按显示顺序排列的编辑版本，order 只在调整了顺序时传入。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialChanges {
+    pub expected: Vec<String>,
+    pub order: Option<Vec<String>>,
+    pub rotation: Option<CredentialRotation>,
+    pub settings: BTreeMap<String, CredentialSettings>,
+}
+
+pub fn save_credentials(
+    store: &GatewayStore,
+    provider_id: &str,
+    changes: CredentialChanges,
+) -> anyhow::Result<GatewaySettings> {
     let (gateway, ()) = store.update(|gateway| {
         let provider = provider_mut(gateway, provider_id)?;
-        if !key_pool::expand_keys(&provider.relay)
-            .iter()
-            .any(|candidate| candidate.key.key_id == credential_id)
+        let current = ordered_candidates(provider);
+        if !current.iter().map(|candidate| credential_revision(provider, &candidate.key)).eq(changes.expected)
         {
-            bail!("这个 Key / 账号已经不在了，刷新后再试");
+            bail!("Key / 账号或分配设置有变化，请刷新后再保存");
         }
-        if settings.disabled
-            && key_pool::expand_keys(&provider.relay).iter().all(|candidate| {
-                candidate.key.key_id == credential_id
-                    || provider
-                        .credentials
-                        .settings_for(&candidate.key.key_id)
-                        .is_some_and(|other| other.disabled)
-            })
-        {
-            bail!("至少要留一个 Key / 账号不停用；整家不用请关掉这家供应商");
+        let credentials = &mut provider.credentials;
+        if let Some(order) = changes.order {
+            apply_order(credentials, &current, order)?;
         }
-        if settings.is_default() {
-            provider.credentials.settings.remove(credential_id);
-        } else {
-            provider
-                .credentials
-                .settings
-                .insert(credential_id.to_string(), settings);
+        credentials.rotation = changes.rotation;
+        for (id, settings) in changes.settings {
+            apply_settings(credentials, &current, &id, settings)?;
         }
-        Ok(())
+        // 唯一启用的凭据可在一次提交中换人，只验证全部修改应用后的最终集合。
+        validate_enabled(credentials, &current)
     })?;
     Ok(gateway)
 }
@@ -557,6 +650,7 @@ fn provider_mut<'a>(
 pub struct CredentialView {
     /// 凭据 id：设置、移除按它找。
     pub id: String,
+    pub revision: String,
     /// `account`（登录账号）或 `key`（API Key）。
     pub kind: &'static str,
     /// 打码后的账号名或 Key。
@@ -574,18 +668,20 @@ pub struct CredentialView {
 pub fn views(provider: &GatewayProvider) -> Vec<CredentialView> {
     let relay = &provider.relay;
     let masked_keys = crate::gateway::apply::provider_keys(relay);
-    let mut candidates = key_pool::expand_keys(relay);
-    provider
-        .credentials
-        .sort_by_order(&mut candidates, |candidate| candidate.key.key_id.as_str());
-    candidates
+    ordered_candidates(provider)
         .into_iter()
         .map(|candidate| {
             let view = &candidate.relay;
             let account = login_kind(view).is_some();
             let (label, note) = if account {
                 let name = if view.account_id.is_empty() {
-                    relay.name.clone()
+                    provider.extra.get(PRIMARY_ACCOUNT_LABEL)
+                        .filter(|entry| entry["identity"].as_str().is_some_and(|identity| {
+                            account_fingerprint(view).as_deref() == Some(identity)
+                        }))
+                        .and_then(|entry| entry["label"].as_str())
+                        .unwrap_or(&relay.name)
+                        .to_string()
                 } else {
                     relay
                         .accounts
@@ -608,6 +704,7 @@ pub fn views(provider: &GatewayProvider) -> Vec<CredentialView> {
             };
             CredentialView {
                 id: candidate.key.key_id.clone(),
+                revision: credential_revision(provider, &candidate.key),
                 kind: if account { "account" } else { "key" },
                 label,
                 note,

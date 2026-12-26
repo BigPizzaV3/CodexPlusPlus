@@ -68,13 +68,17 @@
 
   async function codexPlusEnhanceCurrentComposerPrompt(editor) {
     if (codexPlusEnhancePending) return;
-    const draft = codexPlusReadComposerText(editor).trim();
+    const original = codexPlusReadComposerText(editor);
+    const draft = original.trim();
     if (!draft) {
       if (typeof showToast === "function") {
         showToast(_composerHelperL("请先在输入框中填写提示词", "Type a prompt first before enhancing"));
       }
       return;
     }
+    const target = codexPlusComposerTarget(editor);
+    const href = window.location.href;
+    const owner = window.__codexPlusComposerHelpersCleanup;
     codexPlusEnhancePending = true;
     if (typeof showToast === "function") {
       showToast(_composerHelperL("正在增强提示词…", "Enhancing prompt…"));
@@ -85,7 +89,21 @@
       if (result?.status !== "ok" || !result?.enhanced) {
         throw new Error(result?.message || _composerHelperL("提示词增强失败", "Failed to enhance prompt"));
       }
-      codexPlusReplaceComposerText(editor, String(result.enhanced));
+      if (owner !== window.__codexPlusComposerHelpersCleanup) return;
+      const enhanced = String(result.enhanced);
+      const current = codexPlusComposerTarget(editor);
+      if (!target || !current || current.root !== target.root || current.threadId !== target.threadId
+        || current.hostId !== target.hostId || window.location.href !== href || !editor.isConnected
+        || (document.activeElement !== editor && !editor.contains(document.activeElement))
+        || codexPlusReadComposerText(editor) !== original) {
+        showToast(_composerHelperL("输入框已变化，可复制增强后的提示词", "The composer changed. Copy the enhanced prompt instead."), {
+          actionLabel: _composerHelperL("复制", "Copy"),
+          durationMs: 15000,
+          onAction: () => navigator.clipboard.writeText(enhanced),
+        });
+        return;
+      }
+      codexPlusReplaceComposerText(editor, enhanced);
       if (typeof showToast === "function") {
         showToast(_composerHelperL("提示词已增强（可按撤销键恢复原文）", "Prompt enhanced (Undo restores original)"));
       }

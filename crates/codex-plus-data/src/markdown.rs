@@ -1,7 +1,10 @@
+use crate::rollout;
+use crate::storage::table_columns;
 use codex_plus_core::models::{ExportResult, ExportStatus, SessionRef};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
-use std::fs;
+use std::collections::HashSet;
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -9,27 +12,126 @@ pub fn export_markdown_from_paths(
     db_paths: impl IntoIterator<Item = PathBuf>,
     session: &SessionRef,
 ) -> ExportResult {
+    export_markdown_in_home(db_paths, session, None)
+}
+
+pub fn export_markdown_in_home(
+    db_paths: impl IntoIterator<Item = PathBuf>,
+    session: &SessionRef,
+    home: Option<&Path>,
+) -> ExportResult {
     let thread_id = normalize_session_id(&session.session_id);
-    let mut result = failed(&thread_id, "未找到对应会话");
-    let mut saw_candidate = false;
-    for db_path in db_paths {
-        if !db_path.exists() {
+    let db_paths = db_paths.into_iter().collect::<Vec<_>>();
+    let mut references = db_paths.clone();
+    if let Some(home) = home {
+        references.extend(codex_plus_core::codex_sqlite::codex_session_db_paths_from_home(home));
+        references.sort();
+        references.dedup();
+    }
+    let mut candidates = Vec::new();
+    let mut error = None;
+    let mut supported = false;
+    // 各库的明确记录都优先于按文件名查找。空库不能抢先导出已被续接的旧分片。
+    for path in db_paths {
+        if !path.is_file() {
             continue;
         }
-        saw_candidate = true;
-        let candidate = MarkdownExportService::new(Some(db_path)).export(session);
-        if matches!(candidate.status, ExportStatus::Exported) {
-            return candidate;
-        }
-        if result.message == "未找到对应会话" || candidate.message != "未找到对应会话"
+        let home = home
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| rollout::home_for_db(&path));
+        let lookup = (|| -> anyhow::Result<ThreadLookup> {
+            let db = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            db.busy_timeout(Duration::from_millis(500))?;
+            lookup_thread_record(&db, &thread_id)
+        })();
+        let record = match lookup {
+            Ok(ThreadLookup::Found(record)) => Some(record),
+            Ok(ThreadLookup::Missing) => None,
+            Ok(ThreadLookup::Unsupported) => {
+                error.get_or_insert_with(|| "不支持当前本地存储结构".to_string());
+                continue;
+            }
+            Err(err) => {
+                error = Some(err.to_string());
+                continue;
+            }
+        };
+        supported = true;
+        candidates.push((home, record));
+    }
+    // 与分页列表使用相同的时间字段和优先级，时间相同时沿用候选库顺序。
+    candidates
+        .sort_by_key(|(_, record)| std::cmp::Reverse(record.as_ref().map(|row| row.updated_at_ms)));
+    for (home, record) in &candidates {
+        if let Some(record) = record
+            && let Some(raw) = record.rollout_path.as_ref().and_then(|path| path.to_str())
         {
-            result = candidate;
+            match rollout::recorded_path(Some(home), raw) {
+                Ok(Some(path)) => {
+                    return export_file(
+                        session,
+                        &thread_id,
+                        record.title.as_deref(),
+                        home,
+                        &path,
+                        &references,
+                    );
+                }
+                Ok(None) => {}
+                Err(err) => return failed(&thread_id, format!("读取 rollout 失败：{err}")),
+            }
         }
     }
-    if saw_candidate {
-        result
+    for (home, record) in candidates {
+        if crate::provider_sync::load_thread_tombstones(&home).contains(&thread_id) {
+            continue;
+        }
+        let path = record
+            .as_ref()
+            .and_then(|record| record.rollout_path.as_deref());
+        match rollout::discover(&home, &thread_id, path) {
+            Ok(Some(path)) => {
+                let title = record.as_ref().and_then(|record| record.title.as_deref());
+                return export_file(session, &thread_id, title, &home, &path, &references);
+            }
+            Ok(None) => {}
+            Err(err) => return failed(&thread_id, format!("读取 rollout 失败：{err}")),
+        }
+    }
+    if supported {
+        failed(&thread_id, "未找到对应会话")
     } else {
-        failed(&thread_id, "未配置本地 Codex 数据库")
+        failed(
+            &thread_id,
+            error.unwrap_or_else(|| "未配置本地 Codex 数据库".to_string()),
+        )
+    }
+}
+
+fn export_file(
+    session: &SessionRef,
+    id: &str,
+    title: Option<&str>,
+    home: &Path,
+    path: &Path,
+    references: &[PathBuf],
+) -> ExportResult {
+    let title = display_title(title.unwrap_or(&session.title));
+    let messages = match load_history(home, id, path, references) {
+        Ok(messages) if messages.is_empty() => return failed(id, "未找到可导出的用户或助手消息"),
+        Ok(messages) => messages,
+        Err(err) => return failed(id, format!("读取 rollout 失败：{err}")),
+    };
+    let filename = build_filename(&title, id);
+    ExportResult {
+        status: ExportStatus::Exported,
+        session_id: id.to_string(),
+        message: format!("已导出为 Markdown：{filename}"),
+        filename: Some(filename),
+        markdown: Some(render_markdown(&title, &messages)),
     }
 }
 
@@ -55,48 +157,7 @@ impl MarkdownExportService {
                 format!("数据库不存在：{}", db_path.to_string_lossy()),
             );
         }
-        let thread_id = normalize_session_id(&session.session_id);
-        let result = (|| -> anyhow::Result<ExportResult> {
-            let db = Connection::open_with_flags(
-                db_path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?;
-            db.busy_timeout(Duration::from_millis(500))?;
-            let record = match lookup_thread_record(&db, db_path, &thread_id)? {
-                ThreadLookup::Found(record) => record,
-                ThreadLookup::Missing => return Ok(failed(&thread_id, "未找到对应会话")),
-                ThreadLookup::Unsupported => {
-                    return Ok(failed(&thread_id, "不支持当前本地存储结构"));
-                }
-            };
-            let title = display_title(record.title.as_deref().unwrap_or(&session.title));
-            let Some(rollout_path) = record
-                .rollout_path
-                .filter(|path| !path.as_os_str().is_empty())
-            else {
-                return Ok(failed(&thread_id, "会话缺少 rollout 文件路径"));
-            };
-            if !rollout_path.is_file() {
-                return Ok(failed(
-                    &thread_id,
-                    format!("rollout 文件不存在：{}", rollout_path.to_string_lossy()),
-                ));
-            }
-            let messages = load_messages(&rollout_path)?;
-            if messages.is_empty() {
-                return Ok(failed(&thread_id, "未找到可导出的用户或助手消息"));
-            }
-            let filename = build_filename(&title, &thread_id);
-            let markdown = render_markdown(&title, &messages);
-            Ok(ExportResult {
-                status: ExportStatus::Exported,
-                session_id: thread_id.clone(),
-                message: format!("已导出为 Markdown：{filename}"),
-                filename: Some(filename),
-                markdown: Some(markdown),
-            })
-        })();
-        result.unwrap_or_else(|err| failed(&thread_id, format!("读取 rollout 失败：{err}")))
+        export_markdown_from_paths([db_path.clone()], session)
     }
 }
 
@@ -104,6 +165,7 @@ impl MarkdownExportService {
 struct ThreadRecord {
     title: Option<String>,
     rollout_path: Option<PathBuf>,
+    updated_at_ms: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -130,14 +192,15 @@ fn failed(session_id: &str, message: impl Into<String>) -> ExportResult {
     }
 }
 
-fn lookup_thread_record(
-    db: &Connection,
-    db_path: &Path,
-    thread_id: &str,
-) -> anyhow::Result<ThreadLookup> {
-    if has_columns(db, "threads", &["id", "title", "rollout_path"])? {
+fn lookup_thread_record(db: &Connection, thread_id: &str) -> anyhow::Result<ThreadLookup> {
+    let columns: HashSet<_> = table_columns(db, "threads")?.into_iter().collect();
+    if ["id", "title", "rollout_path"]
+        .iter()
+        .all(|name| columns.contains(*name))
+    {
+        let updated = crate::storage::thread_updated_at_expression(&columns);
         let row = db.query_row(
-            "SELECT title, rollout_path FROM threads WHERE id = ?1",
+            &format!("SELECT title, rollout_path, {updated} FROM threads WHERE id = ?1"),
             [thread_id],
             |row| {
                 Ok(ThreadRecord {
@@ -146,40 +209,19 @@ fn lookup_thread_record(
                         .get::<_, Option<String>>(1)?
                         .filter(|path| !path.trim().is_empty())
                         .map(PathBuf::from),
+                    updated_at_ms: row.get(2)?,
                 })
             },
         );
         return match row {
-            Ok(mut row) => {
-                // threads 记录的 rollout_path 可能已失效（例如会话被归档、文件被移到
-                // archived_sessions/），此时按会话 id 在本地会话目录里再找一次。
-                let recorded_is_file = row.rollout_path.as_deref().is_some_and(Path::is_file);
-                if !recorded_is_file {
-                    if let Some(found) =
-                        discover_rollout_path(db_path, thread_id, RolloutScan::FileNameOnly)?
-                    {
-                        row.rollout_path = Some(found);
-                    }
-                }
-                Ok(ThreadLookup::Found(row))
-            }
-            // threads 表里没有这一行时（如数据库缺行、多库只登记在另一个库），
-            // 只要 rollout 文件仍在 sessions/ 或 archived_sessions/ 下就照样导出。
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
-                match discover_rollout_path(db_path, thread_id, RolloutScan::FileNameOnly)? {
-                    Some(rollout_path) => Ok(ThreadLookup::Found(ThreadRecord {
-                        title: None,
-                        rollout_path: Some(rollout_path),
-                    })),
-                    None => Ok(ThreadLookup::Missing),
-                }
-            }
+            Ok(row) => Ok(ThreadLookup::Found(row)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(ThreadLookup::Missing),
             Err(err) => Err(err.into()),
         };
     }
 
-    if has_columns(db, "automation_runs", &["thread_id"])? {
-        let columns = table_columns(db, "automation_runs")?;
+    let columns = table_columns(db, "automation_runs")?;
+    if columns.iter().any(|name| name == "thread_id") {
         let title_expr = if columns.iter().any(|column| column == "thread_title") {
             "thread_title"
         } else if columns.iter().any(|column| column == "title") {
@@ -196,11 +238,8 @@ fn lookup_thread_record(
         return match row {
             Ok(title) => Ok(ThreadLookup::Found(ThreadRecord {
                 title,
-                rollout_path: discover_rollout_path(
-                    db_path,
-                    thread_id,
-                    RolloutScan::FileNameThenContents,
-                )?,
+                rollout_path: None,
+                updated_at_ms: None,
             })),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(ThreadLookup::Missing),
             Err(err) => Err(err.into()),
@@ -210,149 +249,79 @@ fn lookup_thread_record(
     Ok(ThreadLookup::Unsupported)
 }
 
-/// rollout 查找范围。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RolloutScan {
-    /// 只校验文件名包含会话 id 的 jsonl（codex 的 rollout 文件名自带会话 id），
-    /// 找不到也不整读其余文件，避免“会话确实不存在”时扫遍全部历史。
-    FileNameOnly,
-    /// 先按文件名命中，再回退到逐个读取 session_meta（自动化会话沿用的旧行为）。
-    FileNameThenContents,
-}
-
-/// 只读地在本地 codex 会话目录（sessions/、archived_sessions/）里按会话 id 找 rollout 文件。
-fn discover_rollout_path(
-    db_path: &Path,
-    thread_id: &str,
-    scan: RolloutScan,
-) -> anyhow::Result<Option<PathBuf>> {
-    for home in codex_home_candidates(db_path) {
-        let mut candidates = Vec::new();
-        collect_jsonl_files(&home.join("sessions"), &mut candidates)?;
-        collect_jsonl_files(&home.join("archived_sessions"), &mut candidates)?;
-        candidates.sort_by_key(|path| {
-            std::cmp::Reverse(
-                fs::metadata(path)
-                    .and_then(|metadata| metadata.modified())
-                    .ok(),
-            )
-        });
-        let (named, others): (Vec<_>, Vec<_>) = candidates.into_iter().partition(|path| {
-            !thread_id.is_empty()
-                && path
-                    .file_name()
-                    .and_then(|value| value.to_str())
-                    .is_some_and(|name| name.contains(thread_id))
-        });
-        // 文件名命中后仍用 session_meta 校验，避免 id 只是另一个 id 的子串时误匹配。
-        for path in named {
-            if rollout_matches_thread(&path, thread_id)? {
-                return Ok(Some(path));
-            }
-        }
-        if scan == RolloutScan::FileNameThenContents {
-            for path in others {
-                if rollout_matches_thread(&path, thread_id)? {
-                    return Ok(Some(path));
-                }
-            }
-        }
-    }
-    Ok(None)
-}
-
-fn codex_home_candidates(db_path: &Path) -> Vec<PathBuf> {
-    let mut homes = Vec::new();
-    for ancestor in db_path.ancestors().skip(1) {
-        if ancestor.join("sessions").is_dir() || ancestor.join("archived_sessions").is_dir() {
-            homes.push(ancestor.to_path_buf());
-        }
-    }
-    if homes.is_empty() {
-        if let Some(parent) = db_path.parent().and_then(Path::parent) {
-            homes.push(parent.to_path_buf());
-        }
-    }
-    homes
-}
-
-fn collect_jsonl_files(dir: &Path, output: &mut Vec<PathBuf>) -> anyhow::Result<()> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Ok(());
-    };
-    for entry in entries {
-        let path = entry?.path();
-        if path.is_dir() {
-            collect_jsonl_files(&path, output)?;
-        } else if path.extension().and_then(|value| value.to_str()) == Some("jsonl") {
-            output.push(path);
-        }
-    }
-    Ok(())
-}
-
-fn rollout_matches_thread(path: &Path, thread_id: &str) -> anyhow::Result<bool> {
-    for raw in fs::read_to_string(path)?.lines() {
-        if raw.trim().is_empty() {
-            continue;
-        }
-        let Ok(event) = serde_json::from_str::<Value>(raw) else {
-            continue;
+/// 沿同一逻辑会话的 history_base 逆向查找，再按时间顺序读各分片的有效前缀。
+fn load_history(
+    home: &Path,
+    id: &str,
+    current: &Path,
+    references: &[PathBuf],
+) -> anyhow::Result<Vec<Message>> {
+    rollout::verify_recorded(current, id)?;
+    let mut segments = vec![(current.to_owned(), None, None)];
+    let mut visited = HashSet::from([current.to_owned()]);
+    let mut files = None;
+    while let Some(meta) = rollout::header(&segments.last().unwrap().0)? {
+        anyhow::ensure!(meta.id == id, "rollout belongs to another session");
+        let Some(base) = meta.history_base else { break };
+        let Ok(base) = uuid::Uuid::parse_str(&base) else {
+            break;
         };
-        if event.get("type") != Some(&Value::String("session_meta".to_string())) {
-            continue;
+        if files.is_none() {
+            files = Some(rollout::files(home)?);
         }
-        let id = event
-            .get("payload")
-            .and_then(|payload| payload.get("id"))
-            .or_else(|| event.get("id"))
-            .and_then(Value::as_str)
-            .map(normalize_session_id)
-            .unwrap_or_default();
-        if id == thread_id {
-            return Ok(true);
+        let mut parent = None;
+        for path in files.as_ref().unwrap() {
+            if rollout::physical_id(path) != Some(base) || visited.contains(path) {
+                continue;
+            }
+            if rollout::header(path)?.is_some_and(|header| header.id == id) {
+                anyhow::ensure!(parent.is_none(), "ambiguous history base");
+                parent = Some(path.clone());
+            }
         }
+        let Some(parent) = parent else { break };
+        visited.insert(parent.clone());
+        segments.push((parent, meta.end_ordinal, meta.end_byte));
     }
-    Ok(false)
-}
-
-fn has_columns(db: &Connection, table: &str, columns: &[&str]) -> anyhow::Result<bool> {
-    let existing = table_columns(db, table)?;
-    if existing.is_empty() {
-        return Ok(false);
-    }
-    Ok(columns
-        .iter()
-        .all(|column| existing.iter().any(|existing| existing == column)))
-}
-
-fn table_columns(db: &Connection, table: &str) -> anyhow::Result<Vec<String>> {
-    if !db
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
-            [table],
-            |_| Ok(()),
-        )
-        .is_ok()
-    {
-        return Ok(Vec::new());
-    }
-    let mut stmt = db.prepare(&format!(
-        "PRAGMA table_info(\"{}\")",
-        table.replace('"', "\"\"")
-    ))?;
-    let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
-    Ok(columns.collect::<rusqlite::Result<Vec<_>>>()?)
-}
-
-fn load_messages(path: &Path) -> anyhow::Result<Vec<Message>> {
+    let owners = rollout::recorded_owners_in(home, references.iter().cloned())?;
     let mut messages = Vec::new();
-    for raw in fs::read_to_string(path)?.lines() {
+    for (path, ordinal, byte) in segments.into_iter().rev() {
+        if let Some(owner) = owners.get(&std::fs::canonicalize(&path)?) {
+            anyhow::ensure!(
+                matches!(owner, rollout::RolloutOwner::Known(owner) if owner == id),
+                "ambiguous rollout ownership"
+            );
+        }
+        messages.extend(load_messages(&path, id, ordinal, byte)?);
+    }
+    Ok(messages)
+}
+
+fn load_messages(
+    path: &Path,
+    id: &str,
+    ordinal: Option<u64>,
+    byte: Option<u64>,
+) -> anyhow::Result<Vec<Message>> {
+    let mut messages = Vec::new();
+    let mut consumed = 0;
+    for (index, line) in rollout::reader(path)?.split(b'\n').enumerate() {
+        let line = line?;
+        consumed += line.len() as u64 + 1;
+        if ordinal.is_some_and(|limit| index as u64 >= limit)
+            || byte.is_some_and(|limit| consumed > limit)
+        {
+            break;
+        }
+        let raw = std::str::from_utf8(&line)?;
         if raw.trim().is_empty() {
             continue;
         }
         let event: Value = serde_json::from_str(raw)?;
-        if event.get("type") != Some(&Value::String("response_item".to_string())) {
+        if let Some(owner) = rollout::session_meta_id(&event) {
+            anyhow::ensure!(owner == id, "rollout belongs to another session");
+        }
+        if event["type"] != "response_item" {
             continue;
         }
         let payload = &event["payload"];

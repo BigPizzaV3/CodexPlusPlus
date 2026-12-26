@@ -463,9 +463,12 @@ fn rate_limit_backoff(retry_after: Option<Duration>, consecutive: u32) -> Durati
 }
 
 /// 仅在配置存储的读写锁内同步。路由、排队和迟到的响应都只能查询，不能用旧快照改回当前身份。
-#[derive(Clone, Copy)]
 struct CredentialIdentity {
     value_hash: u64,
+    // 登录账号以稳定身份匹配；同一账号刷新令牌时只解除旧凭据的认证失败。
+    auth_hash: Option<u64>,
+    // 官方账号直接查共享身份的读数，避免旧请求写回的槽位映射指向另一位登录者。
+    usage_key: Option<String>,
     fingerprint: u64,
     position: usize,
 }
@@ -477,14 +480,20 @@ struct RegisteredKeys {
     account: bool,
     enabled: bool,
     settings: BTreeMap<String, CredentialSettings>,
+    limits: KeyLimits,
 }
 
 impl RegisteredKeys {
     fn sync_policy(&mut self, provider: &GatewayProvider) {
-        if self.enabled != provider.enabled || self.settings != provider.credentials.settings {
+        let limits = provider.key_limits();
+        if self.enabled != provider.enabled
+            || self.settings != provider.credentials.settings
+            || self.limits != limits
+        {
             self.enabled = provider.enabled;
             self.settings.clone_from(&provider.credentials.settings);
-            limit_notify().notify_waiters();
+            self.limits = limits;
+            notify_limits_changed();
         }
     }
 
@@ -611,10 +620,21 @@ fn account_key_id(relay: &RelayProfile, primary: &str) -> String {
     }
 }
 
-/// 官方登录（ChatGPT 账号）的凭据：401 只冷却一会儿，不按指纹永久停用。
-/// 第一个账号是 `official`，其余账号指纹记 0（token 由官方登录那边刷新，指纹不随之变化）。
-fn is_official_key(key: &KeyRef) -> bool {
-    key.key_id == OFFICIAL_KEY_ID || key.fingerprint == 0
+fn account_hash(relay: &RelayProfile) -> u64 {
+    super::credentials::account_fingerprint(relay)
+        .map_or_else(|| primary_fingerprint(relay), |identity| fingerprint(&identity))
+}
+
+fn account_identity(relay: &RelayProfile, scope: &str, key_id: &str, fallback: u64) -> u64 {
+    // 解析官方登录引用可能读配置，须先于 Key 池锁。
+    let value_hash = account_hash(relay);
+    let state = lock();
+    let Some(current) = state.registered.get(scope).filter(|keys| keys.account) else {
+        return fallback;
+    };
+    current.slots.get(key_id)
+        .filter(|slot| slot.value_hash == value_hash)
+        .map_or_else(|| next_identity(value_hash), |slot| slot.fingerprint)
 }
 
 /// 供应商的全部 Key（还没按健康状态过滤）。
@@ -632,12 +652,13 @@ pub fn expand_keys(relay: &RelayProfile) -> Vec<KeyCandidate> {
             .collect();
     }
     if crate::official_login::member_uses_official_login_transport(relay) {
+        let key_id = account_key_id(relay, OFFICIAL_KEY_ID);
         return vec![KeyCandidate {
             key: KeyRef {
                 relay_id: scope.to_owned(),
-                key_id: account_key_id(relay, OFFICIAL_KEY_ID),
+                fingerprint: account_identity(relay, scope, &key_id, 0),
+                key_id,
                 purpose: Default::default(),
-                fingerprint: 0,
             },
             relay: relay.clone(),
         }];
@@ -645,7 +666,7 @@ pub fn expand_keys(relay: &RelayProfile) -> Vec<KeyCandidate> {
     // 切到免鉴权或登录账号后，配置里可能还留着之前填写的命名 Key，不能再展开成可用候选。
     if !relay.account_id.is_empty()
         || relay.uses_no_auth()
-        || (!relay.api_keys.is_empty() && super::accounts::relay_account_kind(relay).is_some())
+        || super::accounts::relay_account_kind(relay).is_some()
     {
         let mut candidate = relay.clone();
         candidate.api_keys.clear();
@@ -653,12 +674,13 @@ pub fn expand_keys(relay: &RelayProfile) -> Vec<KeyCandidate> {
         if relay.uses_no_auth() {
             candidate.api_key.clear();
         }
+        let key_id = account_key_id(relay, PRIMARY_KEY_ID);
         return vec![KeyCandidate {
             key: KeyRef {
                 relay_id: scope.to_owned(),
-                key_id: account_key_id(relay, PRIMARY_KEY_ID),
+                fingerprint: account_identity(relay, scope, &key_id, primary_fingerprint(relay)),
+                key_id,
                 purpose: Default::default(),
-                fingerprint: primary_fingerprint(relay),
             },
             relay: candidate,
         }];
@@ -680,7 +702,7 @@ pub fn expand_keys(relay: &RelayProfile) -> Vec<KeyCandidate> {
                     .map_or(super::apply::DEFAULT_KEY_ID, |key| key.id.as_str());
                 api_key_identity(scope, name, fingerprint(&relay.api_key))
             } else {
-                primary_fingerprint(&relay)
+                account_identity(&relay, scope, PRIMARY_KEY_ID, primary_fingerprint(&relay))
             };
         return vec![KeyCandidate {
             key: KeyRef {
@@ -784,6 +806,12 @@ pub struct KeyOrder {
     pub waiting: Vec<WaitingKey>,
 }
 
+impl KeyOrder {
+    pub(super) fn is_empty(&self) -> bool {
+        self.available.is_empty() && self.waiting.is_empty()
+    }
+}
+
 /// 同 [`order_keys_with`]，另外交回冷却 / 熔断中的 Key 及其原因。
 ///
 /// `upstream_model` 是这次要发给这家的上游模型：只因别的模型被限流（429）而冷却的 Key 照常可用（#3229）。
@@ -839,7 +867,19 @@ pub(super) fn order_credentials_for(
     advance: bool,
     purpose: RequestPurpose,
 ) -> KeyOrder {
-    let rotation = credentials.rotation_or(global);
+    let mut order = eligible_credentials(relay, upstream_model, credentials, now, purpose);
+    sort_available(&mut order.available, relay, credentials, global, conversation, advance);
+    order
+}
+
+/// 先按凭据、模型和健康状态取候选；官方订阅还需在轮换或按权重分配之前去掉受限账号。
+pub(super) fn eligible_credentials(
+    relay: &RelayProfile,
+    upstream_model: &str,
+    credentials: &ProviderCredentials,
+    now: Instant,
+    purpose: RequestPurpose,
+) -> KeyOrder {
     let mut all = expand_keys(relay);
     credentials.sort_by_order(&mut all, |candidate| candidate.key.key_id.as_str());
     let all = all
@@ -856,7 +896,7 @@ pub(super) fn order_credentials_for(
                 })
         })
         .collect::<Vec<_>>();
-    let mut state = lock();
+    let state = lock();
     let mut available = Vec::new();
     let mut waiting = Vec::new();
     let mut soonest: Option<Duration> = None;
@@ -885,7 +925,20 @@ pub(super) fn order_credentials_for(
         }
         available.push(candidate);
     }
+    KeyOrder { available, soonest, waiting }
+}
+
+pub(super) fn sort_available(
+    available: &mut Vec<KeyCandidate>,
+    relay: &RelayProfile,
+    credentials: &ProviderCredentials,
+    global: KeyRotationMode,
+    conversation: Option<&str>,
+    advance: bool,
+) {
     if available.len() > 1 {
+        let rotation = credentials.rotation_or(global);
+        let mut state = lock();
         let scope = relay.gateway_key_scope.as_deref().unwrap_or(&relay.id);
         // 「用完再换」不粘：前面的凭据一恢复，对话就回到它上面。
         let sticky = conversation
@@ -952,11 +1005,6 @@ pub(super) fn order_credentials_for(
                 }
             }
         }
-    }
-    KeyOrder {
-        available,
-        soonest,
-        waiting,
     }
 }
 
@@ -1036,9 +1084,22 @@ pub(crate) struct DispatchPolicy {
     pub(super) cooldown_off: bool,
     pub(super) breaker_off: bool,
     pub(super) breaker_probe_at: Option<Instant>,
+    // 路由队列跟随供应商的最新限速。显式指定上限的独立调用和接管限速的拓展仍用传入值。
+    pub(super) use_registered_limits: bool,
 }
 
 impl DispatchPolicy {
+    fn limits_in(self, state: &PoolState, key: &KeyRef, planned: KeyLimits) -> KeyLimits {
+        if self.use_registered_limits && let Some(current) = state.registered.get(&key.relay_id) {
+            return current.limits;
+        }
+        planned
+    }
+
+    pub(super) fn limits(self, key: &KeyRef, planned: KeyLimits) -> KeyLimits {
+        self.limits_in(&lock(), key, planned)
+    }
+
     pub(crate) fn blocked(self, key: &KeyRef, model: &str, now: Instant) -> Option<&'static str> {
         let state = lock();
         let Some(slot) = state.runtime_slot(key) else {
@@ -1056,12 +1117,21 @@ impl DispatchPolicy {
         now: Instant,
     ) -> Option<&'static str> {
         // 排队、识图或等待重试期间，供应商开关和单 Key 的模型限制也可能被编辑。
-        if let Some(current) = state.registered.get(&slot.0)
-            && (!current.enabled || current.settings.get(&slot.1).is_some_and(|settings| {
-                settings.disabled || !settings.allows_model(model)
-            }))
-        {
-            return Some("key_disabled");
+        if let Some(current) = state.registered.get(&slot.0) {
+            let settings = current.settings.get(&slot.1);
+            if !current.enabled || settings.is_some_and(|s| s.disabled || !s.allows_model(model)) {
+                return Some("key_disabled");
+            }
+            if let Some(cap) = settings.and_then(|s| s.used_percent_limit) {
+                let usage_key = if current.account {
+                    current.slot(&slot.1).and_then(|login| login.usage_key.as_deref())
+                } else {
+                    Some(slot.0.as_str())
+                };
+                if usage_key.is_some_and(|key| super::quota::credential_limit_reached(key, cap)) {
+                    return Some("credential_quota");
+                }
+            }
         }
         let health = state.keys.get(slot)?;
         if health.manually_disabled || health.disabled_fingerprint == Some(key.fingerprint) {
@@ -1106,6 +1176,9 @@ pub fn record_failure_with_policy(
     let Some(slot) = state.runtime_slot(key) else {
         return class.should_failover();
     };
+    // 官方账号的 401 只短暂冷却。已登记的附加账号也有独立代次，不能再只看零指纹。
+    let official = key.key_id == OFFICIAL_KEY_ID || key.fingerprint == 0
+        || state.registered.get(&slot.0).is_some_and(|keys| keys.account && keys.slots.contains_key(OFFICIAL_KEY_ID));
     let entry = state.keys.entry(slot).or_default();
     entry.last_failure = Some(class.label().to_string());
     entry.last_failure_at_ms = Some(now_unix_ms());
@@ -1132,7 +1205,7 @@ pub fn record_failure_with_policy(
                 None => (now, until, clearable_ms),
             });
         }
-        FailureClass::AuthInvalid if is_official_key(key) => {
+        FailureClass::AuthInvalid if official => {
             entry.auth_cooldown_until = Some(now + OFFICIAL_AUTH_COOLDOWN);
         }
         FailureClass::AuthInvalid if !disable_on_auth_error => {
@@ -1379,6 +1452,8 @@ impl RegisteredKeys {
                 id.to_owned(),
                 CredentialIdentity {
                     value_hash,
+                    auth_hash: None,
+                    usage_key: None,
                     fingerprint,
                     position,
                 },
@@ -1448,6 +1523,8 @@ impl PoolState {
                 id.to_owned(),
                 CredentialIdentity {
                     value_hash,
+                    auth_hash: None,
+                    usage_key: None,
                     fingerprint,
                     position,
                 },
@@ -1503,46 +1580,78 @@ pub(super) fn register_provider(provider: &GatewayProvider) {
     let relay = &provider.relay;
     if super::apply::manages_api_keys(relay) {
         let slots = api_slots(relay);
-        if !slots.is_empty() {
-            let mut state = lock();
-            state.replace_api_keys(&relay.id, &slots);
-            if let Some(current) = state.registered.get_mut(&relay.id) {
-                current.sync_policy(provider);
-            }
+        // 只存了模型信息、尚未配置 Key 的 API 供应商没有登录槽位。移除已有 Key 时仍需注销旧请求。
+        let mut state = lock();
+        if slots.is_empty() && !state.registered.contains_key(&relay.id) {
             return;
         }
-    }
-    // 首次出现的账号仍沿用登录模块的 token 更新语义。原 API 供应商改作账号或免鉴权时，
-    // 只放行现有槽位，不能因为移除注册表把旧请求重新变为可用。
-    if !lock().registered.contains_key(&relay.id) {
+        state.replace_api_keys(&relay.id, &slots);
+        if let Some(current) = state.registered.get_mut(&relay.id) {
+            current.sync_policy(provider);
+        }
         return;
     }
-    let mut current = RegisteredKeys {
-        account: true,
-        enabled: provider.enabled,
-        settings: provider.credentials.settings.clone(),
-        ..Default::default()
-    };
-    for (position, candidate) in expand_keys(relay).into_iter().enumerate() {
-        let fingerprint = candidate.key.fingerprint;
-        current.slots.insert(
-            candidate.key.key_id,
-            CredentialIdentity {
-                value_hash: fingerprint,
-                fingerprint,
-                position,
-            },
-        );
-    }
+    // 首次读取也登记登录账号。只允许同一槽位的同一身份沿用代次，晋升或删后重加均换代。
+    let slots = relay.credential_views().iter().map(|view| {
+        let (primary, usage_key) = if crate::official_login::member_uses_official_login_transport(view) {
+            (OFFICIAL_KEY_ID, super::quota::official_usage_key(view))
+        } else {
+            (PRIMARY_KEY_ID, Some(view.credential_ref()))
+        };
+        (account_key_id(view, primary), account_hash(view), fingerprint(&view.auth_contents), usage_key)
+    }).collect::<Vec<_>>();
     let mut state = lock();
-    if state
-        .registered
-        .get(&relay.id)
-        .is_some_and(|keys| !keys.account)
+    if let Some(current) = state.registered.get_mut(&relay.id)
+        && current.account
+        && current.slots.len() == slots.len()
+        && slots.iter().all(|(id, identity, auth, _)| {
+            current.slots.get(id).is_some_and(|old| {
+                old.value_hash == *identity && old.auth_hash == Some(*auth)
+            })
+        })
     {
+        current.sync_policy(provider);
+        return;
+    }
+    if state.registered.get(&relay.id).is_some_and(|keys| !keys.account) {
         state.retire_provider(&relay.id);
     }
+    let mut current = state.registered.remove(&relay.id).unwrap_or_default();
+    current.account = true;
+    current.sync_policy(provider);
+    let mut previous = std::mem::take(&mut current.slots);
+    let mut changed = false;
+    for (position, (id, value_hash, auth_hash, usage_key)) in slots.into_iter().enumerate() {
+        let generation = match previous.remove(&id) {
+            Some(old) if old.value_hash == value_hash => {
+                if old.auth_hash != Some(auth_hash)
+                    && let Some(health) = state.keys.get_mut(&(relay.id.clone(), id.clone()))
+                {
+                    health.disabled_fingerprint = None;
+                    changed = true;
+                }
+                old.fingerprint
+            }
+            old => {
+                if old.is_some() {
+                    state.forget_key(&relay.id, &id);
+                }
+                changed = true;
+                next_identity(value_hash)
+            }
+        };
+        current.slots.insert(id, CredentialIdentity {
+            value_hash, auth_hash: Some(auth_hash), usage_key, fingerprint: generation, position,
+        });
+    }
+    for id in previous.keys() {
+        state.forget_key(&relay.id, id);
+        changed = true;
+    }
     state.registered.insert(relay.id.clone(), current);
+    if changed {
+        notify_limits_changed();
+    }
 }
 
 /// 空表注销所有旧候选，后续即使重用供应商 id 也要分配新的身份。
@@ -1752,6 +1861,11 @@ fn limit_notify() -> &'static tokio::sync::Notify {
     NOTIFY.get_or_init(tokio::sync::Notify::new)
 }
 
+/// 除释放并发名额外，限额、账号状态或读数的变化也会改变排队请求能否发送。
+pub(super) fn notify_limits_changed() {
+    limit_notify().notify_waiters();
+}
+
 /// 有名额被释放时会被唤醒的 future。排队方要先 `enable` 再检查名额，避免漏掉检查和等待之间的释放。
 pub fn limit_released() -> tokio::sync::futures::Notified<'static> {
     limit_notify().notified()
@@ -1790,6 +1904,7 @@ pub(crate) fn try_acquire_for(
     if policy.blocked_in(&state, &id, key, model, now).is_some() {
         return Err(AcquireError::Blocked);
     }
+    let limits = policy.limits_in(&state, key, limits);
     if limits.is_unlimited() {
         return Ok(KeySlot { held: None });
     }

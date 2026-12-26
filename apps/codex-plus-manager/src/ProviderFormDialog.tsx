@@ -77,6 +77,7 @@ export function ProviderFormDialog({
   resetCredits,
   submitLabel,
   defaultProtocol,
+  codexDirect = false,
   renderTabs,
   noEnterAnimation,
 }: {
@@ -102,6 +103,7 @@ export function ProviderFormDialog({
   submitLabel?: string;
   /** 自定义新建时的默认协议（如 Codex 传 responses，Claude 传 anthropicMessages）。 */
   defaultProtocol?: GatewayProtocol;
+  codexDirect?: boolean;
   /** 统一配置弹窗的顶部标签栏（切换前经 confirmAction 检查未保存修改）。 */
   renderTabs?: (runIfClean: (action: () => void) => void) => ReactNode;
   /** 在标签之间切换时不重播入场动画。 */
@@ -588,6 +590,9 @@ export function ProviderFormDialog({
                   title={t("单次回复最大输出 tokens，如 8192、64k；留空沿用默认")}
                   value={draft.maxOutputTokens ?? ""}
                 />
+                {codexDirect && (draft.protocol === "responses" || draft.protocol === "chatCompletions") ? (
+                  <small>{t("直连时由客户端控制最大输出，此值仅在聚合模式生效。")}</small>
+                ) : null}
               </label>
             ) : null}
             {/* 编辑时：加完模型顺手设上下文窗口（#2785），复用详情里的窗口弹窗，按这里正在编辑的模型列表列出。 */}

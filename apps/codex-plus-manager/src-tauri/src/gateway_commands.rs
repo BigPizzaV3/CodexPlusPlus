@@ -40,6 +40,7 @@ pub struct GatewayPoolEntry {
     pub protocol: RelayProtocol,
     pub official: bool,
     pub models: Vec<String>,
+    pub default_model: String,
     /// 非对话、内部专用模型，不参与原生 ID 选择。只传例外，避免重复传整份目录。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub non_native_models: Vec<String>,
@@ -363,6 +364,7 @@ fn pool_entry(
         base_url: relay.base_url.trim().to_string(),
         protocol: relay.protocol,
         official: codex_plus_core::official_login::member_uses_official_login_transport(relay),
+        default_model: codex_plus_core::relay_config::relay_profile_model(relay).trim().to_string(),
         non_native_models: models.iter().filter(|model| !native_models::is_candidate(model)).cloned().collect(),
         models,
         key_count: key_pool::expand_keys(relay).len(),
@@ -2414,15 +2416,30 @@ pub fn replace_gateway_provider_key(
 pub fn remove_gateway_provider_account(
     id: String,
     credential_id: String,
+    revision: Option<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
     respond(
         "账号已移除。",
         "移除账号失败",
-        refresh_agents(codex_plus_core::gateway::credentials::remove_account(
+        refresh_agents(codex_plus_core::gateway::credentials::remove_account_if_current(
             &GatewayStore::default(),
             &id,
             &credential_id,
+            revision.as_deref(),
         )),
+    )
+}
+
+/// 管理器一次提交分配方式、拖动顺序和凭据设置，按打开弹窗时的凭据版本校验。
+#[tauri::command]
+pub fn save_gateway_credentials(
+    id: String,
+    changes: codex_plus_core::gateway::credentials::CredentialChanges,
+) -> CommandResult<Option<GatewayPayload>> {
+    respond(
+        "已保存。",
+        "保存失败",
+        codex_plus_core::gateway::credentials::save_credentials(&GatewayStore::default(), &id, changes),
     )
 }
 
@@ -2913,13 +2930,15 @@ pub async fn save_gateway_provider_models(
     id: String,
     models: Vec<String>,
     default_model: Option<String>,
+    edit: Option<model_sync::ModelEditContext>,
 ) -> CommandResult<Option<GatewayPayload>> {
     run_provider_save(move || {
-        let result = refresh_agents(model_sync::set_provider_models(
+        let result = refresh_agents(model_sync::save_provider_model_edit(
             &GatewayStore::default(),
             &id,
             &models,
             default_model.as_deref(),
+            edit.as_ref(),
         ));
         if result.is_ok() {
             autofill_prices(Some(id));
@@ -5373,6 +5392,7 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
             "remove_gateway_provider_account" => to_value(remove_gateway_provider_account(
                 arg(&args, "id")?,
                 arg(&args, "credentialId")?,
+                arg(&args, "revision")?,
             )),
             "login_gateway_chatgpt" => to_value(tauri::async_runtime::block_on(login_gateway_chatgpt(
                 None,

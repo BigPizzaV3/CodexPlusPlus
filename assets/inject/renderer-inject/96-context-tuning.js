@@ -8,7 +8,7 @@
    * 写入分两步：
    * 1. 经 Codex 的 `config/batchWrite` 写 live config.toml，再 `config/read` 回读。batchWrite 只查类型，
    *    超范围的值（阈值 150）照样写进去，之后每次 `thread/start` 都失败——所以先在这里校验范围，
-   *    回读失败或值对不上就把改过的键写回原值。
+   *    回读失败或值对不上时，只在本次写入的版本上恢复原值。
    * 2. 同步进 Codex++ 的通用配置（`/session-tuning/write`）。否则切换供应商重写 config.toml 时，
    *    这些键会被回存进旧供应商的快照、换到别的供应商就没了。
    */
@@ -186,38 +186,60 @@
   }
 
   async function codexPlusContextTuningConfigRead(client) {
-    const result = await client.sendRequest("config/read", { includeLayers: false });
-    return result?.config || {};
+    const result = await client.sendRequest("config/read", { includeLayers: true });
+    if (!result?.config) throw new Error("没有读到 Codex 配置");
+    // 启用 profile-v2 时，app-server 校验当前 profile 对应的用户层版本。
+    const layers = (result.layers || []).filter(layer => layer.name?.type === "user" && !layer.disabledReason);
+    const user = layers.find(layer => layer.name.profile) || layers[0];
+    return {
+      config: result.config,
+      userConfig: user?.config,
+      version: user?.version,
+      filePath: user?.name.file ?? null,
+    };
   }
 
-  /**
-   * 写 live 并回读；回读失败或值对不上就把这些键写回原值（previous 是各项的原值，
-   * previousConfig 是改之前读到的整份配置，嵌套键按它还原）。返回回读到的 config。
-   */
-  async function codexPlusContextTuningApply(client, edits, previous, previousConfig = null) {
-    const planned = codexPlusContextTuningExpand(edits, previousConfig);
-    const write = (items) => client.sendRequest("config/batchWrite", {
-      edits: codexPlusContextTuningBatchEdits(items),
-      filePath: null,
-      expectedVersion: null,
-      reloadUserConfig: true,
-    });
-    await write(planned);
-    let config = null;
+  /** 写入和恢复分别以读取版本和写入回执为基线。只还原用户层原值，不把上层默认值写进文件。 */
+  async function codexPlusContextTuningApply(client, edits, previous) {
+    if (!previous?.version || !previous.userConfig) throw new Error("无法确认用户配置版本，请重新读取");
+    const planned = codexPlusContextTuningExpand(edits, previous.config);
+    const write = async (items, expectedVersion) => {
+      const result = await client.sendRequest("config/batchWrite", {
+        edits: codexPlusContextTuningBatchEdits(items),
+        filePath: previous.filePath,
+        expectedVersion,
+        reloadUserConfig: true,
+      });
+      if (result?.status && !["ok", "okOverridden"].includes(result.status)) {
+        throw new Error(result.message || "配置写入失败");
+      }
+      if (result?.filePath && previous.filePath && result.filePath !== previous.filePath) {
+        throw new Error("配置文件已切换，请重新读取配置");
+      }
+      if (!result?.version) throw new Error("无法确认写入后的版本，请重新读取配置");
+      return result.version;
+    };
+    const writtenVersion = await write(planned, previous.version);
+    let current = null;
     let failure = "";
     try {
-      config = await codexPlusContextTuningConfigRead(client);
-      const wrong = codexPlusContextTuningMismatches(config, edits);
-      if (wrong.length) failure = `写入后读到的值不一致：${wrong.join("、")}`;
+      current = await codexPlusContextTuningConfigRead(client);
     } catch (error) {
       failure = `Codex 读不了写入后的配置：${error?.message || error}`;
     }
-    if (!failure) return config;
+    if (current) {
+      if (current.version !== writtenVersion || current.filePath !== previous.filePath) {
+        throw new Error("配置版本冲突，已停止自动恢复，请重新读取");
+      }
+      const wrong = codexPlusContextTuningMismatches(current.config, edits);
+      if (!wrong.length) return current;
+      failure = `写入后读到的值不一致：${wrong.join("、")}`;
+    }
     try {
-      await write(planned.map(({ key }) => ({
+      previous.version = await write(planned.map(({ key }) => ({
         key,
-        value: (key.includes(".") ? codexPlusContextTuningPath(previousConfig, key) : previous?.[key]) ?? null,
-      })));
+        value: codexPlusContextTuningPath(previous.userConfig, key) ?? null,
+      })), writtenVersion);
     } catch (error) {
       failure += `；恢复原值也失败了：${error?.message || error}`;
       throw new Error(failure);
@@ -297,7 +319,7 @@
     if (!container) return;
     codexPlusContextTuningEnsureStyles();
     const el = codexPlusContextTuningEl;
-    const state = { config: null, loaded: null, busy: false };
+    const state = { snapshot: null, loaded: null, busy: false };
     const inputs = {};
     const errors = {};
 
@@ -449,6 +471,7 @@
       }
       const edits = state.loaded ? codexPlusContextTuningEdits(state.loaded, parsed.values) : [];
       saveButton.disabled = state.busy || !state.loaded || Object.keys(parsed.errors).length > 0 || edits.length === 0;
+      reloadButton.disabled = state.busy;
       return { parsed, edits };
     };
     root.addEventListener("input", validate);
@@ -466,9 +489,8 @@
       setStatus("读取中…");
       try {
         const client = await codexPlusAppServerClient("local");
-        const config = await codexPlusContextTuningConfigRead(client);
-        state.config = config;
-        state.loaded = codexPlusContextTuningValuesFromConfig(config);
+        state.snapshot = await codexPlusContextTuningConfigRead(client);
+        state.loaded = codexPlusContextTuningValuesFromConfig(state.snapshot.config);
         fillDraft(state.loaded);
         setStatus("");
         try {
@@ -487,15 +509,15 @@
     const save = async () => {
       const { parsed, edits } = validate();
       if (!edits.length || Object.keys(parsed.errors).length) return;
+      const submitted = readDraft();
       state.busy = true;
       validate();
       setStatus("保存中…");
       try {
         const client = await codexPlusAppServerClient("local");
-        const config = await codexPlusContextTuningApply(client, edits, state.loaded, state.config);
-        state.config = config;
-        state.loaded = codexPlusContextTuningValuesFromConfig(config);
-        fillDraft(state.loaded);
+        state.snapshot = await codexPlusContextTuningApply(client, edits, state.snapshot);
+        state.loaded = codexPlusContextTuningValuesFromConfig(state.snapshot.config);
+        if (JSON.stringify(readDraft()) === JSON.stringify(submitted)) fillDraft(state.loaded);
         try {
           showScope(await codexPlusContextTuningBackend("/session-tuning/write", { edits }));
           setStatus("已保存。新会话立即生效，已打开的会话保持原样。", "ok");

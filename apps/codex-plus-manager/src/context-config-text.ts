@@ -45,8 +45,49 @@ export function unquoteTomlKey(key: string) {
   return key;
 }
 
+// 只在值之外识别表头和赋值。数组续行、引号内的 #、转义引号和多行字符串
+// 都可能出现在手写指令或工具参数里。
+export function tomlSyntaxLines(lines: string[]): boolean[] {
+  let multiline: string | null = null;
+  let depth = 0;
+  return lines.map((line) => {
+    const structural = multiline === null && depth === 0;
+    let quoted: string | null = null;
+    for (let index = 0; index < line.length; index += 1) {
+      const char = line[index];
+      if (multiline !== null) {
+        if (multiline === '"' && char === "\\") {
+          index += 1;
+        } else if (char === multiline) {
+          let end = index;
+          while (line[end] === multiline) end += 1;
+          if (end - index >= 3) multiline = null;
+          index = end - 1;
+        }
+      } else if (quoted !== null) {
+        if (quoted === '"' && char === "\\") index += 1;
+        else if (char === quoted) quoted = null;
+      } else if (char === "#") {
+        break;
+      } else if (char === '"' || char === "'") {
+        if (line[index + 1] === char && line[index + 2] === char) {
+          multiline = char;
+          index += 2;
+        } else {
+          quoted = char;
+        }
+      } else if (char === "[" || char === "{") {
+        depth += 1;
+      } else if (char === "]" || char === "}") {
+        depth = Math.max(0, depth - 1);
+      }
+    }
+    return structural;
+  });
+}
+
 export function tomlTablePathFromLine(line: string): string[] | null {
-  const match = /^\s*\[([^\]]+)\]\s*$/.exec(line);
+  const match = /^\s*\[(?!\[)((?:[^\]"']|"(?:\\.|[^"\\])*"|'[^']*')+)\]\s*(?:#.*)?$/.exec(line);
   if (!match) return null;
   return parseTomlDottedPath(match[1].trim());
 }
@@ -98,23 +139,43 @@ export function contextEntrySummary(tomlBody: string) {
     ?.slice(0, 96) ?? "";
 }
 
+function* rootEnabledFields(lines: string[]) {
+  const structural = tomlSyntaxLines(lines);
+  for (const [index, line] of lines.entries()) {
+    if (!structural[index]) continue;
+    if (line.trimStart().startsWith("[")) break;
+    const match = /^(\s*(["']?)(enabled|disabled)\2\s*=\s*)(true|false)(\s*(?:#.*)?)$/.exec(line);
+    if (!match) continue;
+    const [, prefix, , key, value, suffix] = match;
+    yield { index, prefix, suffix, key, enabled: (key === "enabled") === (value === "true") };
+  }
+}
+
+export function contextEntryEnabledState(tomlBody: string | undefined): boolean | undefined {
+  let state: boolean | undefined;
+  for (const field of rootEnabledFields((tomlBody ?? "").split(/\r?\n/))) {
+    // 与后端一致：任一根字段要求停用时，服务器处于停用状态。
+    if (!field.enabled) return false;
+    state = true;
+  }
+  return state;
+}
+
 export function contextEntryEnabled(tomlBody: string) {
-  return !tomlBody.split(/\r?\n/).some((line) => /^\s*enabled\s*=\s*false\s*(#.*)?$/i.test(line));
+  return contextEntryEnabledState(tomlBody) ?? true;
 }
 
 export function setContextEntryEnabled(tomlBody: string, enabled: boolean) {
   const lines = tomlBody.trimEnd().split(/\r?\n/);
   const nextValue = `enabled = ${enabled ? "true" : "false"}`;
   let replaced = false;
-  const next = lines.map((line) => {
-    if (/^\s*enabled\s*=/.test(line)) {
-      replaced = true;
-      return nextValue;
-    }
-    return line;
-  });
-  if (!replaced) next.unshift(nextValue);
-  return ensureTrailingNewline(next.join("\n").trimEnd());
+  for (const field of rootEnabledFields(lines)) {
+    const value = field.key === "enabled" ? enabled : !enabled;
+    lines[field.index] = field.prefix + String(value) + field.suffix;
+    if (field.key === "enabled") replaced = true;
+  }
+  if (!replaced) lines.unshift(nextValue);
+  return ensureTrailingNewline(lines.join("\n").trimEnd());
 }
 
 // 表头是否属于上下文条目：`[mcp_servers.<id>]` 或它的任意子表 `[mcp_servers.<id>.a.b]`。
@@ -130,15 +191,16 @@ export function contextHeaderFromLine(line: string): { kind: ContextKind; id: st
 // `[mcp_servers.<id>.env]` 常被挪到文件末尾；只有子表没有父表头的条目也建。
 // 输出时 root 一定排在全部子表之前，否则 root 键会落进最后一个子表（#2887）。
 export function parseContextEntries(commonConfig: string, kind: ContextKind, tableName: string): CodexContextEntry[] {
-  const anyHeaderPattern = /^\s*\[[^\]]+\]\s*$/;
   type EntryDraft = { root: string[]; subs: { header: string; lines: string[] }[] };
   const drafts = new Map<string, EntryDraft>();
   // -1 表示当前行属于父表本体，>=0 是 subs 里的下标。
   let currentId: string | null = null;
   let currentSub = -1;
 
-  for (const line of commonConfig.split(/\r?\n/)) {
-    const path = tomlTablePathFromLine(line);
+  const lines = commonConfig.split(/\r?\n/);
+  const structural = tomlSyntaxLines(lines);
+  for (const [index, line] of lines.entries()) {
+    const path = structural[index] ? tomlTablePathFromLine(line) : null;
     if (path?.[0] === tableName && path.length >= 2) {
       const id = path[1];
       let draft = drafts.get(id);
@@ -155,7 +217,7 @@ export function parseContextEntries(commonConfig: string, kind: ContextKind, tab
       }
       continue;
     }
-    if (currentId && anyHeaderPattern.test(line)) {
+    if (currentId && structural[index] && line.trimStart().startsWith("[")) {
       currentId = null;
       currentSub = -1;
       continue;
@@ -199,18 +261,16 @@ export function contextEntriesByKind(entries: CodexContextEntries, kind: Context
 
 export function contextEntryToTomlSection(tableName: string, entry: CodexContextEntry): string {
   const parentHeader = `[${tableName}.${tomlKey(entry.id)}]`;
-  const body = entry.tomlBody
-    .trimEnd()
-    .split(/\r?\n/)
-    .map((line) => relativeContextSubtableToAbsolute(line, tableName, entry.id))
+  const lines = entry.tomlBody.trimEnd().split(/\r?\n/);
+  const structural = tomlSyntaxLines(lines);
+  const body = lines
+    .map((line, index) => structural[index] ? relativeContextSubtableToAbsolute(line, tableName, entry.id) : line)
     .join("\n");
   return `${parentHeader}\n${body}`;
 }
 
 function relativeContextSubtableToAbsolute(line: string, tableName: string, id: string): string {
-  const match = /^\s*\[([^\]]+)\]\s*$/.exec(line);
-  if (!match) return line;
-  const path = parseTomlDottedPath(match[1].trim());
+  const path = tomlTablePathFromLine(line);
   if (!path?.length) return line;
   // 多级子表（如 `[tools.foo]`）同样是相对路径，不能原样落到根级（#2887）。
   return `[${[tableName, id, ...path].map(tomlKey).join(".")}]`;
@@ -265,12 +325,11 @@ export function stripContextEntriesFromConfig(configContents: string, entries: C
   const kept: string[] = [];
   let skipping = false;
 
-  for (const line of lines) {
-    const contextHeader = contextHeaderFromLine(line);
-    if (contextHeader) {
-      skipping = knownIds[contextHeader.kind].has(contextHeader.id);
-    } else if (/^\s*\[[^\]]+\]\s*$/.test(line)) {
-      skipping = false;
+  const structural = tomlSyntaxLines(lines);
+  for (const [index, line] of lines.entries()) {
+    if (structural[index] && line.trimStart().startsWith("[")) {
+      const contextHeader = contextHeaderFromLine(line);
+      skipping = contextHeader !== null && knownIds[contextHeader.kind].has(contextHeader.id);
     }
     if (!skipping) kept.push(line);
   }

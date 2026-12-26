@@ -25,8 +25,10 @@ import { activeRelayProfile, relayProfileSwitchValidation } from "./relay-profil
 import { invoke } from "@tauri-apps/api/core";
 import { shouldBackfillRelayProfileBeforeSwitch } from "./relay-live-files";
 import type { AppCore } from "./app-core";
+import type { AcceptSavedSettings } from "./use-settings-actions";
 
 export type RelayActionsDeps = Pick<AppCore, "run" | "call" | "settingsForm" | "showNotice" | "setSettings" | "setSettingsForm" | "showResultNotice"> & {
+  acceptSavedSettings: AcceptSavedSettings;
   refreshRelayFiles: (silent?: boolean) => Promise<RelayFilesResult | null>;
   setRelayFiles: Dispatch<SetStateAction<RelayFilesResult | null>>;
   logDiagnostic: (event: string, detail?: Record<string, unknown>) => void;
@@ -37,6 +39,7 @@ export type RelayActionsDeps = Pick<AppCore, "run" | "call" | "settingsForm" | "
 export function useRelayActions({
   run,
   call,
+  acceptSavedSettings,
   settingsForm,
   showNotice,
   setSettings,
@@ -49,15 +52,19 @@ export function useRelayActions({
 }: RelayActionsDeps) {
   const [relaySwitching, setRelaySwitching] = useState(false);
 
-  const applyRelayInjection = async (silent = false) => {
+  const saveBeforeInjection = async () => {
     const settingsResult = await run(() => call<SettingsResult>("save_settings", { settings: settingsForm }));
     if (!settingsResult) return false;
     if (!isSuccessStatus(settingsResult.status)) {
       showNotice(t("设置保存"), settingsResult.message, settingsResult.status);
       return false;
     }
-    setSettings(settingsResult);
-    setSettingsForm(normalizeSettings(settingsResult.settings));
+    acceptSavedSettings(settingsResult, settingsForm);
+    return true;
+  };
+
+  const applyRelayInjection = async (silent = false) => {
+    if (!await saveBeforeInjection()) return false;
     const result = await run(() => call<RelayResult>("apply_relay_injection"));
     if (result) {
       await refreshRelayFiles(true);
@@ -67,14 +74,7 @@ export function useRelayActions({
   };
 
   const applyPureApiInjection = async (silent = false) => {
-    const settingsResult = await run(() => call<SettingsResult>("save_settings", { settings: settingsForm }));
-    if (!settingsResult) return false;
-    if (!isSuccessStatus(settingsResult.status)) {
-      showNotice(t("设置保存"), settingsResult.message, settingsResult.status);
-      return false;
-    }
-    setSettings(settingsResult);
-    setSettingsForm(normalizeSettings(settingsResult.settings));
+    if (!await saveBeforeInjection()) return false;
     const result = await run(() => call<RelayResult>("apply_pure_api_injection"));
     if (result) {
       await refreshRelayFiles(true);

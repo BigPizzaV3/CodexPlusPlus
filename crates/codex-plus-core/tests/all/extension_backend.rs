@@ -183,6 +183,75 @@ export default ({ config, dataDir, emit }) => {
 }
 
 #[tokio::test]
+async fn stopping_or_disabling_a_starting_backend_cancels_its_entire_generation() {
+    if codex_plus_core::dsh_plugins::locate_node().is_none() {
+        eprintln!("跳过：本机没有 Node");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let manager = manager(&temp);
+    let key = "user:starting";
+    let data = temp.path().join("extension-data/starting");
+    write_package(&temp, "starting", json!({"backend":{"script":"backend/main.mjs"}}), &[(
+        "backend/main.mjs",
+        r#"import fs from "node:fs";
+export default async () => {
+  fs.writeFileSync("starting", "started");
+  while (!fs.existsSync("ready")) await new Promise(resolve => setTimeout(resolve, 10));
+  return { ping() { return "pong"; } };
+};"#,
+    )]);
+    let ping = |instance: &'static str| {
+        let manager = manager.clone();
+        tokio::spawn(async move { call(&manager, key, "ping", json!(null), Duration::from_secs(3), Some(instance)).await })
+    };
+    let wait_for_start = || async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !data.join("starting").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            fs::remove_file(data.join("starting")).unwrap();
+        }).await.unwrap();
+    };
+    with_extension_backend_cleanup(&[&manager], async {
+        let first = ping("old");
+        wait_for_start().await;
+        let mut waiter = Box::pin(call(&manager, key, "ping", json!(null), Duration::from_secs(3), Some("new")));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        assert!(!stop(&manager, key, Some("old")).await);
+        assert!(stop(&manager, key, Some("new")).await);
+        // 在上一代的启动 future 收尾前，允许同名新一代独立登记。
+        let next_manager = manager.clone();
+        let mut second = Box::pin(async move {
+            call(&next_manager, key, "ping", json!(null), Duration::from_secs(3), Some("current")).await
+        });
+        assert!(futures_util::poll!(&mut second).is_pending());
+        let second = tokio::spawn(second);
+        assert!(tokio::time::timeout(Duration::from_secs(3), first).await.unwrap().unwrap().is_err());
+        assert!(tokio::time::timeout(Duration::from_secs(3), waiter).await.unwrap().is_err());
+        wait_for_start().await;
+        stop_all(&manager).await;
+        assert!(tokio::time::timeout(Duration::from_secs(3), second).await.unwrap().unwrap().is_err());
+
+        let disabled = ping("current");
+        wait_for_start().await;
+        manager.set_script_enabled(key, false).unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(3), disabled).await.unwrap().unwrap().is_err());
+        manager.set_script_enabled(key, true).unwrap();
+
+        // 模拟另一个进程在 Node 初始化期间直接更新总开关，本进程收不到停止通知。
+        let remote = ping("current");
+        wait_for_start().await;
+        fs::write(manager.config_path(), r#"{"enabled":false}"#).unwrap();
+        fs::write(data.join("ready"), "go").unwrap();
+        assert!(remote.await.unwrap().is_err());
+        assert_eq!(events(&manager, key, 0, Duration::ZERO).await["running"], false);
+        manager.set_global_enabled(true).unwrap();
+        assert_eq!(ping("current").await.unwrap().unwrap(), "pong");
+    }).await;
+}
+
+#[tokio::test]
 async fn backend_startup_failures_are_reported() {
     if codex_plus_core::dsh_plugins::locate_node().is_none() {
         return;

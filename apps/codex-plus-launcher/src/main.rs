@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 pub use codex_plus_core::launcher::LaunchOptions;
 use codex_plus_core::launcher::{
-    BridgeReinjector, DefaultLaunchHooks, LaunchHandle, LaunchHooks, launch_and_inject_with_hooks,
+    BridgeReinjector, CodexExitKind, DefaultLaunchHooks, LaunchHandle, LaunchHooks, launch_and_inject_with_hooks,
 };
 use codex_plus_core::models::{DeleteResult, ExportResult, SessionRef};
 use codex_plus_core::routes::{BridgeContext, BridgeDataService, BridgeRuntimeService};
@@ -176,7 +176,7 @@ fn mark_session_closing(state: &Mutex<SessionState>) {
 }
 
 type SessionRunner = Arc<
-    dyn Fn(LaunchOptions, tokio::sync::oneshot::Receiver<()>, StartupReply) -> SessionFuture
+    dyn Fn(LaunchOptions, tokio::sync::oneshot::Receiver<SessionStop>, StartupReply) -> SessionFuture
         + Send
         + Sync,
 >;
@@ -212,7 +212,14 @@ impl std::error::Error for ReportedLaunchFailure {}
 enum RuntimeCommand {
     Start(LaunchOptions, u64, bool, SessionReply),
     Stop(SessionReply),
+    StopAfterCodexExit(SessionReply),
     Shutdown(SessionReply),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionStop {
+    ServiceOnly,
+    CodexExited,
 }
 
 const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -221,7 +228,7 @@ const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const RUNTIME_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
 
 struct EmbeddedSession {
-    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    stop: Option<tokio::sync::oneshot::Sender<SessionStop>>,
     thread: std::thread::JoinHandle<()>,
     finished: Option<tokio::sync::oneshot::Receiver<()>>,
     state: Arc<Mutex<SessionState>>,
@@ -289,10 +296,10 @@ impl EmbeddedSession {
         })
     }
 
-    fn request_stop(&mut self) {
+    fn request_stop(&mut self, reason: SessionStop) {
         mark_session_closing(&self.state);
         if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
+            let _ = stop.send(reason);
         }
     }
 }
@@ -317,9 +324,9 @@ async fn finish_session(session: &mut Option<EmbeddedSession>, timeout: Duration
         .map_err(|_| anyhow::anyhow!("Codex session 运行时异常退出"))
 }
 
-async fn stop_session(session: &mut Option<EmbeddedSession>, timeout: Duration) -> Result<()> {
+async fn stop_session(session: &mut Option<EmbeddedSession>, timeout: Duration, reason: SessionStop) -> Result<()> {
     if let Some(current) = session.as_mut() {
-        current.request_stop();
+        current.request_stop(reason);
     }
     finish_session(session, timeout).await
 }
@@ -425,7 +432,7 @@ fn runtime_commands_sender() -> Result<tokio::sync::mpsc::UnboundedSender<Runtim
 fn send_runtime_command(command: impl FnOnce(SessionReply) -> RuntimeCommand) -> Result<()> {
     let (reply, result) = mpsc::channel();
     let command = command(reply);
-    let is_stop = matches!(&command, RuntimeCommand::Stop(_));
+    let is_stop = matches!(&command, RuntimeCommand::Stop(_) | RuntimeCommand::StopAfterCodexExit(_));
     runtime_commands_sender()?
         .send(command)
         .map_err(|_| anyhow::anyhow!("Codex++ 后台运行时已退出"))?;
@@ -493,6 +500,11 @@ pub fn resume_if_running(options: LaunchOptions) -> Result<bool> {
 /// 释放当前 session 的 helper、watchdog 和浏览器兼容状态，保留官方 Codex。
 pub fn stop() -> Result<()> {
     send_runtime_command(RuntimeCommand::Stop)
+}
+
+/// 管理器已核实当前 Codex 进程退出，结束监控宽限期并等待拓展退出脚本执行完成。
+pub fn stop_after_codex_exit() -> Result<()> {
+    send_runtime_command(RuntimeCommand::StopAfterCodexExit)
 }
 
 /// 退出 Codex++ 时清理所有自有服务并等待专用线程退出，保留官方 Codex。
@@ -626,16 +638,20 @@ async fn runtime_commands(
                         }
                     }
                     Some(RuntimeCommand::Stop(reply)) => {
-                        let result = stop_session(&mut session, stop_timeout).await;
+                        let result = stop_session(&mut session, stop_timeout, SessionStop::ServiceOnly).await;
+                        let _ = reply.send(result);
+                    }
+                    Some(RuntimeCommand::StopAfterCodexExit(reply)) => {
+                        let result = stop_session(&mut session, stop_timeout, SessionStop::CodexExited).await;
                         let _ = reply.send(result);
                     }
                     Some(RuntimeCommand::Shutdown(reply)) => {
-                        let result = stop_session(&mut session, stop_timeout.min(SESSION_SHUTDOWN_TIMEOUT)).await;
+                        let result = stop_session(&mut session, stop_timeout.min(SESSION_SHUTDOWN_TIMEOUT), SessionStop::ServiceOnly).await;
                         let _ = reply.send(result);
                         break;
                     }
                     None => {
-                        let _ = stop_session(&mut session, stop_timeout.min(SESSION_SHUTDOWN_TIMEOUT)).await;
+                        let _ = stop_session(&mut session, stop_timeout.min(SESSION_SHUTDOWN_TIMEOUT), SessionStop::ServiceOnly).await;
                         break;
                     }
                 }
@@ -763,7 +779,7 @@ fn record_launch_failure(options: &LaunchOptions, requested_at_ms: u64, error: &
 
 async fn run_embedded_session(
     options: LaunchOptions,
-    mut stop: tokio::sync::oneshot::Receiver<()>,
+    mut stop: tokio::sync::oneshot::Receiver<SessionStop>,
     ready: StartupReply,
 ) {
     let requested_at_ms = ready
@@ -798,8 +814,8 @@ async fn run_embedded_session(
     let result = match launcher_session(options.clone(), &hooks, &mut ready, guard.is_some()).await
     {
         Ok(Some(handle)) => {
-            let (host_stop, result) = run_periodic_until_exit(
-                wait_for_session_exit_or_stop(handle.wait_for_codex_exit(), &mut stop),
+            let outcome = run_periodic_until_exit(
+                wait_for_session_exit_or_stop(handle.monitor_codex_exit(), &mut stop),
                 std::time::Duration::from_secs(30 * 60),
                 || {
                     repair_session_index_automatically(
@@ -811,9 +827,14 @@ async fn run_embedded_session(
             .await;
             mark_session_closing(hooks.session_state.as_ref().unwrap());
             hooks.core.stop_bridge_watchdog().await;
-            handle.stop_isolated_api_quota_gate().await;
-            stopped_by_host = host_stop;
-            result
+            match outcome {
+                Some(result) => handle.finish_codex_exit(result).await,
+                None => {
+                    handle.stop_isolated_api_quota_gate().await;
+                    stopped_by_host = true;
+                    Ok(())
+                }
+            }
         }
         Ok(None) => Ok(()),
         Err(error) => Err(error),
@@ -1031,13 +1052,16 @@ fn publish_activated_session(
 }
 
 async fn wait_for_session_exit_or_stop(
-    exit: impl std::future::Future<Output = Result<()>>,
-    stop: &mut tokio::sync::oneshot::Receiver<()>,
-) -> (bool, Result<()>) {
+    exit: impl std::future::Future<Output = Result<CodexExitKind>>,
+    stop: &mut tokio::sync::oneshot::Receiver<SessionStop>,
+) -> Option<Result<CodexExitKind>> {
     tokio::select! {
         biased;
-        _ = stop => (true, Ok(())),
-        result = exit => (false, result),
+        result = exit => Some(result),
+        reason = stop => match reason {
+            Ok(SessionStop::CodexExited) => Some(Ok(CodexExitKind::Stopped)),
+            Ok(SessionStop::ServiceOnly) | Err(_) => None,
+        },
     }
 }
 
@@ -1840,13 +1864,12 @@ impl BridgeDataService for LauncherDataService {
     async fn delete(&self, session: SessionRef) -> anyhow::Result<DeleteResult> {
         // 只读本地 SQLite 的实现不能接收远端/未知来源；同 ID 不代表同一主机。
         session.require_local_delete()?;
-        let db_paths = self.candidate_db_paths();
         let backup_store = codex_plus_data::BackupStore::new(self.backup_dir.clone());
         let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
         tokio::task::spawn_blocking(move || {
             // 数据层入口持有共享生命周期锁，覆盖备份、删除以及索引回退。
             codex_plus_data::delete_local_from_paths(
-                db_paths,
+                codex_plus_core::codex_sqlite::writable_session_db_paths_from_home(&home),
                 backup_store,
                 &session,
                 Some(&home),
@@ -1857,7 +1880,7 @@ impl BridgeDataService for LauncherDataService {
     }
 
     async fn undo(&self, undo_token: String) -> anyhow::Result<DeleteResult> {
-        let adapter = self.storage_adapter();
+        let adapter = self.managed_storage_adapter()?;
         // 同一个数据层入口持锁并在写入前登记所有备份的恢复保护。
         tokio::task::spawn_blocking(move || adapter.undo(&undo_token))
             .await
@@ -1865,9 +1888,12 @@ impl BridgeDataService for LauncherDataService {
     }
 
     async fn export_markdown(&self, session: SessionRef) -> anyhow::Result<ExportResult> {
-        let db_paths = self.candidate_db_paths();
+        let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
         tokio::task::spawn_blocking(move || {
-            codex_plus_data::export_markdown_from_paths(db_paths, &session)
+            codex_plus_data::markdown::export_markdown_in_home(
+                codex_plus_core::codex_sqlite::writable_session_db_paths_from_home(&home),
+                &session, Some(&home),
+            )
         })
         .await
         .map_err(|error| anyhow::anyhow!("export markdown task failed: {error}"))
@@ -2020,7 +2046,7 @@ impl BridgeDataService for LauncherDataService {
         &self,
         title: String,
     ) -> anyhow::Result<Option<SessionRef>> {
-        let adapter = self.storage_adapter();
+        let adapter = self.managed_storage_adapter()?;
         tokio::task::spawn_blocking(move || adapter.find_archived_thread_by_title(&title))
             .await
             .map_err(|error| anyhow::anyhow!("archived lookup task failed: {error}"))
@@ -2119,6 +2145,18 @@ impl LauncherDataService {
             }
         }
         paths
+    }
+
+    fn managed_storage_adapter(&self) -> anyhow::Result<codex_plus_data::SQLiteStorageAdapter> {
+        let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
+        let paths = codex_plus_core::codex_sqlite::writable_session_db_paths_from_home(&home);
+        let primary = paths.first().cloned().ok_or_else(|| anyhow::anyhow!("找不到受管会话数据库"))?;
+        Ok(codex_plus_data::SQLiteStorageAdapter::new(
+            primary,
+            codex_plus_data::BackupStore::new(&self.backup_dir),
+        )
+        .with_allowed_db_paths(paths)
+        .with_codex_home(home))
     }
 
     fn storage_adapter(&self) -> codex_plus_data::SQLiteStorageAdapter {
@@ -2406,16 +2444,16 @@ mod tests {
 
     #[tokio::test]
     async fn session_index_monitor_host_stop_finishes_started_transaction() {
-        let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+        let (stop, mut stopped) = tokio::sync::oneshot::channel::<SessionStop>();
         let mut stop = Some(stop);
         let finished = std::cell::Cell::new(false);
         let checks = std::cell::Cell::new(0);
-        let (host_stop, result) = run_periodic_until_exit(
+        let outcome = run_periodic_until_exit(
             wait_for_session_exit_or_stop(std::future::pending(), &mut stopped),
             std::time::Duration::ZERO,
             || {
                 checks.set(checks.get() + 1);
-                stop.take().expect("only one repair").send(()).unwrap();
+                stop.take().expect("only one repair").send(SessionStop::ServiceOnly).unwrap();
                 let finished = &finished;
                 async move {
                     // This represents the awaited blocking database transaction.
@@ -2427,18 +2465,17 @@ mod tests {
             },
         )
         .await;
-        assert!(host_stop);
-        result.unwrap();
+        assert!(outcome.is_none());
         assert!(finished.get());
         assert_eq!(checks.get(), 1);
     }
 
     #[tokio::test]
     async fn session_index_monitor_host_stop_before_first_check_skips_repair() {
-        let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
-        stop.send(()).unwrap();
+        let (stop, mut stopped) = tokio::sync::oneshot::channel::<SessionStop>();
+        stop.send(SessionStop::ServiceOnly).unwrap();
         let checks = std::cell::Cell::new(0);
-        let (host_stop, result) = run_periodic_until_exit(
+        let outcome = run_periodic_until_exit(
             wait_for_session_exit_or_stop(std::future::pending(), &mut stopped),
             std::time::Duration::ZERO,
             || {
@@ -2447,15 +2484,14 @@ mod tests {
             },
         )
         .await;
-        assert!(host_stop);
-        result.unwrap();
+        assert!(outcome.is_none());
         assert_eq!(checks.get(), 0);
     }
 
     #[tokio::test]
     async fn session_index_monitor_preserves_app_exit_errors() {
-        let (_stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
-        let (host_stop, result) = run_periodic_until_exit(
+        let (_stop, mut stopped) = tokio::sync::oneshot::channel::<SessionStop>();
+        let outcome = run_periodic_until_exit(
             wait_for_session_exit_or_stop(
                 async { anyhow::bail!("process monitoring failed") },
                 &mut stopped,
@@ -2464,13 +2500,26 @@ mod tests {
             || std::future::ready(()),
         )
         .await;
-        assert!(!host_stop);
         assert!(
-            result
+            outcome.unwrap()
                 .unwrap_err()
                 .to_string()
                 .contains("process monitoring failed")
         );
+    }
+
+    #[tokio::test]
+    async fn confirmed_codex_exit_finishes_during_monitor_grace_but_service_stop_does_not() {
+        for reason in [SessionStop::CodexExited, SessionStop::ServiceOnly] {
+            let (stop, mut receiver) = tokio::sync::oneshot::channel();
+            stop.send(reason).unwrap();
+            let outcome = wait_for_session_exit_or_stop(std::future::pending(), &mut receiver).await;
+            assert_eq!(outcome.transpose().unwrap(), (reason == SessionStop::CodexExited).then_some(CodexExitKind::Stopped));
+        }
+        let (stop, mut receiver) = tokio::sync::oneshot::channel();
+        stop.send(SessionStop::ServiceOnly).unwrap();
+        let natural = wait_for_session_exit_or_stop(std::future::ready(Ok(CodexExitKind::Stopped)), &mut receiver).await;
+        assert_eq!(natural.unwrap().unwrap(), CodexExitKind::Stopped);
     }
 
     /// `LaunchHooks` 给不少方法留了「什么都不做」的默认实现（给测试钩子用）。真实启动走的是这里的 `LauncherHooks`，
@@ -2532,7 +2581,8 @@ mod tests {
             1
         );
         assert!(
-            body.contains("wait_for_session_exit_or_stop(handle.wait_for_codex_exit(), &mut stop)")
+            body.contains("wait_for_session_exit_or_stop(handle.monitor_codex_exit(), &mut stop)")
+                && body.contains("handle.finish_codex_exit(result).await")
         );
         let quota_stop = body
             .find("handle.stop_isolated_api_quota_gate().await")
@@ -3218,6 +3268,30 @@ mod tests {
         #[cfg(windows)]
         assert_backend_exited(1);
         std::fs::write(PathBuf::from(child_root.unwrap()).join("completed"), b"ok").unwrap();
+    }
+
+    #[test]
+    fn confirmed_codex_exit_command_waits_for_the_session_to_finish_once() {
+        let (finished, events) = mpsc::channel();
+        let runner: SessionRunner = Arc::new(move |_, mut stop, ready| {
+            let finished = finished.clone();
+            Box::pin(async move {
+                ready.send(Ok(())).unwrap();
+                let outcome = wait_for_session_exit_or_stop(std::future::pending(), &mut stop).await;
+                finished.send(outcome.transpose().unwrap()).unwrap();
+            })
+        });
+        let worker = RuntimeWorker::spawn(runner, Arc::new(|_, _, _| panic!("unexpected activation"))).unwrap();
+        send_test_command(&worker, |reply| test_start_command(LaunchOptions::default(), reply)).unwrap();
+        send_test_command(&worker, RuntimeCommand::StopAfterCodexExit).unwrap();
+        assert_eq!(events.try_recv().unwrap(), Some(CodexExitKind::Stopped));
+        send_test_command(&worker, RuntimeCommand::StopAfterCodexExit).unwrap();
+        assert!(events.try_recv().is_err());
+        send_test_command(&worker, |reply| test_start_command(LaunchOptions::default(), reply)).unwrap();
+        send_test_command(&worker, RuntimeCommand::Stop).unwrap();
+        assert_eq!(events.try_recv().unwrap(), None);
+        send_test_command(&worker, RuntimeCommand::Shutdown).unwrap();
+        worker.thread.join().unwrap();
     }
 
     #[test]

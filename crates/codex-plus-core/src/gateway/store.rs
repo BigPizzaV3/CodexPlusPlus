@@ -192,7 +192,7 @@ fn is_zero(value: &u64) -> bool {
 
 /// 一家供应商里的多个凭据（多个 Key，或多个登录账号）之间怎么分请求。
 /// 不管哪种，同一个对话都固定在一个凭据上，它答不了（限流、额度用完、失效）才换下一个。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CredentialRotation {
     /// 依次：新对话总从排在前面的可用凭据开始。
@@ -219,7 +219,7 @@ impl CredentialRotation {
 }
 
 /// 单个凭据（一个 Key 或一个账号）的设置，键是凭据 id（见 `key_pool::KeyRef::key_id`）。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CredentialSettings {
     /// 停用：不再分请求给它，凭据本身保留。
@@ -1847,6 +1847,27 @@ impl GatewayStore {
 
     pub fn save(&self, settings: &GatewaySettings) -> anyhow::Result<()> {
         let mut guard = self.lock();
+        self.save_locked(&mut guard, settings)
+    }
+
+    /// 恢复到新设备时，要等 settings.json 提交后再解析本机直连引用。
+    pub(crate) fn restore_backup(
+        &self,
+        backup: GatewayBackup,
+        expected: Option<Vec<u8>>,
+    ) -> anyhow::Result<()> {
+        let mut guard = self.lock();
+        let current = match fs::read(&self.path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !self.path.is_symlink() => None,
+            Err(error) => return Err(error.into()),
+        };
+        anyhow::ensure!(current == expected, "备份后 gateway.json 已变更，请重新恢复");
+        let (settings, _) = resolve_store(&self.path, backup)?;
+        self.save_locked(&mut guard, &settings)
+    }
+
+    fn save_locked(&self, guard: &mut StoreGuard, settings: &GatewaySettings) -> anyhow::Result<()> {
         write_store(&self.path, settings)?;
         // 整份导入可能只有 auth / config，api_key 字段本身不序列化。登记实际能读回的凭据。
         let (stored, _) = read_store(&self.path)?;
@@ -1985,7 +2006,14 @@ fn reconcile_credential_settings(before: &GatewaySettings, settings: &mut Gatewa
 /// 读 gateway.json，并按 settings.json 同步 Codex 直连供应商的引用（见 [`crate::gateway::codex_link::sync`]）。
 /// 读 gateway.json 只有这一个入口，所以路由、模型列表、Agent 配置、界面拿到的都是直连供应商的现值。
 fn read_store(path: &Path) -> anyhow::Result<(GatewaySettings, crate::gateway::codex_link::SyncReport)> {
-    let (mut settings, snapshots) = parse_store(path)?;
+    resolve_store(path, parse_store(path)?)
+}
+
+fn resolve_store(
+    path: &Path,
+    backup: GatewayBackup,
+) -> anyhow::Result<(GatewaySettings, crate::gateway::codex_link::SyncReport)> {
+    let GatewayBackup { mut settings, snapshots } = backup;
     if READING_STORE.replace(true) {
         return Ok((settings, Default::default()));
     }
@@ -2013,8 +2041,22 @@ fn read_store(path: &Path) -> anyhow::Result<(GatewaySettings, crate::gateway::c
     Ok((settings, report))
 }
 
-/// 解析 gateway.json，分离直连引用的兼容快照，供同步时识别旧凭据和判断是否需要刷新。
-fn parse_store(path: &Path) -> anyhow::Result<(GatewaySettings, BTreeMap<String, Value>)> {
+/// 磁盘和云同步共用迁移路径，兼容快照只用于比对旧凭据。
+#[derive(Default)]
+pub(crate) struct GatewayBackup {
+    settings: GatewaySettings,
+    snapshots: BTreeMap<String, Value>,
+}
+
+impl GatewayBackup {
+    pub(crate) fn from_value(mut value: Value) -> anyhow::Result<Self> {
+        let snapshots = super::codex_link::take_snapshots(&mut value);
+        let settings = GatewaySettings::deserialize(&value)?;
+        Ok(migrate_gateway(settings, snapshots))
+    }
+}
+
+fn parse_store(path: &Path) -> anyhow::Result<GatewayBackup> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -2025,15 +2067,16 @@ fn parse_store(path: &Path) -> anyhow::Result<(GatewaySettings, BTreeMap<String,
     if text.trim().is_empty() {
         return Ok(Default::default());
     }
-    let mut snapshots = BTreeMap::new();
-    let mut settings: GatewaySettings = if text.contains("\"linkedCodexRelay\"") {
-        let mut value: Value =
+    if text.contains("\"linkedCodexRelay\"") {
+        let value: Value =
             serde_json::from_str(&text).with_context(|| format!("无法解析 {}", path.display()))?;
-        snapshots = crate::gateway::codex_link::take_snapshots(&mut value);
-        GatewaySettings::deserialize(&value).with_context(|| format!("无法解析 {}", path.display()))?
-    } else {
-        serde_json::from_str(&text).with_context(|| format!("无法解析 {}", path.display()))?
-    };
+        return GatewayBackup::from_value(value).with_context(|| format!("无法解析 {}", path.display()));
+    }
+    let settings = serde_json::from_str(&text).with_context(|| format!("无法解析 {}", path.display()))?;
+    Ok(migrate_gateway(settings, BTreeMap::new()))
+}
+
+fn migrate_gateway(mut settings: GatewaySettings, snapshots: BTreeMap<String, Value>) -> GatewayBackup {
     // 版本 4 之前只有发布前的开发版，`restoreOnExit` 总会写出来，是当时的默认值（开）而不是用户选的：
     // 统一迁移成关；用户想要，再打开一次即可（之后的文件是版本 4，不再迁移）。
     if settings.version < 4 {
@@ -2051,7 +2094,7 @@ fn parse_store(path: &Path) -> anyhow::Result<(GatewaySettings, BTreeMap<String,
             .entry(ToolId::Codex.as_str().to_string())
             .or_insert(legacy_image);
     }
-    Ok((settings, snapshots))
+    GatewayBackup { settings, snapshots }
 }
 
 fn normalize_providers(settings: &mut GatewaySettings) -> bool {

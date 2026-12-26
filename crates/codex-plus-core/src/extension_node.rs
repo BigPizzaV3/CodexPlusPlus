@@ -116,20 +116,25 @@ const sessionQuery = Object.freeze({
       try {
         const list = await host("sessionQuery", "listSessions", { limit: 20 });
         for (const [index, session] of (list || []).entries()) {
+          if (stopped) return;
           let cursor = cursors.get(session.id);
           if (!cursor) {
-            let next = 0;
-            if (!primed) {
-              const tail = await host("sessionQuery", "listEvents", { id: session.id, options: { fromEnd: true, limit: 1 } }).catch(() => []);
-              next = tail.length ? tail[0].seq + 1 : 0;
-            }
-            cursor = { updatedAt: primed ? null : session.updatedAt, next };
+            cursor = { updatedAt: null, next: primed ? 0 : null };
             cursors.set(session.id, cursor);
-            if (!primed) continue;
           }
-          if (index >= 3 && cursor.updatedAt === session.updatedAt) continue;
-          cursor.updatedAt = session.updatedAt;
-          for (const event of await readEventsSince({ sessionId: session.id, seq: cursor.next, limit: 200 }).catch(() => [])) {
+          if (cursor.next === null) {
+            const tail = await host("sessionQuery", "listEvents", { id: session.id, options: { fromEnd: true, limit: 1 } }).catch(() => null);
+            if (!Array.isArray(tail)) continue;
+            cursor.next = tail.length ? tail[0].seq + 1 : 0;
+            cursor.updatedAt = session.updatedAt;
+            continue;
+          }
+          if (index >= 3 && cursor.updatedAt != null && cursor.updatedAt === session.updatedAt) continue;
+          // 失败或刚好读满一页都需要续读，不能因 updatedAt 没变跳过后续事件。
+          cursor.updatedAt = null;
+          const page = await readEventsSince({ sessionId: session.id, seq: cursor.next, limit: 200 }).catch(() => null);
+          if (!Array.isArray(page)) continue;
+          for (const event of page) {
             if (stopped) return;
             cursor.next = event.seq + 1;
             try { handler(event, { sessionId: session.id }); } catch {}
@@ -138,6 +143,7 @@ const sessionQuery = Object.freeze({
               try { options.onStatus({ sessionId: session.id, status, turn: event.data?.turn, reason: event.data?.reason ?? null }); } catch {}
             }
           }
+          if (page.length < 200) cursor.updatedAt = session.updatedAt;
         }
         primed = true;
       } catch {}

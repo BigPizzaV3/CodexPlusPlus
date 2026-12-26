@@ -258,7 +258,7 @@ async fn ws_retains_observed_usage_when_terminal_delivery_fails() {
     drop(peer);
     let mut downstream = WebSocketStream::from_raw_socket(local, Role::Server, None).await;
     assert!(
-        forward_response_event(&mut downstream, "", &mut response, &terminal.to_string(), true)
+        forward_response_event(&mut downstream, "", &mut response, &terminal, true)
             .await
             .is_err()
     );

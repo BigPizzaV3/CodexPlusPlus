@@ -4,6 +4,49 @@ use codex_plus_core::extension_history::{call, route_at};
 use serde_json::{Value, json};
 use std::fs;
 
+#[tokio::test]
+async fn observe_all_drains_full_pages_and_retries_failed_sessions_with_the_same_timestamp() {
+    use codex_plus_core::extension_node::{run_runner, with_host_client};
+    let Some(node) = codex_plus_core::dsh_plugins::locate_node() else { return };
+    let runner = with_host_client(r#"
+/*HOST_CLIENT*/
+let tick;
+globalThis.setTimeout = callback => { tick = callback; return 0; };
+let round = 0;
+const reads = { fourth: [], fifth: [] };
+const received = { fourth: [], fifth: [] };
+const output = process.stdout.write.bind(process.stdout);
+process.stdout.write = line => {
+  const { host, method, params } = JSON.parse(line);
+  let result = [];
+  if (method === 'listSessions') {
+    result = ['a', 'b', 'c', 'fourth', 'fifth'].map(id => ({ id, updatedAt: round === 0 ? 1 : 2 }));
+  }
+  if (method === 'readEventsSince' && reads[params.sessionId]) {
+    const { sessionId, seq, limit } = params;
+    reads[sessionId].push(seq);
+    if (sessionId === 'fifth' && round === 1) {
+      handleHostReply({ hostReply: host, error: 'temporary failure' });
+      return true;
+    }
+    const count = sessionId === 'fourth' ? 203 : 1;
+    result = Array.from({ length: Math.min(limit, count - seq) }, (_, i) => ({ seq: seq + i }));
+  }
+  handleHostReply({ hostReply: host, result });
+  return true;
+};
+const stop = sessionQuery.observeAll((event, { sessionId }) => received[sessionId].push(event.seq));
+await new Promise(resolve => setImmediate(resolve));
+for (round = 1; round <= 3; round++) await tick();
+stop();
+output(JSON.stringify({ reads, received }));
+"#);
+    let result = run_runner(&node, &runner, &Value::Null, std::time::Duration::from_secs(5)).await.unwrap();
+    assert_eq!(result["reads"], json!({"fourth": [0, 200], "fifth": [0, 0]}));
+    assert_eq!(result["received"]["fourth"], json!((0..203).collect::<Vec<_>>()));
+    assert_eq!(result["received"]["fifth"], json!([0]));
+}
+
 fn home_with_threads() -> tempfile::TempDir {
     let temp = tempfile::tempdir().unwrap();
     let rollout = temp.path().join("rollout-a.jsonl");

@@ -14,6 +14,7 @@ test("图标导航与项目侧栏共享显示偏好，保留设置入口", async
   try {
     await page.setContent(`<nav data-app-navigation-rail><button data-sidebar-destination="builtin:projects" aria-label="Projects"></button><button data-sidebar-destination="builtin:automations" aria-label="Scheduled"></button><button data-sidebar-destination="builtin:settings">Settings</button></nav>
       <div data-app-action-sidebar-scroll><button data-sidebar-destination="builtin:automations">Scheduled</button><section data-app-action-sidebar-section-heading="Recents">Chats</section></div><main></main>`);
+    await page.addScriptTag({content: asset("renderer-inject/41-extension-sources.js")});
     await page.addScriptTag({content: asset("renderer-inject/96-daily-ui.js")});
     await page.evaluate(() => {
       const preferences = new Map();
@@ -23,6 +24,7 @@ test("图标导航与项目侧栏共享显示偏好，保留设置入口", async
         onScan() {}, listen() {}, effect: callback => callback()});
       window.renderDaily();
     });
+    assert.equal(await page.locator(".codex-plus-quota-options .codex-plus-menu-trigger").count(), 2);
     await page.getByRole("switch", {name:"Scheduled", exact:true}).click();
     assert.equal(await page.locator('[data-sidebar-destination="builtin:automations"]:visible').count(), 0);
     assert.equal(await page.locator('[data-sidebar-destination="builtin:settings"]:visible').count(), 1);

@@ -40,12 +40,7 @@ export function ProviderCredentialsHost({
     if (!entry) return;
     setSaving(true);
     try {
-      if (changes.order && !(await run(`order:${entry.id}`, "set_gateway_credential_order", { id: entry.id, ids: changes.order }, t("保存分配方式"), true))) return;
-      if (changes.rotation !== undefined && !(await run(`rotation:${entry.id}`, "set_gateway_provider_rotation", { id: entry.id, rotation: changes.rotation }, t("保存分配方式"), true))) return;
-      for (const change of changes.settings) {
-        if (!(await run(`credential:${entry.id}`, "set_gateway_credential_settings", { id: entry.id, credentialId: change.id, settings: change.settings }, t("保存分配方式"), true))) return;
-      }
-      onClose();
+      if (await run(`credential:${entry.id}`, "save_gateway_credentials", { id: entry.id, changes }, t("保存分配方式"), true)) onClose();
     } finally {
       setSaving(false);
     }
@@ -53,7 +48,9 @@ export function ProviderCredentialsHost({
   const remove = async (item: CredentialView) => {
     if (!entry) return;
     const ok = await appConfirm(tf("从「{0}」移除账号「{1}」？", [maskAccountName(entry.name), maskAccountName(item.label)]), { title: t("移除账号"), confirmText: t("移除"), danger: true });
-    if (ok) await run(`account-remove:${entry.id}`, "remove_gateway_provider_account", { id: entry.id, credentialId: item.id }, t("移除账号"));
+    if (ok) await run(`account-remove:${entry.id}`, "remove_gateway_provider_account", {
+      id: entry.id, credentialId: item.id, revision: item.revision,
+    }, t("移除账号"));
   };
   return (
     <>

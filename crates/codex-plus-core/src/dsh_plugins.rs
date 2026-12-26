@@ -8,7 +8,7 @@
 //! - skill：包里的 `SKILL.md` 目录交给 Skills 管理导入；
 //! - MCP 配置行：转换成标准 `mcpServers` JSON，由用户走现有「导入 MCP」流程；
 //! - 系统提示词片段与能对上的 dsh 事件（工具前后、回合前、回合停止）：生成配套拓展包
-//!   `dsh-<插件 id>`，用网关请求中间件追加 instructions、用 Codex 钩子转发事件（宿主的 `bridge.mjs`）。
+//!   （目录名见 [`companion_id`]），用网关请求中间件追加 instructions、用 Codex 钩子转发事件（宿主的 `bridge.mjs`）。
 //!
 //! 本模块负责来源解析与获取（本地目录 / npm / git）、依赖安装、调用宿主分析、注册表，以及 MCP 启动入口。
 //! 插件代码以用户权限运行、没有沙箱（与 dsh 相同）；依赖安装一律 `--ignore-scripts`。
@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use crate::managed_mcp::{self, ManagedMcp};
 // 交给 Node 的插件根目录使用普通路径，避免与依赖扫描得到的路径混用两种表示。
 use crate::paths::strip_verbatim_prefix;
+use crate::user_scripts::package::{PackageTransaction, entry_exists, lock_file};
 use crate::user_scripts::{ExtensionWrite, UserScriptManager};
 
 pub use crate::managed_mcp::RegistrationStatus;
@@ -796,6 +797,10 @@ impl DshPlugins {
         self.root.join("registry.json")
     }
 
+    fn lock_registry(&self) -> anyhow::Result<std::fs::File> {
+        lock_file(&self.root.join("registry.lock"))
+    }
+
     fn packages_dir(&self) -> PathBuf {
         self.root.join("packages")
     }
@@ -863,7 +868,7 @@ impl DshPlugins {
     fn save(&self, registry: &Registry) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.root)
             .with_context(|| format!("无法创建目录 {}", self.root.display()))?;
-        crate::settings::atomic_write(
+        crate::settings::atomic_write_secret(
             &self.registry_path(),
             serde_json::to_string_pretty(registry)?.as_bytes(),
         )
@@ -947,6 +952,7 @@ impl DshPlugins {
             };
             install_dependencies(&fetched, registry, toolchain)?;
         }
+        let _guard = self.lock_registry()?;
         let mut registry = self.load()?;
         let previous = registry.plugins.iter().position(|plugin| plugin.id == id);
         // 托管包落到 packages/<id>；先分析暂存目录，失败就不动已有版本。
@@ -987,46 +993,81 @@ impl DshPlugins {
         if managed {
             // 先在暂存位置确认包可分析，再替换正式目录。
             inspect_package(node, host, &fetched, &record, staging, &staging.join("skills"))?;
-            std::fs::create_dir_all(self.packages_dir())?;
-            if std::fs::symlink_metadata(&root).is_ok() {
-                self.backup(&id, &root)?;
-            }
-            move_dir(&fetched, &root)?;
         }
-        record.report = inspect_package(node, host, &root, &record, staging, &self.skills_dir(&id))?;
-        if let Some(index) = previous {
-            let old = registry.plugins.remove(index);
-            // 换了位置的旧托管目录同样移入备份，不留孤儿目录。
-            if old.managed && old.root != record.root && Path::new(&old.root).exists() {
-                let _ = self.backup(&old.id, Path::new(&old.root));
+        self.with_fresh_skills(&id, staging, |transaction, skills| {
+            if managed {
+                if entry_exists(&root)? {
+                    transaction.rename(&root, &self.backup_path(&id))?;
+                }
+                transaction.rename(&fetched, &root)?;
             }
+            record.report = inspect_package(node, host, &root, &record, staging, skills)?;
+            if let Some(index) = previous {
+                let old = registry.plugins.remove(index);
+                let old_root = Path::new(&old.root);
+                // 本地导入替换托管包时也要先保留旧目录，且不能移动注册表指向的任意路径。
+                if old.managed && old_root == self.packages_dir().join(&id)
+                    && !root.starts_with(old_root) && entry_exists(old_root)?
+                {
+                    transaction.rename(old_root, &self.backup_path(&id))?;
+                }
+            }
+            registry.plugins.push(record.clone());
+            self.save(&registry)?;
+            Ok(record)
+        })
+    }
+
+    /// 宿主报告含有 skill 的正式路径，最终分析需要在那里运行。写坏或登记失败时一起回滚。
+    fn with_fresh_skills<T>(
+        &self,
+        id: &str,
+        staging: &Path,
+        inspect_and_save: impl FnOnce(&mut PackageTransaction, &Path) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        validate_plugin_id(id)?;
+        let skills = self.skills_dir(id);
+        let previous = self.backup_path(&format!("skills-{id}"));
+        let candidate = staging.join("new-skills");
+        std::fs::create_dir(&candidate)?;
+        let replacing = entry_exists(&skills)?;
+        let result = PackageTransaction::run(|transaction| {
+            if replacing {
+                transaction.rename(&skills, &previous)?;
+            }
+            transaction.rename(&candidate, &skills)?;
+            inspect_and_save(transaction, &skills)
+        });
+        if replacing && result.is_ok() {
+            let _ = remove_dir_quietly(&previous);
         }
-        registry.plugins.push(record.clone());
-        self.save(&registry)?;
-        Ok(record)
+        result
     }
 
     /// 重新分析（改配置、改了本地源码之后）。
     pub fn reinspect(&self, id: &str, toolchain: &Toolchain) -> anyhow::Result<PluginRecord> {
         let host = self.ensure_host()?;
         let node = toolchain.require_node()?;
+        let _guard = self.lock_registry()?;
         let mut registry = self.load()?;
-        let record = registry
+        let index = registry
             .plugins
-            .iter_mut()
-            .find(|plugin| plugin.id == id)
+            .iter()
+            .position(|plugin| plugin.id == id)
             .with_context(|| format!("没有 id 为 {id} 的 dsh 插件"))?;
         let staging = self
             .staging_dir()
             .join(uuid::Uuid::new_v4().simple().to_string());
         std::fs::create_dir_all(&staging)?;
-        let skills_out = self.skills_dir(&record.id);
-        let report = inspect_package(node, &host, Path::new(&record.root), record, &staging, &skills_out);
+        let result = self.with_fresh_skills(id, &staging, |_, skills| {
+            let record = &mut registry.plugins[index];
+            record.report = inspect_package(node, &host, Path::new(&record.root), record, &staging, skills)?;
+            let record = record.clone();
+            self.save(&registry)?;
+            Ok(record)
+        });
         let _ = remove_dir_quietly(&staging);
-        record.report = report?;
-        let record = record.clone();
-        self.save(&registry)?;
-        Ok(record)
+        result
     }
 
     pub fn set_enabled(&self, id: &str, enabled: bool) -> anyhow::Result<()> {
@@ -1074,6 +1115,7 @@ impl DshPlugins {
         id: &str,
         change: impl FnOnce(&mut PluginRecord) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
+        let _guard = self.lock_registry()?;
         let mut registry = self.load()?;
         let record = registry
             .plugins
@@ -1086,6 +1128,8 @@ impl DshPlugins {
 
     /// 移除插件：托管目录移入备份（可恢复），本地目录只解除登记。
     pub fn remove(&self, id: &str) -> anyhow::Result<PluginRecord> {
+        validate_plugin_id(id)?;
+        let _guard = self.lock_registry()?;
         let mut registry = self.load()?;
         let index = registry
             .plugins
@@ -1093,23 +1137,18 @@ impl DshPlugins {
             .position(|plugin| plugin.id == id)
             .with_context(|| format!("没有 id 为 {id} 的 dsh 插件"))?;
         let record = registry.plugins.remove(index);
-        if record.managed {
-            let root = PathBuf::from(&record.root);
-            // 只处理落在自己 packages 目录里的路径，注册表被改坏也不会挪走别处的目录。
-            if root.starts_with(self.packages_dir()) && std::fs::symlink_metadata(&root).is_ok() {
-                self.backup(id, &root)?;
+        PackageTransaction::run(|transaction| {
+            let root = Path::new(&record.root);
+            if record.managed && root == self.packages_dir().join(id) && entry_exists(root)? {
+                transaction.rename(root, &self.backup_path(id))?;
             }
-        }
-        self.save(&registry)?;
-        Ok(record)
+            self.save(&registry)?;
+            Ok(record)
+        })
     }
 
-    fn backup(&self, id: &str, directory: &Path) -> anyhow::Result<PathBuf> {
-        let backups = self.backups_dir();
-        std::fs::create_dir_all(&backups)?;
-        let target = backups.join(format!("{id}-{}", now_millis()));
-        move_dir(directory, &target)?;
-        Ok(target)
+    fn backup_path(&self, id: &str) -> PathBuf {
+        self.backups_dir().join(format!("{id}-{}", uuid::Uuid::new_v4()))
     }
 }
 
@@ -1552,20 +1591,6 @@ fn inspect_package(
     Ok(report)
 }
 
-fn move_dir(from: &Path, to: &Path) -> anyhow::Result<()> {
-    if let Some(parent) = to.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    match std::fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            // 跨卷时 rename 会失败，退回复制（源目录随暂存目录一起清掉）。
-            copy_dir_filtered(from, to)?;
-            Ok(())
-        }
-    }
-}
-
 /// 清理 Codex++ 自己创建的暂存目录。
 fn remove_dir_quietly(path: &Path) -> std::io::Result<()> {
     if path.exists() {
@@ -1640,11 +1665,55 @@ const COMPANION_HOOK_TIMEOUT_SECS: u64 = 30;
 const COMPANION_STATIC_GATEWAY_TIMEOUT_SECS: u64 = 3;
 const COMPANION_DYNAMIC_GATEWAY_TIMEOUT_SECS: u64 = 10;
 
-/// 插件对应的配套拓展包 id。
+/// 短名称保持原有映射；需要转换时使用独立前缀，避免与任何原本合法的短名称冲突。
 pub fn companion_id(plugin_id: &str) -> String {
-    let mut id = format!("dsh-{plugin_id}");
-    id.truncate(64);
-    id
+    let original = format!("dsh-{plugin_id}");
+    if crate::user_scripts::validate_extension_id(&original).is_ok() {
+        return original;
+    }
+    let digest = crate::update::sha256_hex(plugin_id.as_bytes());
+    let prefix: String = plugin_id.chars().take(38)
+        .map(|ch| if ch.is_ascii_alphanumeric() || ch == '_' { ch } else { '-' })
+        .collect();
+    format!("dshx-{prefix}-{}", &digest[..20])
+}
+
+fn legacy_companion_id(plugin_id: &str) -> String {
+    format!("dsh-{}", plugin_id.chars().take(60).collect::<String>())
+}
+
+impl DshPlugins {
+    /// 只接管本注册表中同一个插件生成的配套目录。历史标记可能只记录插件名。
+    fn companion_marker(&self, directory: &Path, plugin_id: &str) -> Option<Value> {
+        if !std::fs::symlink_metadata(directory).ok()?.is_dir() {
+            return None;
+        }
+        let manifest = directory.join(crate::user_scripts::EXTENSION_MANIFEST_FILE);
+        let marker = directory.join(COMPANION_MARKER);
+        if !std::fs::symlink_metadata(&manifest).ok()?.is_file() || !std::fs::symlink_metadata(&marker).ok()?.is_file() {
+            return None;
+        }
+        let manifest: Value = serde_json::from_slice(&std::fs::read(manifest).ok()?).ok()?;
+        if manifest["id"].as_str()? != directory.file_name()?.to_str()? {
+            return None;
+        }
+        let marker: Value = serde_json::from_slice(&std::fs::read(marker).ok()?).ok()?;
+        if marker.get("plugin").and_then(Value::as_str) != Some(plugin_id) {
+            return None;
+        }
+        if let Some(registry) = marker.get("registry")
+            && strip_verbatim_prefix(Path::new(registry.as_str()?)) != strip_verbatim_prefix(&self.registry_path())
+        {
+            return None;
+        }
+        Some(marker)
+    }
+
+    fn legacy_companion(&self, manager: &UserScriptManager, id: &str) -> Option<String> {
+        let legacy = legacy_companion_id(id);
+        (legacy != companion_id(id) && self.companion_marker(&manager.user_dir().join(&legacy), id).is_some())
+            .then_some(legacy)
+    }
 }
 
 /// 报告里要转发的 Codex 钩子事件、提示词是否追加到 instructions、能否用静态文本。
@@ -1807,6 +1876,7 @@ pub fn companion_write(record: &PluginRecord, registry_path: &Path, bridge_path:
         serde_json::to_string_pretty(&json!({
             "registry": registry_path.to_string_lossy(),
             "plugin": record.id,
+            "pluginEnabled": record.enabled,
             "bridge": bridge_path.to_string_lossy(),
         }))
         .ok()?,
@@ -1993,6 +2063,8 @@ impl DshPlugins {
     /// 让插件的配套拓展包与最新报告、启停状态一致：需要就写入（覆盖），不需要就移入备份。
     /// 返回配套拓展包的现状；调用方随后应同步 Codex 钩子配置（`extension_hooks::sync_default`）。
     pub fn sync_companion(&self, manager: &UserScriptManager, id: &str) -> anyhow::Result<Value> {
+        validate_plugin_id(id)?;
+        let _registry = self.lock_registry()?;
         let registry = self.load()?;
         let record = registry
             .plugins
@@ -2005,9 +2077,36 @@ impl DshPlugins {
             self.remove_companion(manager, id)?;
             return Ok(Value::Null);
         };
-        let written = manager.write_extension_package(&write)?;
+        let _scripts = manager.lock_for_update()?;
+        let directory = manager.user_dir().join(&write.id);
+        let previous = self.companion_marker(&directory, id);
+        if entry_exists(&directory)? && previous.is_none() {
+            bail!("配套拓展目录 {} 已由其他拓展占用，未覆盖", directory.display());
+        }
+        let legacy = self.legacy_companion(manager, id);
         let key = crate::user_scripts::extension_package_key(&write.id);
-        manager.set_script_enabled(&key, record.enabled)?;
+        let mut config = manager.load_config_for_update()?;
+        if let Some(legacy_id) = &legacy {
+            let old_key = crate::user_scripts::extension_package_key(legacy_id);
+            for switches in [&mut config.scripts, &mut config.claude_scripts] {
+                if let Some(enabled) = switches.remove(&old_key) {
+                    switches.entry(key.clone()).or_insert(enabled);
+                }
+            }
+        }
+        // 插件启停变化时跟随插件。同一状态下重复同步，保留用户对配套拓展的单独停用。
+        let preserve = legacy.is_some() || previous.as_ref().is_some_and(|marker| {
+            marker["pluginEnabled"].as_bool().is_none_or(|was_enabled| was_enabled == record.enabled)
+        });
+        let enabled = record.enabled && (!preserve || config.scripts.get(&key).copied().unwrap_or(true));
+        config.scripts.insert(key.clone(), enabled);
+        let written = manager.write_extension_unlocked(&write, None, |transaction| {
+            if let Some(legacy_id) = &legacy {
+                transaction.rename(&manager.user_dir().join(legacy_id), &self.backup_path(&format!("companion-{legacy_id}")))?;
+            }
+            transaction.write_json(manager.config_path(), &config)
+        })?;
+        crate::extension_backend::stop_disabled(manager, &config);
         let plan = report_bridge(&record.report);
         Ok(json!({
             "id": write.id,
@@ -2021,28 +2120,29 @@ impl DshPlugins {
             "gatewayResponse": plan.gateway_response,
             "gatewayError": plan.gateway_error,
             "commands": plan.commands,
-            "enabled": record.enabled,
+            "enabled": enabled,
         }))
     }
 
     /// 移除插件的配套拓展包（移入 dsh 插件备份目录，可恢复）。只动带标记文件、指向本插件的目录。
     pub fn remove_companion(&self, manager: &UserScriptManager, id: &str) -> anyhow::Result<bool> {
-        let directory = manager.user_dir().join(companion_id(id));
-        let Ok(metadata) = std::fs::symlink_metadata(&directory) else {
-            return Ok(false);
-        };
-        if !metadata.is_dir() {
-            return Ok(false);
+        validate_plugin_id(id)?;
+        let _scripts = manager.lock_for_update()?;
+        let removed = PackageTransaction::run(|transaction| {
+            let mut removed = false;
+            for name in [companion_id(id), legacy_companion_id(id)] {
+                let directory = manager.user_dir().join(&name);
+                if self.companion_marker(&directory, id).is_some() {
+                    transaction.rename(&directory, &self.backup_path(&format!("companion-{name}")))?;
+                    removed = true;
+                }
+            }
+            Ok(removed)
+        })?;
+        if removed {
+            crate::extension_backend::invalidate_scan_cache();
         }
-        let owned = std::fs::read_to_string(directory.join(COMPANION_MARKER))
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .is_some_and(|marker| marker.get("plugin").and_then(Value::as_str) == Some(id));
-        if !owned {
-            return Ok(false);
-        }
-        self.backup(&format!("companion-{}", companion_id(id)), &directory)?;
-        Ok(true)
+        Ok(removed)
     }
 
     /// 配套拓展包的现状（给管理器显示）：期望的映射，以及包是否在、是否启用。
@@ -2054,6 +2154,7 @@ impl DshPlugins {
         let id = companion_id(&record.id);
         let key = crate::user_scripts::extension_package_key(&id);
         let config = manager.load_config();
+        let installed = self.companion_marker(&manager.user_dir().join(&id), &record.id).is_some();
         json!({
             "id": id,
             "hooks": plan.hooks,
@@ -2063,8 +2164,8 @@ impl DshPlugins {
             "gatewayResponse": plan.gateway_response,
             "gatewayError": plan.gateway_error,
             "commands": plan.commands,
-            "installed": manager.user_dir().join(&id).join(COMPANION_MARKER).is_file(),
-            "enabled": config.enabled && config.scripts.get(&key).copied().unwrap_or(true),
+            "installed": installed,
+            "enabled": installed && config.enabled && config.scripts.get(&key).copied().unwrap_or(true),
             "scriptsEnabled": config.enabled,
         })
     }
@@ -2122,7 +2223,7 @@ impl DshPlugins {
                     })?;
                 } else if existing.is_some_and(|plugin| plugin.enabled != enabled) {
                     self.set_enabled(&id, enabled)?;
-                } else {
+                } else if existing.is_none() || self.legacy_companion(manager, &id).is_none() {
                     return Ok(false);
                 }
                 self.sync_companion(manager, &id)?;

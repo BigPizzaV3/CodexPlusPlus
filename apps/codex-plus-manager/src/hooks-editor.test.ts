@@ -83,6 +83,142 @@ function sampleDoc(): Doc {
   };
 }
 
+async function saveFixture(failure: "reload" | "list" | "business" | "trust-list") {
+  class Control {
+    children: Control[] = [];
+    listeners = new Map<string, () => void>();
+    dataset = {};
+    textContent = "";
+    className = "";
+    value = "";
+    label = "";
+    isConnected = true;
+    disabled = false;
+    hidden = false;
+    append(node: unknown) { if (node instanceof Control) this.children.push(node); }
+    replaceChildren(...children: Control[]) { this.children = children; }
+    setAttribute(name: string, value: string) {
+      if (name === "aria-label") this.label = value;
+      if (name === "value") this.value = value;
+    }
+    addEventListener(name: string, callback: () => void) { this.listeners.set(name, callback); }
+    find(match: (node: Control) => boolean): Control | undefined {
+      if (this.hidden) return;
+      if (match(this)) return this;
+      for (const child of this.children) {
+        const found = child.find(match);
+        if (found) return found;
+      }
+    }
+  }
+  const container = new Control();
+  const file = { scope: "user", path: P, text: JSON.stringify(sampleDoc()), version: "v1", exists: true };
+  const writes: string[] = [];
+  const migrations: Edit[][] = [];
+  const postJson = async (route: string, payload: Record<string, string>) => {
+    if (route === "/hooks/files") return { status: "ok", files: [{ ...file }], codexHome: "/u/.codex" };
+    assert.equal(route, "/hooks/file/write");
+    writes.push(payload.expectedVersion);
+    if (file.version !== payload.expectedVersion) return { status: "failed", message: "版本冲突" };
+    file.version = `v${writes.length + 1}`;
+    file.text = payload.text;
+    return { status: "ok", path: P, version: file.version };
+  };
+  let failed = false;
+  const client = {
+    async sendRequest(method: string, payload: { edits: Edit[] }) {
+      if (method === "config/read") return { config: { hooks: { state: { [`${P}:stop:0:1`]: { enabled: false } } } } };
+      if (method === "hooks/list") {
+        if (failure === "trust-list" && writes.length) {
+          if (migrations.length === 2 && !failed) {
+            failed = true;
+            return { status: "failed", message: "刷新列表失败" };
+          }
+          return { data: [{ hooks: [{
+            key: `${P}:stop:1:0`, sourcePath: P, currentHash: "fixture", trustStatus: "untrusted",
+          }] }] };
+        }
+        if (failure === "list" && writes.length && !failed) {
+          failed = true;
+          throw new Error("读取失败");
+        }
+        return { data: [] };
+      }
+      assert.equal(method, "config/batchWrite");
+      migrations.push(payload.edits);
+      if (migrations.length === 1 && failure === "reload") throw new Error("重载失败");
+      if (migrations.length === 1 && failure === "business") return { status: "failed" };
+      return { status: "ok" };
+    },
+  };
+  const source = await readFile(SHARD_URL, "utf8");
+  const render = new Function("document", "Node", "codexPlusCreateSelectMenu", "postJson", "codexPlusAppServerClient",
+    `${source}\nreturn codexPlusHooksEditorRender;`)(
+    { createElement: () => new Control() }, Control,
+    ({ value }: { value: string }) => ({ element: new Control(), getValue: () => value, setOptions() {}, setDisabled() {} }),
+    postJson, async () => client,
+  );
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  render({ container, ctx: { ask: async () => ({ value: "delete" }) } });
+  await settle();
+  const click = async (label: string) => {
+    const button = container.find((node) => node.textContent === label);
+    assert.ok(button && !button.disabled, label);
+    button.listeners.get("click")!();
+    await settle();
+  };
+  const status = () => container.find((node) => node.className === "che-status")!.textContent;
+  if (failure === "trust-list") {
+    await click("新建 hook");
+    container.find(node => node.label === "命令")!.value = "fixture";
+    await click("添加");
+  } else await click("删除");
+  await click("保存");
+  assert.match(status(), /文件已保存.*重试/);
+  assert.deepEqual(writes, ["v1"]);
+  return { click, status, file, writes, migrations };
+}
+
+it("信任已写入而最后一次列表刷新返回失败，重试只读列表", async () => {
+  const fixture = await saveFixture("trust-list");
+  assert.equal(fixture.migrations.length, 2);
+  assert.match(fixture.migrations[1][0].keyPath, /trusted_hash$/);
+  await fixture.click("保存");
+  assert.match(fixture.status(), /^已保存/);
+  assert.deepEqual(fixture.writes, ["v1"]);
+  assert.equal(fixture.migrations.length, 2);
+});
+
+for (const failure of ["reload", "business", "list"] as const) {
+  it(`文件保存成功后 ${failure} 失败，重试从未完成的配置阶段继续`, async () => {
+    const fixture = await saveFixture(failure);
+    await fixture.click("保存");
+    assert.match(fixture.status(), /^已保存/);
+    assert.deepEqual(fixture.writes, ["v1"]);
+    assert.equal(fixture.migrations.length, failure === "list" ? 1 : 2);
+    assert.equal(fixture.migrations[0].length, 2);
+    if (failure !== "list") assert.deepEqual(fixture.migrations[1], fixture.migrations[0]);
+  });
+}
+
+it("重载失败后继续编辑，下一次文件写入使用已确认的新版本", async () => {
+  const fixture = await saveFixture("reload");
+  await fixture.click("删除");
+  await fixture.click("保存");
+  assert.deepEqual(fixture.writes, ["v1", "v2"]);
+  assert.equal(JSON.parse(fixture.file.text).hooks.Stop, undefined);
+  assert.match(fixture.status(), /^已保存/);
+});
+
+it("重试时发现文件再次变动，停止搬迁原位置的开关和信任", async () => {
+  const fixture = await saveFixture("reload");
+  fixture.file.version = "external";
+  await fixture.click("保存");
+  assert.match(fixture.status(), /已在别处被修改/);
+  assert.equal(fixture.migrations.length, 1);
+  assert.deepEqual(fixture.writes, ["v1"]);
+});
+
 it("事件名转 snake_case，key 与 Codex 的格式一致", async () => {
   const api = await runtime();
   assert.equal(api.snake("PreToolUse"), "pre_tool_use");

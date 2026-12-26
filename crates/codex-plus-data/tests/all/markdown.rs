@@ -314,3 +314,110 @@ fn markdown_exporter_still_reports_missing_when_rollout_not_found() {
     assert_eq!(result.status, ExportStatus::Failed);
     assert_eq!(result.message, "未找到对应会话");
 }
+
+#[test]
+fn all_registered_paths_precede_old_rollouts_and_export_compressed_history_prefixes() {
+    let root = tempdir().unwrap();
+    let home = root.path();
+    let first = home.join("first.db");
+    let second = home.join("second.db");
+    let id = "019e1f2a-dddd-7eee-8fff-0123456789ab";
+    let fragment = "019e1f2a-dddd-7eee-8fff-0123456789ac";
+    let old = home.join(format!("sessions/rollout-{id}.jsonl"));
+    let current = home.join(format!("archived_sessions/rollout-{fragment}.jsonl.zst"));
+    write_codex_rollout(&old, id, "previous");
+    let original = fs::read_to_string(&old).unwrap();
+    fs::write(
+        &old,
+        format!(
+            "{original}{}\n",
+            original
+                .lines()
+                .nth(1)
+                .unwrap()
+                .replace("previous", "past cutoff")
+        ),
+    )
+    .unwrap();
+    let meta = serde_json::json!({"type":"session_meta","payload":{"id":id, "history_base":{"thread_id":id, "end_ordinal_exclusive":2}}});
+    let continuation = format!(
+        "{meta}\n{}\n",
+        original
+            .lines()
+            .nth(1)
+            .unwrap()
+            .replace("previous", "current")
+    );
+    fs::create_dir(current.parent().unwrap()).unwrap();
+    fs::write(
+        &current,
+        zstd::encode_all(continuation.as_bytes(), 1).unwrap(),
+    )
+    .unwrap();
+    create_codex_thread_db(&first, &old, "other", "Other");
+    Connection::open(&first)
+        .unwrap()
+        .execute("DELETE FROM threads", [])
+        .unwrap();
+    create_codex_thread_db(&second, &current, id, "Latest");
+    let result = codex_plus_data::markdown::export_markdown_from_paths(
+        [first, second.clone()],
+        &session(id, "Ignored"),
+    );
+    assert_eq!(result.status, ExportStatus::Exported, "{}", result.message);
+    let body = result.markdown.unwrap();
+    assert!(body.contains("previous") && body.contains("current"));
+    assert!(!body.contains("past cutoff"));
+    Connection::open(&second)
+        .unwrap()
+        .execute("UPDATE threads SET id='someone-else'", [])
+        .unwrap();
+    let result =
+        MarkdownExportService::new(Some(&second)).export(&session("someone-else", "Other"));
+    assert_eq!(result.status, ExportStatus::Failed);
+    assert!(result.markdown.is_none());
+}
+
+#[test]
+fn markdown_export_uses_the_same_newest_database_copy_as_session_paging() {
+    let root = tempdir().unwrap();
+    let home = root.path();
+    let first = home.join("first.db");
+    let second = home.join("second.db");
+    let old = home.join("sessions/old.jsonl");
+    let current = home.join("sessions/current.jsonl");
+    write_codex_rollout(&old, "t", "old text");
+    write_codex_rollout(&current, "t", "new text");
+    create_codex_thread_db(&first, &old, "t", "Old");
+    create_codex_thread_db(&second, &current, "t", "New");
+    Connection::open(&first)
+        .unwrap()
+        .execute_batch("ALTER TABLE threads ADD COLUMN updated_at_ms INTEGER DEFAULT 1500")
+        .unwrap();
+    Connection::open(&second)
+        .unwrap()
+        .execute_batch("ALTER TABLE threads ADD COLUMN updated_at INTEGER DEFAULT 2")
+        .unwrap();
+    let result =
+        codex_plus_data::export_markdown_from_paths([first, second], &session("t", "Ignored"));
+    assert_eq!(result.status, ExportStatus::Exported, "{}", result.message);
+    let body = result.markdown.unwrap();
+    assert!(body.contains("new text"));
+    assert!(!body.contains("old text"));
+}
+
+#[test]
+fn markdown_export_rejects_legacy_files_claimed_by_different_threads() {
+    let root = tempdir().unwrap();
+    let home = root.path();
+    let primary = home.join("state_5.sqlite");
+    let copy = home.join("copy.sqlite");
+    let path = home.join("shared.jsonl");
+    fs::write(&path, r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"private"}]}}"#).unwrap();
+    create_codex_thread_db(&primary, &path, "first", "First");
+    create_codex_thread_db(&copy, &path, "second", "Second");
+    let result =
+        codex_plus_data::export_markdown_from_paths([primary, copy], &session("second", "Second"));
+    assert_eq!(result.status, ExportStatus::Failed);
+    assert!(result.markdown.is_none());
+}

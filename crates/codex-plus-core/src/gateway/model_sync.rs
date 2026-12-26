@@ -11,7 +11,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::bail;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::gateway::accounts;
 use crate::gateway::store::{GatewaySettings, GatewayStore, ProviderPrice};
@@ -359,6 +359,16 @@ pub struct ModelChanges {
     pub removed: Vec<String>,
 }
 
+/// 弹窗打开时的版本和本次勾选。手动编辑、默认模型和同步选择一起提交。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelEditContext {
+    pub original_models: Vec<String>,
+    pub original_default: String,
+    pub add: Vec<String>,
+    pub remove: Vec<String>,
+}
+
 /// 按上游列表算出同步预览（不改任何数据）。上游列表为空时报错。
 pub fn preview_upstream_sync(
     store: &GatewayStore,
@@ -421,32 +431,53 @@ fn apply_model_changes(
             added.push(model.to_string());
         }
     }
+    write_model_list(provider, &list, None, &removed)?;
+    Ok(ModelChanges { added, removed })
+}
+
+fn write_model_list(
+    provider: &mut crate::gateway::store::GatewayProvider,
+    list: &[String],
+    default_model: Option<&str>,
+    removed: &[String],
+) -> anyhow::Result<()> {
     if list.is_empty() {
         bail!("改完列表里一个模型都不剩了，至少保留一个");
     }
-    // 当前默认模型按 config 快照优先的口径取（同 set_provider_models）；
-    // 默认模型同时写进快照，只改字段的话读盘时会被快照里的旧值改回来。
-    let default = crate::relay_config::relay_profile_model(&provider.relay);
+    // 默认模型同时写进 config 快照，否则读盘时会被快照里的旧值改回来。
+    let current = crate::relay_config::relay_profile_model(&provider.relay);
+    let requested = default_model.unwrap_or_default().trim();
     let default = list
         .iter()
-        .find(|model| model.eq_ignore_ascii_case(default.trim()))
-        .or(list.first())
-        .cloned()
-        .unwrap_or_default();
+        .find(|model| model.eq_ignore_ascii_case(requested))
+        .or_else(|| list.iter().find(|model| model.eq_ignore_ascii_case(current.trim())))
+        .unwrap_or(&list[0])
+        .clone();
     crate::relay_config::set_relay_profile_model(&mut provider.relay, &default)?;
     provider.relay.model_list = list.join("\n");
     // 被删的模型单独填的配置：列表里已经没有同名模型的才清。
-    let gone = |name: &str| has_model(&removed, name) && !has_model(&list, name);
+    let gone = |name: &str| has_model(removed, name) && !has_model(list, name);
     provider.model_prices.retain(|name, _| !gone(name));
     provider.model_windows.retain(|name, _| !gone(name));
     provider.model_max_output_tokens.retain(|name, _| !gone(name));
     provider.auto_compact.models.retain(|name, _| !gone(name));
     provider.upstream_meta.retain_models(|name| !gone(name));
+    if let Some(reasoning) = &mut provider.upstream_reasoning {
+        reasoning.retain(|name, _| !gone(name));
+    }
     provider.relay.model_metadata = prune_model_metadata(&provider.relay.model_metadata, &gone);
     provider.relay.model_protocols.retain(|name, _| !gone(name));
     provider.upstream_new.clear();
     provider.upstream_gone.clear();
-    Ok(ModelChanges { added, removed })
+    Ok(())
+}
+
+fn apply_previewed_protocols(store: &GatewayStore, id: &str, relay: &mut RelayProfile) {
+    if let Some(mut discovered) = take_previewed_protocols(store, id) {
+        let active = crate::gateway::route::relay_models(relay);
+        discovered.retain(|model, _| has_model(&active, model));
+        merge_discovered_model_protocols(&mut relay.model_protocols, &discovered);
+    }
 }
 
 /// 应用用户在同步预览里勾选的改动（#2785）：只删 `remove` 里的、只加 `add` 里的，
@@ -457,7 +488,6 @@ pub fn apply_upstream_sync(
     remove: &[String],
     add: &[String],
 ) -> anyhow::Result<(GatewaySettings, ModelChanges)> {
-    let previewed_protocols = take_previewed_protocols(store, id);
     store.update(|gateway| {
         let Some(provider) = gateway
             .providers
@@ -468,15 +498,7 @@ pub fn apply_upstream_sync(
         };
         crate::gateway::codex_link::ensure_unlinked(provider)?;
         let changes = apply_model_changes(provider, remove, add)?;
-        if let Some(discovered) = previewed_protocols.as_ref() {
-            let active = crate::gateway::route::relay_models(&provider.relay);
-            let applicable: BTreeMap<String, RelayProtocol> = discovered
-                .iter()
-                .filter(|(model, _)| has_model(&active, model))
-                .map(|(model, proto)| (model.clone(), *proto))
-                .collect();
-            merge_discovered_model_protocols(&mut provider.relay.model_protocols, &applicable);
-        }
+        apply_previewed_protocols(store, id, &mut provider.relay);
         Ok(changes)
     })
 }
@@ -633,6 +655,16 @@ pub fn set_provider_models(
     models: &[String],
     default_model: Option<&str>,
 ) -> anyhow::Result<GatewaySettings> {
+    save_provider_model_edit(store, id, models, default_model, None)
+}
+
+pub fn save_provider_model_edit(
+    store: &GatewayStore,
+    id: &str,
+    models: &[String],
+    default_model: Option<&str>,
+    edit: Option<&ModelEditContext>,
+) -> anyhow::Result<GatewaySettings> {
     let mut list: Vec<String> = Vec::new();
     for model in models {
         let model = model.trim();
@@ -650,27 +682,23 @@ pub fn set_provider_models(
         };
         // 引用 Codex 直连供应商的：模型列表归直连供应商，在 Codex「连接与供应商」里改。
         crate::gateway::codex_link::ensure_unlinked(provider)?;
-        // 当前默认模型按 config 快照优先的口径取，和读盘、路由看到的一致。
-        let current = crate::relay_config::relay_profile_model(&provider.relay);
-        // 指定了默认模型（且在列表里）就用它；否则原来的默认模型还在就保留，不在就换成第一个。
-        let wanted = default_model
-            .map(str::trim)
-            .and_then(|model| list.iter().find(|item| item.eq_ignore_ascii_case(model)))
-            .cloned();
-        let model = match wanted {
-            Some(model) => model,
-            None => list
-                .iter()
-                .find(|model| model.eq_ignore_ascii_case(current.trim()))
-                .or(list.first())
-                .cloned()
-                .unwrap_or_default(),
-        };
-        // 默认模型同时写进 config 快照；只改字段的话读盘时会被快照里的旧值改回来。
-        crate::relay_config::set_relay_profile_model(&mut provider.relay, &model)?;
-        provider.relay.model_list = list.join("\n");
-        provider.upstream_new.clear();
-        provider.upstream_gone.clear();
+        let current = crate::gateway::route::relay_models(&provider.relay);
+        if let Some(edit) = edit {
+            let default = crate::relay_config::relay_profile_model(&provider.relay);
+            if current != edit.original_models || default.trim() != edit.original_default {
+                bail!("模型列表或默认模型已在其他窗口更新，请重新打开后再编辑");
+            }
+            if edit.add.iter().any(|name| !has_model(&list, name))
+                || edit.remove.iter().any(|name| list.contains(name))
+            {
+                bail!("同步选择与最终模型列表不一致，请重新确认");
+            }
+        }
+        let removed = current.into_iter().filter(|name| !has_model(&list, name)).collect::<Vec<_>>();
+        write_model_list(provider, &list, default_model, &removed)?;
+        if edit.is_some_and(|edit| !edit.add.is_empty() || !edit.remove.is_empty()) {
+            apply_previewed_protocols(store, id, &mut provider.relay);
+        }
         Ok(())
     })?;
     Ok(gateway)
@@ -720,6 +748,11 @@ pub async fn sync_public_prices(store: &GatewayStore, id: &str) -> anyhow::Resul
             else {
                 bail!("供应商不存在：{id}");
             };
+            if provider.relay.base_url != relay.base_url
+                || crate::gateway::route::relay_models(&provider.relay) != models
+            {
+                bail!("供应商或模型列表已更新，请重新同步价格");
+            }
             for (model, price) in &found {
                 // 大小写不同的旧记录一并替换，免得同一个模型存两份。
                 provider
@@ -772,8 +805,12 @@ pub async fn fill_missing_prices(
             else {
                 continue;
             };
+            if provider.relay.base_url != base_url || provider.price.is_some() {
+                continue;
+            }
+            let active = crate::gateway::route::relay_models(&provider.relay);
             for model in missing {
-                if provider.price_for(&model).is_some() {
+                if !active.contains(&model) || provider.price_for(&model).is_some() {
                     continue;
                 }
                 if let Some(found) = catalog.lookup(&base_url, &model) {
@@ -860,6 +897,10 @@ mod tests {
 
         let saved = set_provider_models(&store, "p", &["c".into(), "d".into()], Some("d")).unwrap();
         assert_eq!(saved.provider("p").unwrap().relay.model, "d");
+        let reloaded = store.load().unwrap();
+        let relay = &reloaded.provider("p").unwrap().relay;
+        assert_eq!(crate::relay_config::relay_profile_model(relay), "d");
+        assert_eq!(relay.model_list, "c\nd");
     }
 
     fn provider_with(relay: RelayProfile) -> GatewayProvider {
@@ -899,6 +940,87 @@ mod tests {
     fn diff_treats_window_suffix_as_the_same_model() {
         let diff = diff_models(&["claude-opus-4-6[1M]".into()], &["Claude-Opus-4-6".into()]);
         assert!(diff.added.is_empty() && diff.removed.is_empty(), "{diff:?}");
+    }
+
+    #[test]
+    fn model_edit_replaces_last_model_and_rejects_stale_or_empty_edits_atomically() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = GatewayStore::at(temp.path().join("gateway.json"));
+        let mut gateway = GatewaySettings::default();
+        let id = "model-edit-replacement";
+        let mut provider = provider_with(RelayProfile {
+            id: id.into(),
+            config_contents: "model = \"old\"\n".into(),
+            model_list: "old".into(),
+            model_metadata: r#"{"old":{"default_reasoning_level":"high"}}"#.into(),
+            ..RelayProfile::default()
+        });
+        provider.model_prices.insert("OLD".into(), price(0.5));
+        provider.model_windows.insert("old[1M]".into(), 1_000_000);
+        provider.model_max_output_tokens.insert("old".into(), 8192);
+        provider.upstream_reasoning = Some(BTreeMap::from([("old".to_string(), Default::default())]));
+        provider.upstream_gone.push("old".into());
+        gateway.providers.push(provider);
+        store.save(&gateway).unwrap();
+        let edit = ModelEditContext {
+            original_models: vec!["old".into()],
+            original_default: "old".into(),
+            remove: vec!["old".into()],
+            add: vec![],
+        };
+        let save = |models: &[String]| save_provider_model_edit(&store, id, models, Some("manual-new"), Some(&edit));
+        let original = std::fs::read(&store.path).unwrap();
+        assert!(save(&[]).is_err());
+        assert_eq!(std::fs::read(&store.path).unwrap(), original);
+        save(&["manual-new".into()]).unwrap();
+        let saved = store.load().unwrap();
+        let provider = saved.provider(id).unwrap();
+        assert_eq!(crate::relay_config::relay_profile_model(&provider.relay), "manual-new");
+        assert_eq!(provider.relay.model_list, "manual-new");
+        assert!(provider.upstream_gone.is_empty());
+        assert!(provider.model_prices.is_empty());
+        assert!(provider.model_windows.is_empty());
+        assert!(provider.model_max_output_tokens.is_empty());
+        assert!(!provider.relay.model_metadata.contains("old"));
+        assert!(provider.upstream_reasoning.as_ref().is_none_or(|values| values.is_empty()));
+
+        set_provider_models(&store, id, &["old".into(), "parallel".into()], Some("old")).unwrap();
+        let concurrent = std::fs::read(&store.path).unwrap();
+        assert!(save(&["manual-new".into()]).unwrap_err().to_string().contains("其他窗口"));
+        assert_eq!(std::fs::read(&store.path).unwrap(), concurrent);
+    }
+
+    #[test]
+    fn model_edit_checks_the_default_and_keeps_discovered_protocols_for_the_final_list() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = GatewayStore::at(temp.path().join("gateway.json"));
+        let mut gateway = GatewaySettings::default();
+        let id = "model-edit-default";
+        gateway.providers.push(provider_with(RelayProfile {
+            id: id.into(),
+            config_contents: "model = \"base\"\n".into(),
+            model_list: "base".into(),
+            ..RelayProfile::default()
+        }));
+        store.save(&gateway).unwrap();
+        store_previewed_protocols(&store, id, BTreeMap::from([
+            ("upstream".into(), RelayProtocol::ChatCompletions),
+            ("skipped".into(), RelayProtocol::Gemini),
+        ]));
+        let mut edit = ModelEditContext {
+            original_models: vec!["base".into()],
+            original_default: String::new(),
+            remove: vec![],
+            add: vec!["upstream".into()],
+        };
+        let models = ["base".into(), "upstream".into(), "manual".into()];
+        assert!(save_provider_model_edit(&store, id, &models, Some("manual"), Some(&edit)).is_err());
+        edit.original_default = "base".into();
+        save_provider_model_edit(&store, id, &models, Some("manual"), Some(&edit)).unwrap();
+        let saved = store.load().unwrap();
+        let relay = &saved.provider(id).unwrap().relay;
+        assert_eq!(crate::relay_config::relay_profile_model(relay), "manual");
+        assert_eq!(relay.model_protocols, BTreeMap::from([("upstream".into(), RelayProtocol::ChatCompletions)]));
     }
 
     #[test]

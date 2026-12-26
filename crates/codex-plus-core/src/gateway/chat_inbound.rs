@@ -351,11 +351,12 @@ fn convert_tool_choice(choice: &Value) -> Option<Value> {
             "auto" | "none" | "required" => Some(json!(mode)),
             _ => None,
         },
-        Value::Object(_) => {
+        Value::Object(_) if choice.get("type").is_none_or(|kind| kind == "function") => {
             let name = choice
                 .pointer("/function/name")
                 .or_else(|| choice.get("name"))
-                .and_then(Value::as_str)?;
+                .and_then(Value::as_str)
+                .filter(|name| !name.trim().is_empty())?;
             Some(json!({ "type": "function", "name": name }))
         }
         _ => None,
@@ -502,15 +503,45 @@ pub fn chat_to_responses(request: &Value) -> anyhow::Result<Value> {
             })
             .unwrap_or_default(),
     };
-    if !tools.is_empty() {
-        body.insert("tools".to_string(), Value::Array(tools));
-        if let Some(choice) = object
-            .get("tool_choice")
-            .or_else(|| object.get("function_call"))
-            .and_then(convert_tool_choice)
-        {
-            body.insert("tool_choice".to_string(), choice);
+    let choice = object
+        .get("tool_choice")
+        .or_else(|| object.get("function_call"));
+    if tools.is_empty() && choice.is_some_and(|value| value == "required" || value.is_object()) {
+        anyhow::bail!("指定工具调用需要可用的函数声明");
+    }
+    if choice.is_some_and(|value| value == "none") {
+        body.insert("tool_choice".to_string(), json!("none"));
+    } else if !tools.is_empty() {
+        if let Some(choice) = choice {
+            if let Some((mode, names)) = crate::protocol_proxy::allowed_functions(choice)? {
+                if names
+                    .iter()
+                    .any(|name| !tools.iter().any(|tool| tool["name"] == *name))
+                {
+                    anyhow::bail!("allowed_tools 中的函数缺少声明");
+                }
+                let allowed = names
+                    .iter()
+                    .map(|name| json!({"type":"function","name":name}))
+                    .collect::<Vec<_>>();
+                body.insert(
+                    "tool_choice".to_string(),
+                    json!({
+                        "type":"allowed_tools", "mode":mode, "tools":allowed
+                    }),
+                );
+            } else if let Some(choice) = convert_tool_choice(choice) {
+                if choice["type"] == "function"
+                    && !tools.iter().any(|tool| tool["name"] == choice["name"])
+                {
+                    anyhow::bail!("指定的函数缺少声明");
+                }
+                body.insert("tool_choice".to_string(), choice);
+            } else if !choice.is_null() {
+                anyhow::bail!("无法转换指定的 tool_choice");
+            }
         }
+        body.insert("tools".to_string(), Value::Array(tools));
         if let Some(parallel) = object.get("parallel_tool_calls").and_then(Value::as_bool) {
             body.insert("parallel_tool_calls".to_string(), json!(parallel));
         }
@@ -807,10 +838,11 @@ mod tests {
                 "tools": [{ "type": "function", "function": { "name": "Read" } }],
                 "tool_choice": choice
             });
-            assert_eq!(
-                chat_to_responses(&request).unwrap()["tool_choice"],
-                expected
-            );
+            let converted = chat_to_responses(&request).unwrap();
+            assert_eq!(converted["tool_choice"], expected);
+            if expected == "none" {
+                assert!(converted.get("tools").is_none());
+            }
         }
         // 没有工具时不带 tool_choice。
         let body =
@@ -818,6 +850,55 @@ mod tests {
                 .unwrap();
         assert!(body.get("tool_choice").is_none());
         assert!(body.get("tools").is_none());
+    }
+
+    #[test]
+    fn nested_allowlist_only_exposes_requested_functions() {
+        let mut request = json!({
+            "model":"m", "messages":[{"role":"user","content":"hi"}],
+            "tools":[
+                {"type":"function","function":{"name":"one"}},
+                {"type":"function","function":{"name":"two"}}
+            ],
+            "tool_choice":{"type":"allowed_tools","allowed_tools":{
+                "mode":"required", "tools":[{"type":"function","function":{"name":"one"}}]
+            }}
+        });
+        let response = chat_to_responses(&request).unwrap();
+        assert_eq!(
+            response["tool_choice"],
+            json!({
+                "type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"one"}]
+            })
+        );
+        let chat = crate::protocol_proxy::responses_to_chat_completions(response.clone()).unwrap();
+        assert_eq!(chat["tool_choice"], "required");
+        assert_eq!(chat["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(chat["tools"][0]["function"]["name"], "one");
+        let gemini = crate::gemini_bridge::responses_to_gemini_request(response).unwrap();
+        let config = &gemini["toolConfig"]["functionCallingConfig"];
+        assert_eq!(
+            config,
+            &json!({"mode":"ANY","allowedFunctionNames":["one"]})
+        );
+        assert_eq!(
+            gemini["tools"][0]["functionDeclarations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        request["tool_choice"]["allowed_tools"]["tools"] = json!([]);
+        assert!(chat_to_responses(&request).is_err());
+        request["tool_choice"]["allowed_tools"]["tools"] =
+            json!([{"type":"function","name":"missing"}]);
+        assert!(chat_to_responses(&request).is_err());
+        let unmatched = json!({
+            "input":"hi", "tools":[{"type":"function","name":"one"}],
+            "tool_choice":{"type":"allowed_tools","tools":[{"type":"function","name":"missing"}]}
+        });
+        assert!(crate::protocol_proxy::responses_to_chat_completions(unmatched.clone()).is_err());
+        assert!(crate::gemini_bridge::responses_to_gemini_request(unmatched).is_err());
     }
 
     #[test]

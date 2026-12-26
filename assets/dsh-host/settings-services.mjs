@@ -4,13 +4,83 @@
 // loader：只告诉插件宿主里有哪些行。
 // sessionPersistence：Codex 的会话日志不在 Codex++ 手里，findLog 一律说没有，插件就不会去删 Codex 的目录。
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { SettingsConflictError } from './shims/dsh-settings.mjs'
 
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 const SECRET_KEY = /key|token|secret|password/i
 const clone = (value) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)))
+
+// MCP、常驻桥接和定时器是不同进程。先准备带唯一持有者标记的非空目录，再原子改名抢锁。
+// 只清理已退出进程的那一枚标记；并发回收者不能删掉后来者的非空目录。
+function reclaimStateLock(lock) {
+  try {
+    const entries = readdirSync(lock)
+    if (entries.length === 1) {
+      const owner = entries[0]
+      const match = /^([1-9]\d*)-[0-9a-f-]{36}$/.exec(owner)
+      if (!match) return
+      try {
+        process.kill(Number(match[1]), 0)
+        return
+      } catch (error) {
+        if (error.code !== 'ESRCH') return
+      }
+      rmdirSync(join(lock, owner))
+    }
+    if (entries.length <= 1) rmdirSync(lock)
+  } catch (error) {
+    if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error
+  }
+}
+
+/** 临界区只做同步的读、改、写。交付任务、派发事件等都在释放锁后进行。 */
+export async function withStateLock(file, update) {
+  if (!file) return update()
+  const lock = `${file}.lock`
+  const owner = `${process.pid}-${randomUUID()}`
+  const pending = `${lock}.${owner}`
+  mkdirSync(join(pending, owner), { recursive: true })
+  const deadline = Date.now() + 5000
+  try {
+    for (;;) {
+      try {
+        renameSync(pending, lock)
+        break
+      } catch (error) {
+        if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES'].includes(error.code) || Date.now() >= deadline) throw error
+        reclaimStateLock(lock)
+        await delay(10)
+      }
+    }
+    try {
+      return update()
+    } finally {
+      renameSync(lock, pending)
+    }
+  } finally {
+    rmdirSync(join(pending, owner))
+    rmdirSync(pending)
+  }
+}
+
+export function writeState(file, value) {
+  const temp = join(dirname(file), `.${randomUUID()}.tmp`)
+  let written = false
+  try {
+    writeFileSync(temp, JSON.stringify(value), { flag: 'wx', mode: 0o600 })
+    written = true
+    renameSync(temp, file)
+  } catch (error) {
+    if (written || error.code !== 'EEXIST') {
+      try { unlinkSync(temp) } catch {}
+    }
+    throw error
+  }
+}
 
 function applyOp(target, op) {
   const path = Array.isArray(op?.path) ? op.path.map(String) : []
@@ -34,47 +104,47 @@ function redact(value) {
 export function createSettings({ dataDir, rowId, config, emit = () => {} }) {
   const spaces = new Map()
   const fileOf = (ns) => (dataDir ? join(dataDir, 'settings', `${String(ns).replace(/[^\w.-]/g, '_')}.json`) : undefined)
-  const load = (ns) => {
+  const load = (ns, writing = false) => {
     const name = String(ns)
-    if (spaces.has(name)) return spaces.get(name)
-    let space
     const file = fileOf(name)
-    if (file && existsSync(file)) {
+    let space = spaces.get(name)
+    if (file) {
       try {
-        space = JSON.parse(readFileSync(file, 'utf8'))
-      } catch {}
+        const saved = JSON.parse(readFileSync(file, 'utf8'))
+        if (!Number.isSafeInteger(saved?.revision) || !Object.hasOwn(saved, 'value')) throw new Error('settings 文件格式无效')
+        space = saved
+      } catch (error) {
+        if (error.code === 'ENOENT') space = undefined
+        else if (writing) throw error
+      }
     }
     if (!space && name === rowId) space = { value: clone(config ?? {}), revision: 1 }
     if (space) spaces.set(name, space)
+    else spaces.delete(name)
     return space
-  }
-  const save = (ns, space) => {
-    const file = fileOf(ns)
-    if (!file) return
-    mkdirSync(dirname(file), { recursive: true })
-    const temp = `${file}.${process.pid}.tmp`
-    writeFileSync(temp, JSON.stringify(space))
-    renameSync(temp, file)
   }
   const mutate = async (ns, ops, expectedRevision) => {
     const name = String(ns)
-    const space = load(name)
-    if (!space) throw new Error(`settings namespace "${name}" 不存在`)
-    if (expectedRevision !== undefined && expectedRevision !== space.revision) {
-      throw new SettingsConflictError(`settings ${name} 的版本已经是 ${space.revision}，不是 ${expectedRevision}`, { ns: name, revision: space.revision })
-    }
-    const next = clone(space.value) ?? {}
-    for (const op of Array.isArray(ops) ? ops : []) applyOp(next, op)
-    space.value = next
-    space.revision += 1
-    save(name, space)
+    const file = fileOf(name)
+    const space = await withStateLock(file, () => {
+      const current = load(name, true)
+      if (!current) throw new Error(`settings namespace "${name}" 不存在`)
+      if (expectedRevision !== undefined && expectedRevision !== current.revision) {
+        throw new SettingsConflictError(`settings ${name} 的版本已经是 ${current.revision}，不是 ${expectedRevision}`, { ns: name, revision: current.revision })
+      }
+      const next = { value: clone(current.value) ?? {}, revision: current.revision + 1 }
+      for (const op of Array.isArray(ops) ? ops : []) applyOp(next.value, op)
+      if (file) writeState(file, next)
+      spaces.set(name, next)
+      return next
+    })
     emit('settings/changed', [{ ns: name, revision: space.revision }])
     return { value: clone(space.value), revision: space.revision }
   }
   return {
     get: (ns) => clone(load(ns)?.value),
     describe({ redactSecrets = false } = {}) {
-      load(rowId)
+      for (const name of new Set([rowId, ...spaces.keys()])) load(name)
       return [...spaces].map(([ns, space]) => ({ ns, revision: space.revision, schema: { uid: ns }, value: redactSecrets ? redact(space.value) : clone(space.value) }))
     },
     // 设置页策略（auto: false 表示插件自带设置页）；宿主不生成表单，只记下来，返回撤销函数。

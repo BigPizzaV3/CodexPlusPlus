@@ -5,6 +5,8 @@
  */
 
 import { imageCompressionForProtocol } from "./compat-toggle-options.ts";
+import { tomlSyntaxLines as tomlStructureMask } from "./context-config-text.ts";
+export { tomlStructureMask };
 import type {
   AggregateMode,
   AggregateRelayProfile,
@@ -362,38 +364,6 @@ export function rootTomlStringValue(contents: string, key: string): string {
     if (value !== null) return value;
   }
   return "";
-}
-
-export function tomlStructureMask(lines: string[]): boolean[] {
-  // 提示词里的伪表头/赋值只是字符串正文，不能参与 provider 鉴权读写。
-  let multiline: string | null = null;
-  return lines.map((line) => {
-    const structural = multiline === null;
-    for (let index = 0; index < line.length; index += 1) {
-      if (multiline !== null) {
-        if (multiline === '"' && line[index] === "\\") {
-          index += 1;
-        } else if (line[index] === multiline) {
-          let end = index;
-          while (line[end] === multiline) end += 1;
-          if (end - index >= 3) multiline = null;
-          index = end - 1;
-        }
-      } else if (line[index] === "#") {
-        break;
-      } else if (line[index] === '"' || line[index] === "'") {
-        if (line[index + 1] === line[index] && line[index + 2] === line[index]) {
-          multiline = line[index];
-          index += 2;
-        } else {
-          const quoted = tomlQuotedValue(line, index);
-          if (!quoted) break;
-          index = quoted.end - 1;
-        }
-      }
-    }
-    return structural;
-  });
 }
 
 export function tomlSectionName(line: string): string | null {
@@ -1440,10 +1410,10 @@ export function normalizeAnthropicThinkingMode(value: string | undefined): strin
   return "";
 }
 
-/** Anthropic 的 `max_tokens` 兜底值：空/非法按 0（用内置 8192），上限 200000。 */
-export function normalizeAnthropicMaxTokens(value: number | undefined): number {
+/** 该字段兼容直连引用的聚合最大输出；直连 Anthropic 仍使用自己的上限。 */
+export function normalizeAnthropicMaxTokens(value: number | undefined, protocol = "anthropicMessages"): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return 0;
-  return Math.min(200000, Math.round(value));
+  return Math.min(protocol === "anthropicMessages" ? 200_000 : 2_000_000, Math.round(value));
 }
 
 export function hydrateAggregateRelayProfile(profile: RelayProfile, aggregate: AggregateRelayProfile | undefined): RelayProfile {
@@ -1560,7 +1530,7 @@ export function normalizeRelayProfile(profile: RelayProfile, defaultContextSelec
     disableToolSearch: profile.disableToolSearch === true,
     pureApiImageGeneration: profile.pureApiImageGeneration === true,
     anthropicAuthHeader: normalizeAnthropicAuthHeader(profile.anthropicAuthHeader),
-    anthropicMaxTokens: normalizeAnthropicMaxTokens(profile.anthropicMaxTokens),
+    anthropicMaxTokens: normalizeAnthropicMaxTokens(profile.anthropicMaxTokens, profile.protocol),
     anthropicPromptCache: profile.anthropicPromptCache !== false,
     anthropicImpersonateClaudeCode: profile.anthropicImpersonateClaudeCode === true,
     anthropicThinkingMode: normalizeAnthropicThinkingMode(profile.anthropicThinkingMode),

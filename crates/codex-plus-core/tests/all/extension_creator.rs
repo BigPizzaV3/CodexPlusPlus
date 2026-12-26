@@ -562,6 +562,35 @@ async fn conversation_configuration_uses_current_target_and_preserves_other_thre
 }
 
 #[test]
+fn package_write_switches_complete_trees_and_keeps_failed_updates_retryable() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = creator(&temp).manager;
+    let root = manager.user_dir();
+    let broken = write("demo", &[("renderer.js", "// first"), ("z", "file"), ("z/code.js", "")]);
+    assert!(manager.write_extension_package(&broken).is_err());
+    assert!(!root.join("demo").exists());
+    let mut old = write("demo", &[("renderer.js", "// v1"), ("z", "file"), ("keep.txt", "untouched")]);
+    old.version = "1.0.0".into();
+    manager.write_extension_package(&old).unwrap();
+    let mut update = write("demo", &[("renderer.js", "// v2"), ("z/code.js", "")]);
+    update.version = "2.0.0".into();
+    assert!(manager.write_extension_package(&update).is_err());
+    let package = root.join("demo");
+    assert_eq!(fs::read_to_string(package.join("renderer.js")).unwrap(), "// v1");
+    assert_eq!(manager.read_extension_package("demo").unwrap()["manifest"]["version"], "1.0.0");
+    update.files.remove("z/code.js");
+    update.renderer = vec!["missing.js".into()];
+    assert!(manager.write_extension_package(&update).is_err());
+    assert_eq!(fs::read_to_string(package.join("renderer.js")).unwrap(), "// v1");
+    update.renderer = vec!["renderer.js".into()];
+    manager.write_extension_package(&update).unwrap();
+    assert_eq!(fs::read_to_string(package.join("renderer.js")).unwrap(), "// v2");
+    assert_eq!(fs::read_to_string(package.join("keep.txt")).unwrap(), "untouched");
+    assert_eq!(manager.read_extension_package("demo").unwrap()["manifest"]["version"], "2.0.0");
+    assert_eq!(fs::read_dir(root).unwrap().count(), 1, "暂存目录应当已经清理");
+}
+
+#[test]
 fn full_package_replacement_revokes_omitted_capabilities() {
     let temp = tempfile::tempdir().unwrap();
     let manager = creator(&temp).manager;

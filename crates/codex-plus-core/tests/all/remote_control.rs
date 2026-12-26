@@ -873,7 +873,7 @@ fn web_page_offers_both_conversation_styles() {
     // 加号：照片 / 拍照 / 文件；上传后在输入框上方显示，发消息时带上
     assert!(page.contains("function openAttachSheet()") && page.contains(r#"pickFiles("image/*", "environment")"#));
     assert!(page.contains(r#"$("mPlus").onclick = openAttachSheet;"#));
-    assert!(page.contains(r#"await api("POST", `/threads/${state.current}/messages`, { text, attachments });"#));
+    assert!(page.contains(r#"await api("POST", `/threads/${target}/messages`, { text, attachments });"#));
     // 新建会话：列表上可浏览文件夹；项目里的 ⊕ 直接用该项目目录
     assert!(page.contains("function openFolderSheet(start, onPick)") && page.contains(r#"api("GET", `/fs/dirs"#));
     assert!(page.contains(r#"$("mProjectNew").onclick = () => openNewSheet(ui.project?.cwd);"#));
@@ -914,7 +914,7 @@ fn web_page_groups_sessions_by_project() {
     // 窄屏：会话页「‹」回侧栏
     let back_start = page.find(r#"$("back").onclick"#).expect("有返回按钮的处理函数");
     let back_body = &page[back_start..(back_start + 300).min(page.len())];
-    for line in [r#"$("app").classList.remove("viewing")"#, "state.current = null", "renderThreads();"] {
+    for line in [r#"$("app").classList.remove("viewing")"#, "switchConversation(null)", "renderThreads();"] {
         assert!(back_body.contains(line), "「‹」缺少 {line}");
     }
 }

@@ -82,7 +82,15 @@ pub struct WslNetwork {
 pub struct WslMergePlan {
     pub config: String,
     pub copy_paths: Vec<PathBuf>,
+    /// 配置直接引用的目录文件必须可用，插件缓存等可选目录仍允许缺失。
+    pub required_catalog: Option<WslCatalog>,
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WslCatalog {
+    CopyFromHome(PathBuf),
+    AlreadyMounted(String),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -116,6 +124,7 @@ fn safe_relative(rest: &str) -> Option<PathBuf> {
         match part {
             "" | "." => continue,
             ".." => return None,
+            part if part.contains(':') || part.contains('\\') => return None,
             part => out.push(part),
         }
     }
@@ -425,6 +434,7 @@ pub fn merge_codex_config_for_wsl(
     let source = parse_doc(windows_config, "Windows 侧")?;
     let mut target = parse_doc(wsl_config, "WSL 侧")?;
     let mut copy_paths = BTreeSet::<PathBuf>::new();
+    let mut required_catalog = None;
     let mut warnings = Vec::new();
 
     // 根级：Windows 侧有就写，没有就删，WSL 侧和 Windows 侧保持一致。
@@ -437,19 +447,21 @@ pub fn merge_codex_config_for_wsl(
         if URL_ROOT_KEYS.contains(key) {
             rewrite_url_item(&mut item, network, &mut warnings);
         }
-        if *key == "model_catalog_json"
-            && let Some(path) = item.as_str()
-        {
+        if *key == "model_catalog_json" {
+            let path = item.as_str().context("model_catalog_json 必须是文件路径")?;
             match map_windows_path_to_wsl(path, windows_home, linux_home) {
                 Some((mapped, rel)) => {
-                    if let Some(rel) = rel.filter(|rel| !rel.as_os_str().is_empty()) {
-                        copy_paths.insert(rel);
+                    if let Some(rel) = rel {
+                        anyhow::ensure!(!rel.as_os_str().is_empty(), "模型目录必须指向文件");
+                        copy_paths.insert(rel.clone());
+                        required_catalog = Some(WslCatalog::CopyFromHome(rel));
+                    } else {
+                        required_catalog = Some(WslCatalog::AlreadyMounted(mapped.clone()));
                     }
                     item = toml_edit::value(mapped);
                 }
                 None => {
                     warnings.push(format!("模型目录路径 {path} 在 WSL 里无法访问，未同步该项"));
-                    target.remove(key);
                     continue;
                 }
             }
@@ -603,6 +615,7 @@ pub fn merge_codex_config_for_wsl(
     Ok(WslMergePlan {
         config,
         copy_paths: copy_paths.into_iter().collect(),
+        required_catalog,
         warnings,
     })
 }
@@ -661,6 +674,23 @@ fn copy_tree(source: &Path, target: &Path, rel: &Path, written: &mut Vec<String>
     Ok(())
 }
 
+/// 按目标发行版的实际挂载位置校验引用，包括 /mnt 下的盘符路径和原生 Linux 路径。
+fn check_mounted_catalog(target: &WslCodexTarget, path: &str) -> anyhow::Result<()> {
+    let home = safe_relative(&target.linux_home).context("WSL 配置目录无效")?;
+    let file = safe_relative(path).context("WSL 模型目录路径无效")?;
+    let mounted = if let Ok(relative) = file.strip_prefix(&home) {
+        target.write_root.join(relative)
+    } else {
+        anyhow::ensure!(target.write_root.ends_with(&home), "无法定位 WSL 发行版根目录");
+        let root = target.write_root.ancestors().nth(home.components().count())
+            .context("无法定位 WSL 发行版根目录")?;
+        root.join(file)
+    };
+    let metadata = std::fs::metadata(mounted).with_context(|| format!("无法读取 WSL 模型目录 {path}"))?;
+    anyhow::ensure!(metadata.is_file(), "模型目录不是普通文件：{path}");
+    Ok(())
+}
+
 /// 把 Windows 侧 CODEX_HOME 的配置同步到 WSL 侧（见模块说明）。只写 `target.write_root` 下的文件。
 pub fn sync_codex_home_to_wsl(
     windows_home: &Path,
@@ -709,7 +739,23 @@ pub fn sync_codex_home_to_wsl(
     };
 
     // 先复制文件，再写指向它们的配置：配置先到时 WSL 侧会读到不存在的目录文件。
+    if let Some(WslCatalog::AlreadyMounted(path)) = &plan.required_catalog {
+        check_mounted_catalog(target, path)?;
+    }
+    if let Some(WslCatalog::CopyFromHome(rel)) = &plan.required_catalog {
+        let source = windows_home.join(rel);
+        let metadata = std::fs::symlink_metadata(&source)
+            .with_context(|| format!("无法读取 Windows 模型目录 {}", rel_display(rel)))?;
+        anyhow::ensure!(metadata.is_file(), "模型目录不是普通文件：{}", rel_display(rel));
+        let bytes = std::fs::read(&source).context("读取 Windows 模型目录失败")?;
+        if write_if_changed(&target.write_root.join(rel), &bytes)? {
+            report.files_written.push(rel_display(rel));
+        }
+    }
     for rel in &plan.copy_paths {
+        if matches!(&plan.required_catalog, Some(WslCatalog::CopyFromHome(catalog)) if catalog == rel) {
+            continue;
+        }
         let source = windows_home.join(rel);
         if std::fs::symlink_metadata(&source).is_err() {
             report

@@ -1,7 +1,7 @@
 use base64::Engine as _;
 use codex_plus_core::mcp_config::{McpTransport, parse_mcp_toml_body};
 use codex_plus_core::resource_import_link::{
-    PendingResourceImportChanged, ResourceImportRequest, build_mcp_import_url,
+    McpImportConfirmation, PendingResourceImportChanged, ResourceImportRequest, build_mcp_import_url,
     build_prompt_import_url, build_skill_import_url, dismiss_pending_resource_import_matching_at,
     is_resource_import_url, load_pending_resource_import_with_fingerprint_at,
     parse_resource_import_url, save_pending_resource_import_at,
@@ -250,6 +250,199 @@ bearer_token = "tok-1"
     assert_eq!(http_item.url.as_deref(), Some("https://mcp.example.com/v1"));
     assert_eq!(http_item.header_keys, vec!["Authorization"]);
     assert!(http_item.warnings.is_empty());
+}
+
+#[test]
+fn mcp_link_keeps_restrictions_timeouts_and_nested_tools_or_names_unsupported_fields() {
+    let body = r#"command = "local"
+enabled_tools = ["search", "read"]
+disabled_tools = ["write"]
+tool_timeout_sec = 19.25
+startup_timeout_sec = 30.0
+required = true
+[tools.search]
+enabled = false
+approval_mode = "prompt"
+[tools.read]
+enabled = true
+"#;
+    let link = build_mcp_import_url("sample", body, &["codex".into(), "grok".into()]).unwrap();
+    let ResourceImportRequest::Mcp(payload) = parse_resource_import_url(&link).unwrap() else {
+        panic!("expected MCP");
+    };
+    let item = &payload.items[0];
+    let original: toml::Table = body.parse().unwrap();
+    let restored: toml::Table = item.toml_body.parse().unwrap();
+    for key in [
+        "enabled_tools",
+        "disabled_tools",
+        "tool_timeout_sec",
+        "tools",
+        "required",
+    ] {
+        assert_eq!(restored[key], original[key]);
+    }
+    assert_eq!(restored["startup_timeout_sec"].as_integer(), Some(30));
+    assert!(
+        item.details()
+            .unwrap()
+            .claude_skip_reason
+            .unwrap()
+            .contains("disabled_tools")
+    );
+    assert!(
+        build_mcp_import_url("sample", body, &["claude".into()])
+            .unwrap_err()
+            .to_string()
+            .contains("disabled_tools")
+    );
+    for (field, value) in [
+        ("private_restriction", "'fixture-value'"),
+        ("http_headers", "{ demo = 'fixture-value' }"),
+        ("tools", "{ cutoff = 2001-02-03 }"),
+    ] {
+        let body = format!("command = 'local'\n{field} = {value}");
+        let error = build_mcp_import_url("sample", &body, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(field));
+        assert!(!error.contains("fixture-value"));
+    }
+}
+
+#[test]
+fn mcp_link_preview_lists_referenced_environment_and_header_names_only() {
+    let body = r#"
+url = "https://example.invalid/mcp"
+http_headers = { X-Local = "fixture-value" }
+env_http_headers = { X-Remote = "HEADER_VARIABLE" }
+bearer_token_env_var = "TOKEN_VARIABLE"
+"#;
+    let link = build_mcp_import_url("remote", body, &[]).unwrap();
+    let ResourceImportRequest::Mcp(payload) = parse_resource_import_url(&link).unwrap() else {
+        panic!("expected MCP");
+    };
+    let details = payload.items[0].details().unwrap();
+    assert_eq!(
+        details.env_keys.into_iter().collect::<Vec<_>>(),
+        ["HEADER_VARIABLE", "TOKEN_VARIABLE"]
+    );
+    assert_eq!(
+        details.header_keys.into_iter().collect::<Vec<_>>(),
+        ["X-Local", "X-Remote"]
+    );
+    assert!(details.advanced_keys.contains(&"env_http_headers".into()));
+    assert!(details.claude_skip_reason.is_some());
+}
+
+#[test]
+fn mcp_disabled_links_warn_and_skip_claude_even_without_a_saved_preview() {
+    let link =
+        build_mcp_import_url("one", "command='local'\nenabled=false", &["claude".into()]).unwrap();
+    for url in [
+        link,
+        "codexplusplus://import/mcp?id=one&command=local&enabled=false".into(),
+        "codexplusplus://import/mcp?id=one&command=local&disabled=true".into(),
+    ] {
+        let ResourceImportRequest::Mcp(mut mcp) = parse_resource_import_url(&url).unwrap() else {
+            panic!("expected MCP");
+        };
+        let item = &mut mcp.items[0];
+        assert!(!parse_mcp_toml_body(&item.toml_body).unwrap().enabled);
+        assert!(item.warnings.iter().any(|warning| warning.contains("停用")));
+        item.warnings.clear();
+        assert!(
+            item.details()
+                .unwrap()
+                .claude_skip_reason
+                .unwrap()
+                .contains("停用")
+        );
+    }
+    assert!(
+        parse_resource_import_url("codexplusplus://import/mcp?id=one&command=local&enabled=no")
+            .is_err()
+    );
+}
+
+#[test]
+fn mcp_progress_survives_retry_and_cannot_be_confused_with_a_new_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pending.json");
+    let request =
+        parse_resource_import_url("codexplusplus://import/mcp?id=one&command=local").unwrap();
+    let other = parse_resource_import_url("codexplusplus://import/prompt?name=two&content=fixture")
+        .unwrap();
+    // 模拟已存在的旧文件（没有进度字段，保留原文件字节和指纹）。
+    let original = serde_json::to_vec(&request).unwrap();
+    std::fs::write(&path, &original).unwrap();
+    let load = || {
+        load_pending_resource_import_with_fingerprint_at(&path)
+            .unwrap()
+            .unwrap()
+    };
+    let fp = load().fingerprint;
+    let targets = vec!["codex".into(), "claude".into()];
+    let begin = || McpImportConfirmation::begin_at(&path, &fp, &targets).unwrap();
+    assert!(McpImportConfirmation::begin_at(&path, "wrong", &targets).is_err());
+    assert!(McpImportConfirmation::begin_at(&path, &fp, &[]).is_err());
+    let mut first = begin();
+    first.mark_completed("codex").unwrap();
+    assert!(first.finish().is_err());
+    save_pending_resource_import_at(&path, &request).unwrap();
+    assert!(save_pending_resource_import_at(&path, &other).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(load().fingerprint, fp);
+    let progress = load().mcp_progress.unwrap();
+    assert_eq!(progress.targets, targets);
+    assert_eq!(progress.completed, ["codex"]);
+    assert!(take_pending_resource_import_matching_at(&path, &fp).is_err());
+    assert!(McpImportConfirmation::begin_at(&path, &fp, &targets[1..]).is_err());
+    let mut retry = begin();
+    assert!(retry.completed("codex"));
+    assert!(!retry.completed("claude"));
+    retry.mark_completed("claude").unwrap();
+    retry.finish().unwrap();
+    assert!(!path.exists());
+    assert!(McpImportConfirmation::begin_at(&path, &fp, &targets).is_err());
+    save_pending_resource_import_at(&path, &request).unwrap();
+    let fp = load().fingerprint;
+    let mut next = McpImportConfirmation::begin_at(&path, &fp, &targets).unwrap();
+    assert!(!next.completed("codex"));
+    next.mark_completed("codex").unwrap();
+    drop(next);
+    assert!(
+        dismiss_pending_resource_import_matching_at(&path, Some(&fp))
+            .unwrap()
+            .is_none()
+    );
+    save_pending_resource_import_at(&path, &request).unwrap();
+    assert!(load().mcp_progress.is_none());
+}
+
+#[test]
+fn concurrent_mcp_confirmations_cannot_both_consume_the_same_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pending.json");
+    let request =
+        parse_resource_import_url("codexplusplus://import/mcp?id=one&command=local").unwrap();
+    save_pending_resource_import_at(&path, &request).unwrap();
+    let fp = load_pending_resource_import_with_fingerprint_at(&path)
+        .unwrap()
+        .unwrap()
+        .fingerprint;
+    let targets = vec!["codex".to_owned()];
+    let mut first = McpImportConfirmation::begin_at(&path, &fp, &targets).unwrap();
+    std::thread::scope(|scope| {
+        let retry = scope.spawn(|| McpImportConfirmation::begin_at(&path, &fp, &targets));
+        first.mark_completed("codex").unwrap();
+        first.finish().unwrap();
+        let Err(error) = retry.join().unwrap() else {
+            panic!("同一请求已被消费");
+        };
+        assert!(error.is::<PendingResourceImportChanged>());
+    });
+    assert!(!path.exists());
 }
 
 #[test]

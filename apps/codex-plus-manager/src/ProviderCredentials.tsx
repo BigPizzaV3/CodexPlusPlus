@@ -3,11 +3,16 @@
  * 这里只有轻量的判断和行上的文字；弹窗和登录在按需加载的 ProviderCredentialsHost 里。
  */
 import { t, tf } from "./i18n";
-import { credentialRotationLabel, type GatewayPayload, type GatewayPoolEntry } from "./gateway-model";
+import { credentialRotationLabel, type CredentialSettings, type GatewayPayload, type GatewayPoolEntry } from "./gateway-model";
 
-/** 这家有什么可管的：登录型账号总能加账号；Key 要有两个以上才有得分。 */
+export function hasCredentialOverrides(settings: CredentialSettings): boolean {
+  return Boolean(settings.disabled || settings.models?.length || settings.weight != null || settings.usedPercentLimit != null);
+}
+
+/** 登录型账号总能加账号；删到单 Key 后原有的凭据限制也能改。 */
 export function hasCredentialSettings(entry: GatewayPoolEntry): boolean {
-  return Boolean(entry.account) || (entry.credentials?.length ?? 0) > 1;
+  const credentials = entry.credentials ?? [];
+  return Boolean(entry.account) || credentials.length > 1 || credentials.some((item) => hasCredentialOverrides(item.settings));
 }
 
 /** 行菜单里那一项的名字。 */

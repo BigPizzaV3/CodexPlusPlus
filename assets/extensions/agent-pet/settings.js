@@ -282,6 +282,7 @@
     let config = cppPetSettingsNormalize(host.config);
     let saved = JSON.stringify(config);
     let disposed = false;
+    let saving = false;
     let saveTimer = 0;
     const state = {
       catalog: null,
@@ -331,15 +332,30 @@
     };
     const flush = async () => {
       saveTimer = 0;
-      const snapshot = JSON.stringify(config);
-      if (snapshot === saved || cppPetSettingsIssue(config)) return;
-      if (!disposed) setStatus("", "正在保存…");
+      if (saving) return;
+      saving = true;
       try {
-        await host.save({ ...config });
-        saved = snapshot;
-        if (!disposed) setStatus("ok", "已保存");
-      } catch (error) {
-        if (!disposed) setStatus("error", `没有保存：${cppPetSettingsErrorText(error)}`);
+        // 在途时改回原值也算新编辑。面板关闭后仍由同一个写入循环补交最后一份有效草稿。
+        while (!cppPetSettingsIssue(config)) {
+          const snapshot = JSON.stringify(config);
+          if (snapshot === saved) return;
+          if (!disposed) setStatus("", "正在保存…");
+          try {
+            await host.save({ ...config });
+            saved = snapshot;
+          } catch (error) {
+            saved = null;
+            if (JSON.stringify(config) !== snapshot) continue;
+            if (!disposed) setStatus("error", `没有保存：${cppPetSettingsErrorText(error)}`);
+            return;
+          }
+          if (JSON.stringify(config) === saved) {
+            if (!disposed) setStatus("ok", "已保存");
+            return;
+          }
+        }
+      } finally {
+        saving = false;
       }
     };
     const schedule = () => {
@@ -347,11 +363,13 @@
       saveTimer = 0;
       const issue = cppPetSettingsIssue(config);
       if (issue) return setStatus("error", issue);
+      if (saving) return setStatus("", "待保存…");
       if (JSON.stringify(config) === saved) return setStatus("", "");
       setStatus("", "待保存…");
       saveTimer = setTimeout(() => void flush(), cppPetSettingsSaveDelayMs);
     };
     const update = (patch, options = {}) => {
+      if (disposed) return;
       config = { ...config, ...patch };
       if (options.render !== false) render();
       schedule();

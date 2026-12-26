@@ -3,9 +3,8 @@
  * i18n-zh-tw.json 读取。OpenCC 只用于维护词典，不在组装、测试和客户端中运行。
  * 运行 node scripts/assemble-inject-i18n-tw.mjs [--check]，写回后重新组装 renderer。
  */
-import { createRequire } from "node:module";
-import { readRecordEntries } from "../tools/i18n-scan.mjs";
-import { readFile, readdir, writeFile } from "node:fs/promises";
+import { collectInjectReferences, readRecordEntries } from "../tools/i18n-scan.mjs";
+import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 const root = path.resolve(import.meta.dirname, "..");
@@ -16,47 +15,6 @@ const managerTwDictPath = path.join(managerDir, "src/i18n-zh-tw.ts");
 const enhancementCatalogPath = path.join(root, "crates/codex-plus-core/assets/enhancement-settings.json");
 const outputPath = path.join(fragmentDir, "01-i18n-tw.generated.js");
 const checkOnly = process.argv.includes("--check");
-
-const require = createRequire(path.join(managerDir, "package.json"));
-const ts = require("typescript");
-
-const zhRe = /[\u4e00-\u9fff]/;
-
-function collectReferencedZhTexts(source, fileName, out) {
-  const sf = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
-  const addText = (raw) => {
-    const trimmed = String(raw || "").trim();
-    if (!trimmed || !zhRe.test(trimmed)) return;
-    out.add(trimmed);
-    if (/<[a-zA-Z][^>]*>/.test(trimmed)) {
-      for (const match of trimmed.matchAll(/\b(?:placeholder|title|aria-label|alt)="([^"]+)"/g)) {
-        const attrVal = match[1].trim();
-        if (attrVal && zhRe.test(attrVal)) out.add(attrVal);
-      }
-      const stripped = trimmed
-        .replace(/<script[\s\S]*?<\/script>/gi, "")
-        .replace(/<style[\s\S]*?<\/style>/gi, "");
-      for (const seg of stripped.split(/<[^>]+>/)) {
-        const clean = seg.replace(/\s+/g, " ").trim();
-        if (clean && zhRe.test(clean)) out.add(clean);
-      }
-    }
-  };
-  const visit = (node) => {
-    if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
-      addText(node.text);
-    } else if (ts.isTemplateExpression(node)) {
-      let full = node.head.text;
-      let idx = 0;
-      for (const span of node.templateSpans) {
-        full += `{${idx++}}${span.literal.text}`;
-      }
-      addText(full);
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(sf);
-}
 
 const managerSource = await readFile(managerTwDictPath, "utf8");
 const twPlain = Object.fromEntries(readRecordEntries(managerSource, "TW_PLAIN"));
@@ -80,19 +38,7 @@ for (const builtin of catalog.builtins || []) {
   if (typeof builtin?.description === "string" && builtin.description) catalogForbiddenDescriptions.add(builtin.description);
 }
 
-const fragmentFiles = (await readdir(fragmentDir, { withFileTypes: true }))
-  .filter((entry) => entry.isFile() && entry.name.endsWith(".js")
-    && entry.name !== "01-i18n-en.generated.js" && entry.name !== "01-i18n-tw.generated.js")
-  .map((entry) => entry.name)
-  .sort();
-
-const referenced = new Set();
-// 可选皮肤与注入页共用翻译机制。只收集词条，不把运行时代码打进默认分片。
-fragmentFiles.push("../dream-skin-runtime.js");
-for (const fileName of fragmentFiles) {
-  const src = await readFile(path.join(fragmentDir, fileName), "utf8");
-  collectReferencedZhTexts(src, fileName, referenced);
-}
+const referenced = collectInjectReferences(fragmentDir);
 
 // 发布步骤和报错来自后端响应，不会作为字面量出现在侧栏脚本中（镜像 EN 生成器的 publish 检查）。
 const publishSource = await readFile(path.join(root, "crates/codex-plus-core/src/extension_publish.rs"), "utf8");

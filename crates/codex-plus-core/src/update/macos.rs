@@ -169,7 +169,7 @@ fn prepare_bundles(ops: &impl BundleOps, plan: &UpdatePlan, mounted: &Path) -> a
     for (index, spec) in BUNDLES.iter().copied().enumerate() {
         let source = mounted.join(spec.name);
         let info = validate_bundle(ops, &source, spec)?;
-        if super::parse_version_tag(&info.version)? != super::parse_version_tag(&plan.version)?
+        if !super::compare_version_tags(&info.version, &plan.version)?.is_eq()
             || !super::is_newer_version(&info.version, &plan.old_bundles[index].version)?
         {
             bail!("安装包版本不符合更新计划：{}", source.display());
@@ -270,8 +270,6 @@ const TRANSACTION_FILES: [&str; 7] = [
     "decision",
     ".DS_Store",
 ];
-/// helper 结束时写进 `result.json` 的终态；写完后 helper 只剩重新打开 app、退出。
-const TRANSACTION_FINISHED_STATES: [&str; 3] = ["installed", "installed_restart_failed", "failed"];
 /// 启动清理之后的补跑间隔（累计）：上一轮有留待下次的事务目录时才继续。
 /// 第一次补跑等刚完成更新的 helper 退出、放开更新锁；第二次补跑在闲置期过后，
 /// 收掉没写终态（如中途被杀）的事务。
@@ -371,21 +369,18 @@ fn ensure_removable_transaction(install_root: &Path, transaction: &Path) -> anyh
     Ok(())
 }
 
-/// `result.json` 是否已写成终态（安装完成 / 失败）。只认事务目录里的普通小文件，
+/// 从事务目录里的普通小文件 `result.json` 读取状态。
 /// 符号链接、超大、解析失败一律当作「未结束」，回落到闲置时间判断。
-fn transaction_finished(transaction: &Path) -> bool {
+fn transaction_status(transaction: &Path) -> Option<String> {
     let path = transaction.join("result.json");
-    let Ok(meta) = fs::symlink_metadata(&path) else {
-        return false;
-    };
+    let meta = fs::symlink_metadata(&path).ok()?;
     if !meta.is_file() || meta.len() > 64 * 1024 {
-        return false;
+        return None;
     }
     fs::read(&path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
         .and_then(|state| state["status"].as_str().map(str::to_string))
-        .is_some_and(|status| TRANSACTION_FINISHED_STATES.contains(&status.as_str()))
 }
 
 /// 事务目录能否现在清理（不含 [`ensure_removable_transaction`] 的结构校验）。
@@ -396,8 +391,16 @@ fn transaction_finished(transaction: &Path) -> bool {
 /// 才改动过几秒，按闲置时间一律跳过，用户就一直看得到）。
 /// 没有终态的（另一个实例刚建好、helper 还没拿锁，或中途被杀）仍要闲置够久才清。
 fn ensure_transaction_idle(transaction: &Path, now: SystemTime) -> anyhow::Result<()> {
-    if transaction_finished(transaction) {
-        return Ok(());
+    match transaction_status(transaction).as_deref() {
+        Some("installed" | "failed") => return Ok(()),
+        // 替换后重启失败，或 helper 未能写回重启结果时，不能按闲置时间删掉恢复副本。
+        Some("installed_restart_failed" | "installing") if transaction.join("backups").is_dir() => {
+            bail!(
+                "新版重启未确认，旧 app 备份需保留：{}",
+                transaction.display()
+            );
+        }
+        _ => {}
     }
     let modified = fs::symlink_metadata(transaction)?.modified()?;
     if now.duration_since(modified).unwrap_or_default() < STALE_TRANSACTION_MIN_AGE {
@@ -429,6 +432,41 @@ fn remove_transaction(install_root: &Path, transaction: &Path) -> anyhow::Result
     ensure_removable_transaction(install_root, transaction)?;
     fs::remove_dir_all(transaction)
         .with_context(|| format!("删除更新事务目录失败：{}", transaction.display()))
+}
+
+fn write_state(plan: &UpdatePlan, status: &str, message: &str) -> anyhow::Result<()> {
+    crate::settings::atomic_write(
+        &plan.transaction.join("result.json"),
+        &serde_json::to_vec(&serde_json::json!({"status":status,"message":message}))?,
+    )?;
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        &format!("update.macos.{status}"),
+        serde_json::json!({"version":plan.version,"installRoot":plan.install_root,"message":message,"transaction":plan.transaction}),
+    );
+    Ok(())
+}
+
+fn restart_installed_app(
+    plan: &UpdatePlan,
+    open_bundle: impl FnOnce(&Path) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    if let Err(error) = open_bundle(&plan.install_root.join(BUNDLES[0].name)) {
+        let message = format!(
+            "安装已完成但重新启动失败：{error}；旧版保留在 {}",
+            plan.transaction.join("backups").display()
+        );
+        let _ = write_state(plan, "installed_restart_failed", &message);
+        bail!("{message}");
+    }
+    write_state(plan, "installed", "Codex++.app 已安装并重新启动")?;
+    // 删除失败只记日志。此后不能再 write_state，否则会重新建出事务目录。
+    if let Err(error) = remove_transaction(&plan.install_root, &plan.transaction) {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "update.macos.transaction_cleanup_skipped",
+            serde_json::json!({"transaction":plan.transaction,"message":format!("{error:#}")}),
+        );
+    }
+    Ok(())
 }
 
 /// 清理 `install_root` 下以前的更新留下的事务目录（issue #2774）。
@@ -873,17 +911,6 @@ mod runtime {
             .join(BUNDLES[0].executable);
         fs::canonicalize(&executable).unwrap_or(executable)
     }
-    fn write_state(plan: &UpdatePlan, status: &str, message: &str) -> anyhow::Result<()> {
-        crate::settings::atomic_write(
-            &plan.transaction.join("result.json"),
-            &serde_json::to_vec(&serde_json::json!({"status":status,"message":message}))?,
-        )?;
-        let _ = crate::diagnostic_log::append_diagnostic_log(
-            &format!("update.macos.{status}"),
-            serde_json::json!({"version":plan.version,"installRoot":plan.install_root,"message":message,"transaction":plan.transaction}),
-        );
-        Ok(())
-    }
     fn write_decision(plan: &UpdatePlan, decision: &str) -> anyhow::Result<()> {
         use std::io::Write;
         let temporary = plan
@@ -1320,6 +1347,7 @@ mod runtime {
             wait_approval(&plan)?;
             approved = true;
             wait_manager(&plan)?;
+            write_state(&plan, "installing", "正在替换 Codex++.app，等待重新启动")?;
             replace_bundles(&NativeOps, &plan)?;
             Ok(())
         })();
@@ -1336,27 +1364,7 @@ mod runtime {
         approved: bool,
     ) -> anyhow::Result<()> {
         match outcome {
-            Ok(()) => {
-                write_state(plan, "installed", "Codex++.app 已安装")?;
-                let restarted = open_bundle(&plan.install_root.join(BUNDLES[0].name));
-                if let Err(error) = &restarted {
-                    let _ = write_state(
-                        &plan,
-                        "installed_restart_failed",
-                        &format!("安装已完成但重新启动失败：{error}"),
-                    );
-                }
-                // 新版已就位，事务目录（暂存副本、旧 app 备份、helper 副本）不再需要（#2774）。
-                // 删掉正在运行的 helper 文件不影响本进程；删除失败只记诊断日志。
-                // 之后不能再 write_state，否则 atomic_write 会把事务目录重新建出来。
-                if let Err(error) = remove_transaction(&plan.install_root, &plan.transaction) {
-                    let _ = crate::diagnostic_log::append_diagnostic_log(
-                        "update.macos.transaction_cleanup_skipped",
-                        serde_json::json!({"transaction":plan.transaction,"message":format!("{error:#}")}),
-                    );
-                }
-                restarted
-            }
+            Ok(()) => restart_installed_app(plan, open_bundle),
             Err(error) => {
                 let _ = write_state(&plan, "failed", &error.to_string());
                 // 只在原 Codex++ 已退出时重开；验证或签名拒绝不改变旧 app。
@@ -1903,6 +1911,16 @@ mod tests {
     }
 
     #[test]
+    fn macos_update_rejects_a_different_prerelease_of_the_same_version() {
+        let (_temp, mut plan, payload) = fixture(true);
+        plan.version = "v2.0.0-rc.1".into();
+        let ops = FixtureOps::default();
+        let error = prepare_bundles(&ops, &plan, &payload).unwrap_err();
+        assert!(error.to_string().contains("安装包版本不符合更新计划"));
+        assert_old_apps(&ops, &plan);
+    }
+
+    #[test]
     fn macos_update_rejects_missing_single_app_before_any_replacement() {
         let (_temp, plan, payload) = fixture(false);
         let ops = FixtureOps::default();
@@ -2116,7 +2134,17 @@ mod tests {
     #[test]
     fn macos_update_removes_transaction_after_successful_install() {
         let (_temp, plan, payload) = completed_fixture();
-        remove_transaction(&plan.install_root, &plan.transaction).unwrap();
+        restart_installed_app(&plan, |path| {
+            assert_eq!(path, plan.install_root.join(BUNDLES[0].name));
+            assert!(
+                plan.transaction
+                    .join("backups")
+                    .join(BUNDLES[0].name)
+                    .is_dir()
+            );
+            Ok(())
+        })
+        .unwrap();
         assert!(!plan.transaction.exists());
         // 新版 app 与安装包内容都不受影响。
         let ops = FixtureOps::default();
@@ -2368,7 +2396,7 @@ mod tests {
     fn macos_update_finished_transaction_cleaned_once_lock_is_free() {
         let (temp, plan, _payload) = completed_fixture();
         let record = transaction_record_path(&temp.path().join("state"));
-        write_result_state(&plan.transaction, "installed_restart_failed");
+        write_result_state(&plan.transaction, "installed");
         record_transaction(&record, &plan.transaction).unwrap();
         // helper 还没退出、仍持有更新锁：即使已写终态也不碰。
         let outcomes = cleanup_recorded_transactions(&record, SystemTime::now(), |_| None::<()>);
@@ -2383,6 +2411,55 @@ mod tests {
         assert!(outcomes[0].1.is_ok(), "{outcomes:?}");
         assert!(!plan.transaction.exists());
         assert!(!record.exists());
+    }
+
+    #[test]
+    fn macos_update_failed_restart_preserves_recovery_copy_through_cleanup() {
+        let (temp, plan, _payload) = completed_fixture();
+        let record = transaction_record_path(&temp.path().join("state"));
+        record_transaction(&record, &plan.transaction).unwrap();
+        write_result_state(&plan.transaction, "installing");
+        let backups = plan.transaction.join("backups");
+        let backup = backups.join(BUNDLES[0].name);
+        let error = restart_installed_app(&plan, |path| {
+            assert_eq!(path, plan.install_root.join(BUNDLES[0].name));
+            assert_eq!(
+                transaction_status(&plan.transaction).as_deref(),
+                Some("installing")
+            );
+            bail!("fixture open failed")
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("fixture open failed"));
+        let result = fs::read(plan.transaction.join("result.json")).unwrap();
+        let state: serde_json::Value = serde_json::from_slice(&result).unwrap();
+        assert_eq!(state["status"], "installed_restart_failed");
+        assert!(
+            state["message"]
+                .as_str()
+                .unwrap()
+                .contains(backups.to_string_lossy().as_ref())
+        );
+
+        for now in [SystemTime::now(), later()] {
+            let recorded = cleanup_recorded_transactions(&record, now, |_| Some(()));
+            assert!(recorded[0].1.as_ref().unwrap_err().contains("备份需保留"));
+            let scanned = cleanup_stale_transactions(&plan.install_root, now).unwrap();
+            assert!(scanned[0].1.as_ref().unwrap_err().contains("备份需保留"));
+            assert_eq!(
+                read_transaction_record(&record),
+                vec![plan.transaction.clone()]
+            );
+            assert_eq!(
+                FixtureOps::default().inspect(&backup).unwrap().version,
+                "1.0.0"
+            );
+        }
+        // 终态写入前中断也要保留旧版。
+        write_result_state(&plan.transaction, "installing");
+        let scanned = cleanup_stale_transactions(&plan.install_root, later()).unwrap();
+        assert!(scanned[0].1.is_err());
+        assert!(backup.is_dir());
     }
 
     #[test]

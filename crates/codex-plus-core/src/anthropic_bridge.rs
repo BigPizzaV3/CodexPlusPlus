@@ -879,9 +879,10 @@ fn parse_declared_window(value: &Value) -> Option<u64> {
 
 /// Chat Completions 请求体 → Anthropic Messages 请求体。
 pub fn chat_completions_to_anthropic_messages(
-    chat: Value,
+    mut chat: Value,
     options: &AnthropicRequestOptions,
 ) -> anyhow::Result<Value> {
+    crate::protocol_proxy::restrict_chat_tools(&mut chat)?;
     let mut out = json!({});
 
     if let Some(model) = chat.get("model") {
@@ -996,17 +997,30 @@ pub fn chat_completions_to_anthropic_messages(
         }
     }
     // Anthropic 在 tools 为空时拒绝 tool_choice。
-    if has_tools {
-        if let Some(choice) = chat
-            .get("tool_choice")
-            .and_then(chat_tool_choice_to_anthropic)
-        {
+    if has_tools && chat["tool_choice"] == "none" {
+        out.as_object_mut().unwrap().remove("tools");
+    } else if has_tools {
+        if let Some(value) = chat.get("tool_choice").filter(|value| !value.is_null()) {
+            let choice = chat_tool_choice_to_anthropic(value).ok_or(
+                crate::protocol_proxy::UnsupportedToolChoice("Anthropic 无法表达指定的工具约束"),
+            )?;
+            if choice["type"] == "tool"
+                && !out["tools"]
+                    .as_array()
+                    .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == choice["name"]))
+            {
+                return Err(crate::protocol_proxy::UnsupportedToolChoice(
+                    "指定的 Anthropic 工具缺少声明",
+                )
+                .into());
+            }
             out["tool_choice"] = choice;
         }
         if chat.get("parallel_tool_calls").and_then(Value::as_bool) == Some(false) {
-            if let Some(choice) = out.get_mut("tool_choice").and_then(Value::as_object_mut) {
-                choice.insert("disable_parallel_tool_use".to_string(), json!(true));
+            if out["tool_choice"].is_null() {
+                out["tool_choice"] = json!({"type":"auto"});
             }
+            out["tool_choice"]["disable_parallel_tool_use"] = json!(true);
         }
     }
 
@@ -1150,7 +1164,7 @@ pub fn anthropic_message_to_chat_completion(message: Value) -> anyhow::Result<Va
     }
 
     let stop_reason = message.get("stop_reason").and_then(Value::as_str);
-    Ok(json!({
+    let mut chat = json!({
         "id": id,
         "object": "chat.completion",
         "created": created,
@@ -1161,7 +1175,11 @@ pub fn anthropic_message_to_chat_completion(message: Value) -> anyhow::Result<Va
             "finish_reason": anthropic_stop_reason_to_finish_reason(stop_reason),
         }],
         "usage": anthropic_usage_to_chat_usage(message.get("usage")),
-    }))
+    });
+    if let Some(tier) = crate::request_log::response_service_tier(&message) {
+        chat["service_tier"] = json!(tier);
+    }
+    Ok(chat)
 }
 
 fn now_unix_seconds() -> u64 {
@@ -1200,26 +1218,11 @@ fn anthropic_usage_to_chat_usage(usage: Option<&Value>) -> Value {
     }
     if out.get("total_tokens").is_none() {
         let number = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-        // Anthropic 的 `cache_creation_input_tokens` 是缓存写入总量，
-        // `cache_creation` 里的 5m/1h 只是它的拆分；缺总量时用拆分求和兜底，
-        // 两者都存在时不能相加，否则缓存 token 会被算两遍。
-        let cache_creation = usage
-            .get("cache_creation_input_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or_else(|| {
-                let ephemeral = |key: &str| {
-                    usage
-                        .pointer(&format!("/cache_creation/{key}"))
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0)
-                };
-                ephemeral("ephemeral_5m_input_tokens") + ephemeral("ephemeral_1h_input_tokens")
-            });
         out["total_tokens"] = json!(
             number("input_tokens")
-                + number("output_tokens")
-                + number("cache_read_input_tokens")
-                + cache_creation
+                .saturating_add(number("output_tokens"))
+                .saturating_add(number("cache_read_input_tokens"))
+                .saturating_add(crate::request_log::cache_creation_tokens(usage).unwrap_or(0))
         );
     }
     out
@@ -1659,7 +1662,10 @@ impl AnthropicSseToChatSse {
                         }
                     }
                     let usage = message.get("usage").map(|usage| anthropic_usage_to_chat_usage(Some(usage)));
-                    let chunk = self.base_chunk(json!({ "role": "assistant" }), None, usage);
+                    let mut chunk = self.base_chunk(json!({ "role": "assistant" }), None, usage);
+                    if let Some(tier) = crate::request_log::response_service_tier(message) {
+                        chunk["service_tier"] = json!(tier);
+                    }
                     emit_chat_chunk(output, &chunk);
                 }
             }
@@ -1782,7 +1788,10 @@ impl AnthropicSseToChatSse {
                 let usage = data
                     .get("usage")
                     .map(|usage| anthropic_usage_to_chat_usage(Some(usage)));
-                let chunk = self.base_chunk(json!({}), Some(finish_reason), usage);
+                let mut chunk = self.base_chunk(json!({}), Some(finish_reason), usage);
+                if let Some(tier) = crate::request_log::response_service_tier(data) {
+                    chunk["service_tier"] = json!(tier);
+                }
                 emit_chat_chunk(output, &chunk);
             }
             "message_stop" => {
@@ -2206,6 +2215,59 @@ mod tests {
         assert_eq!(messages[0]["content"][0]["text"], "(continuing the conversation)");
         assert_eq!(messages[1]["role"], "assistant");
         assert_eq!(messages[2]["role"], "user");
+    }
+
+    #[test]
+    fn tool_constraints_survive_chat_to_anthropic() {
+        for (choice, expected) in [
+            (Value::Null, "auto"),
+            (json!("auto"), "auto"),
+            (json!("required"), "any"),
+            (
+                json!({"type":"function","function":{"name":"lookup"}}),
+                "tool",
+            ),
+            (
+                json!({"type":"allowed_tools","allowed_tools":{"mode":"required",
+                "tools":[{"type":"function","function":{"name":"lookup"}}]}}),
+                "any",
+            ),
+            (json!("none"), "none"),
+        ] {
+            let mut request = chat_request();
+            request["parallel_tool_calls"] = json!(false);
+            if choice.is_null() {
+                request.as_object_mut().unwrap().remove("tool_choice");
+            } else {
+                request["tool_choice"] = choice.clone();
+            }
+            request["tools"].as_array_mut().unwrap().push(json!({
+                "type":"function","function":{"name":"other"}
+            }));
+            let converted =
+                chat_completions_to_anthropic_messages(request, &options_with_max_tokens(4096))
+                    .unwrap();
+            if expected == "none" {
+                assert!(converted.get("tools").is_none());
+                assert!(converted.get("tool_choice").is_none());
+                continue;
+            }
+            assert_eq!(converted["tool_choice"]["type"], expected);
+            assert_eq!(converted["tool_choice"]["disable_parallel_tool_use"], true);
+            if expected == "tool" {
+                assert_eq!(converted["tool_choice"]["name"], "lookup");
+            }
+            if choice["type"] == "allowed_tools" {
+                assert_eq!(converted["tools"].as_array().unwrap().len(), 1);
+                assert_eq!(converted["tools"][0]["name"], "lookup");
+            }
+        }
+        let mut request = chat_request();
+        request["tool_choice"] = json!({"type":"function","function":{"name":"missing"}});
+        assert!(
+            chat_completions_to_anthropic_messages(request, &options_with_max_tokens(4096))
+                .is_err()
+        );
     }
 
     #[test]

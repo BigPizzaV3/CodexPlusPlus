@@ -107,8 +107,8 @@ export function ProjectSessionPage({
   onFilterChange: (filter: LocalSessionFilter) => void;
   onDelete: (session: ManagedSession) => Promise<boolean | void>;
   // 返回 false 表示用户取消或没有执行，此时保留当前选择。
-  onDeleteMany: (sessions: ManagedSession[]) => Promise<boolean | void>;
-  onArchiveMany: (sessions: ManagedSession[], archived?: boolean) => Promise<boolean | void>;
+  onDeleteMany: (sessions: ManagedSession[]) => Promise<boolean | string[] | void>;
+  onArchiveMany: (sessions: ManagedSession[], archived?: boolean) => Promise<boolean | string[] | void>;
   onListProjectSessions: (cwd: string) => Promise<ManagedSession[]>;
   onListSourceGroupSessions: (request: ListSourceGroupSessionsRequest) => Promise<LocalSessionsResult | null>;
   onListSourcePage: (offset: number, limit: number, filter: LocalSessionFilter) => Promise<LocalSessionsResult>;
@@ -362,13 +362,19 @@ export function ProjectSessionPage({
       setProjectLoading(null);
     }
   };
+  const deselectCompleted = (result: boolean | string[] | void) => {
+    if (!result) return;
+    cancelGroupSelection();
+    const completed = new Set(result === true ? selectedRows.map((row) => row.id) : result);
+    setSelected((current) => new Map([...current].filter(([id]) => !completed.has(id))));
+  };
   const deleteSelected = async () => {
     if (!selectedRows.length) return;
-    if ((await onDeleteMany(selectedRows)) !== false) clearSelection();
+    deselectCompleted(await onDeleteMany(selectedRows));
   };
   const archiveSelected = async (archived: boolean) => {
     if (!selectedRows.length) return;
-    if ((await onArchiveMany(selectedRows, archived)) !== false) clearSelection();
+    deselectCompleted(await onArchiveMany(selectedRows, archived));
   };
   // 会话目录重定位（#1085）：先选文件夹，再在抽屉里预览、确认。
   const [relocation, setRelocation] = useState<SessionRelocationRequest | null>(null);

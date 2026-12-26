@@ -12,7 +12,9 @@ use serde_json::Value;
 use crate::gateway::activity::{InFlight, RouteRecorder};
 use crate::gateway::anthropic_inbound;
 use crate::gateway::key_pool::{self, FailureClass, KeyLimitState, KeySlot};
+use crate::gateway::quota::{DispatchGate, SubscriptionBlocked};
 use crate::gateway::route::{GatewayCandidate, RoutePlan};
+use crate::gateway::store::{GatewayStore, SubscriptionLimitAction};
 use crate::protocol_proxy::{ForcedRelay, ProxySessionHeaders, UpstreamProxyResponse};
 use crate::request_log::RequestTrace;
 use crate::settings::{BackendSettings, RelayProtocol};
@@ -105,6 +107,7 @@ tokio::task_local! {
 struct AttemptSlot {
     key: key_pool::KeyRef,
     model: String,
+    subscription: Option<Box<crate::settings::RelayProfile>>,
     policy: key_pool::DispatchPolicy,
     limits: key_pool::KeyLimits,
     slot: Option<KeySlot>,
@@ -120,13 +123,15 @@ impl AttemptSlot {
         // 正式请求总是带着预占进入，识图让出名额后仍按原限制重新申请。
         // 计数与意图分类沿用预览语义，只复核凭据，不占用生成请求的名额。
         let limits = if slot.is_some() {
-            candidate.limits
+            policy.limits(&candidate.key, candidate.limits)
         } else {
             Default::default()
         };
         Self {
             key: candidate.key.clone(),
             model: candidate.upstream_model.clone(),
+            subscription: crate::official_login::member_uses_official_login_transport(&candidate.relay)
+                .then(|| Box::new(candidate.relay.clone())),
             policy,
             limits,
             slot,
@@ -140,18 +145,27 @@ impl AttemptSlot {
         }
     }
 
-    fn check(&self) -> Result<(), DispatchBlocked> {
-        if self
-            .policy
-            .blocked(&self.key, &self.model, Instant::now())
-            .is_some()
-        {
-            return Err(DispatchBlocked);
+    fn check(&self) -> anyhow::Result<()> {
+        // 准备登录凭据或兼容重试期间可能发生了策略变化。读配置也会同步最新的凭据代次。
+        if let Some(relay) = &self.subscription {
+            let gateway = GatewayStore::default().load().map_err(|_| SubscriptionBlocked {
+                action: SubscriptionLimitAction::Stop,
+                status: 503,
+                message: "读取本地服务额度策略失败，已停止发送".to_string(),
+            })?;
+            super::quota::dispatch_decision_for(&gateway, relay, self.key.purpose)?;
+        }
+        if let Some(reason) = self.policy.blocked(&self.key, &self.model, Instant::now()) {
+            if reason == "credential_quota" {
+                return Err(LocalRateLimited::credential_quota().into());
+            }
+            return Err(DispatchBlocked.into());
         }
         Ok(())
     }
 
     fn before_send(&mut self) -> anyhow::Result<()> {
+        self.check()?;
         if self.slot.is_none() && !self.limits.is_unlimited() {
             // 同一把 Key 刚刚用于识图。主模型要独立计费，不能占用识图的 RPM 或突破并发上限。
             let slot = key_pool::try_acquire_for(
@@ -168,8 +182,6 @@ impl AttemptSlot {
                 }),
             })?;
             self.slot = Some(slot);
-        } else {
-            self.check()?;
         }
         // WS 握手只是准备，提交 response.create 后才真正计费。
         self.submitted = !crate::responses_websocket::active();
@@ -203,10 +215,27 @@ pub(crate) fn before_upstream_send() -> anyhow::Result<()> {
         .unwrap_or(Ok(()))
 }
 
-pub(crate) fn upstream_blocked() -> bool {
+pub(super) fn check_upstream_dispatch() -> anyhow::Result<()> {
     CURRENT_ATTEMPT
-        .try_with(|slot| slot.borrow().check().is_err())
-        .unwrap_or(false)
+        .try_with(|slot| slot.borrow().check())
+        .unwrap_or(Ok(()))
+}
+
+pub(crate) fn upstream_blocked() -> bool {
+    check_upstream_dispatch().is_err()
+}
+
+/// 生图的首次请求和参数兼容重试共用一次预占，未提交时随作用域退出退回名额。
+pub(super) async fn with_dispatch<T>(
+    candidate: &GatewayCandidate,
+    policy: key_pool::DispatchPolicy,
+    slot: Option<KeySlot>,
+    request: impl std::future::Future<Output = T>,
+) -> T {
+    let attempt = AttemptSlot::new(candidate, policy, slot);
+    CURRENT_ATTEMPT
+        .scope(std::cell::RefCell::new(attempt), request)
+        .await
 }
 
 /// 自动发出的预览请求也可能在准备、重连期间遇到换 Key、停用或冷却。
@@ -215,10 +244,7 @@ pub(super) async fn with_preview_dispatch<T>(
     policy: key_pool::DispatchPolicy,
     request: impl std::future::Future<Output = T>,
 ) -> T {
-    let attempt = AttemptSlot::new(candidate, policy, None);
-    CURRENT_ATTEMPT
-        .scope(std::cell::RefCell::new(attempt), request)
-        .await
+    with_dispatch(candidate, policy, None, request).await
 }
 
 /// 主模型和视觉模型复用一把受限 Key 时，先让出还没有发出的主请求名额。
@@ -345,7 +371,7 @@ async fn open_candidates(
     // 主动限速：第一次因为候选都满了而排队的时刻，和累计排了多久。
     let mut queue_started: Option<Instant> = None;
     let mut queued = Duration::ZERO;
-    let mut dispatch_gate = crate::gateway::quota::DispatchGate::default();
+    let mut dispatch_gate = DispatchGate::default();
     loop {
         // 先登记「有名额释放」的通知再检查名额，检查和等待之间的释放不会漏掉。
         let released = key_pool::limit_released();
@@ -357,7 +383,7 @@ async fn open_candidates(
             let gateway = if crate::official_login::member_uses_official_login_transport(
                 &candidate.relay,
             ) {
-                crate::gateway::store::GatewayStore::default()
+                GatewayStore::default()
                     .load()
                     .map_err(|error| anyhow::anyhow!("读取本地服务额度策略失败：{error}"))?
             } else {
@@ -383,7 +409,14 @@ async fn open_candidates(
                 Instant::now(),
             ) {
                 Ok(slot) => slot,
-                Err(key_pool::AcquireError::Blocked) => continue,
+                Err(key_pool::AcquireError::Blocked) => {
+                    if plan.dispatch_policy.blocked(&candidate.key, &candidate.upstream_model, Instant::now())
+                        == Some("credential_quota")
+                    {
+                        last_error = Some(LocalRateLimited::credential_quota().into());
+                    }
+                    continue;
+                }
                 Err(key_pool::AcquireError::Full) => {
                     deferred.push(candidate);
                     continue;
@@ -393,7 +426,7 @@ async fn open_candidates(
             let has_more = pending[index + 1..]
                 .iter()
                 .chain(&deferred)
-                .any(|next| plan.dispatch_policy.blocked(
+                .any(|next| dispatch_gate.permits_transport(&next.relay) && plan.dispatch_policy.blocked(
                     &next.key, &next.upstream_model, Instant::now(),
                 ).is_none());
             trace.attempts += 1;
@@ -592,11 +625,14 @@ async fn open_candidates(
                         Some(class.label()),
                         upstream.status_code(),
                     );
-                    let failover = record_candidate_failure(
+                    let mut failover = record_candidate_failure(
                         candidate,
                         &class,
                         plan.disable_on_auth_error,
                     );
+                    if matches!(class, FailureClass::QuotaExhausted { .. }) {
+                        failover &= dispatch_gate.after_exhaustion(&gateway, &candidate.relay);
+                    }
                     // 失败也算「试过了」：速度优先的组不再把它当没测过的排第一。
                     crate::gateway::speed::record_failure(
                         &candidate.relay.id,
@@ -620,10 +656,16 @@ async fn open_candidates(
                     None
                 }
                 Err(AttemptError::Fatal(error)) => return Err(error),
-                Err(AttemptError::Transport(error)) if error.is::<DispatchBlocked>() => {
+                Err(AttemptError::Transport(error)) if error.is::<DispatchBlocked>()
+                    || error.is::<SubscriptionBlocked>() || error.is::<LocalRateLimited>() => {
                     // 准备或重试期间凭据发生变化，不能记作供应商故障。
                     if !slot.submitted {
                         trace.attempts = trace.attempts.saturating_sub(1);
+                    }
+                    if let Some(blocked) = error.downcast_ref::<SubscriptionBlocked>()
+                        && !dispatch_gate.allow_fallback(blocked.action)
+                    {
+                        return Err(error);
                     }
                     if !has_more {
                         return last_response.map(|outcome| *outcome).ok_or(error);
@@ -657,9 +699,18 @@ async fn open_candidates(
                 last_error = Some(error);
             }
         }
-        deferred.retain(|candidate| plan.dispatch_policy.blocked(
-            &candidate.key, &candidate.upstream_model, Instant::now(),
-        ).is_none());
+        deferred.retain(|candidate| {
+            if !dispatch_gate.permits_transport(&candidate.relay) {
+                return false;
+            }
+            let blocked = plan.dispatch_policy.blocked(
+                &candidate.key, &candidate.upstream_model, Instant::now(),
+            );
+            if blocked == Some("credential_quota") {
+                last_error = Some(LocalRateLimited::credential_quota().into());
+            }
+            blocked.is_none()
+        });
         if deferred.is_empty() {
             break;
         }
@@ -667,12 +718,13 @@ async fn open_candidates(
         let now = Instant::now();
         let deadline = *queue_started.get_or_insert(now) + request.queue_timeout;
         if now >= deadline {
-            return Err(LocalRateLimited::new(&deferred, request.queue_timeout).into());
+            return Err(LocalRateLimited::new(&deferred, request.queue_timeout, plan.dispatch_policy).into());
         }
         let retry_in = deferred
             .iter()
             .filter_map(|candidate| {
-                match key_pool::limit_state(&candidate.key, candidate.limits, now) {
+                let limits = plan.dispatch_policy.limits(&candidate.key, candidate.limits);
+                match key_pool::limit_state(&candidate.key, limits, now) {
                     KeyLimitState::Free => Some(Duration::ZERO),
                     KeyLimitState::Full { retry_in } => retry_in,
                 }
@@ -923,6 +975,7 @@ async fn wait_for_cooling_key<'a>(
         tokio::pin!(changed);
         changed.as_mut().enable();
         let now = Instant::now();
+        let mut quota_blocked = false;
         let next = plan.waiting.iter().filter_map(|item| {
             let candidate = &item.candidate;
             let remaining = match plan.dispatch_policy.blocked(
@@ -932,11 +985,18 @@ async fn wait_for_cooling_key<'a>(
                 Some("cooling") => key_pool::cooling_remaining(
                     &candidate.key, &candidate.upstream_model, now,
                 ).unwrap_or_default(),
+                Some("credential_quota") => {
+                    quota_blocked = true;
+                    return None;
+                }
                 Some(_) => return None,
             };
             Some((candidate, remaining))
         }).min_by_key(|(_, remaining)| *remaining);
         let Some((candidate, remaining)) = next else {
+            if quota_blocked {
+                return Err(LocalRateLimited::credential_quota().into());
+            }
             anyhow::bail!("本地服务没有可用的上游，请检查供应商和 Key 的启用状态");
         };
         if remaining.is_zero() {
@@ -995,10 +1055,14 @@ pub struct LocalRateLimited {
 }
 
 impl LocalRateLimited {
-    fn new(candidates: &[&GatewayCandidate], waited: Duration) -> Self {
+    fn credential_quota() -> Self {
+        Self { message: "所选账号已达到设置的额度上限，已停止发送".into() }
+    }
+
+    fn new(candidates: &[&GatewayCandidate], waited: Duration, policy: key_pool::DispatchPolicy) -> Self {
         let mut providers: Vec<String> = Vec::new();
         for candidate in candidates {
-            let limits = candidate.limits;
+            let limits = policy.limits(&candidate.key, candidate.limits);
             let mut parts = Vec::new();
             if let Some(rpm) = limits.rpm {
                 parts.push(format!("每分钟 {rpm} 次"));
@@ -1475,6 +1539,7 @@ fn is_request_rejection(error: &anyhow::Error) -> bool {
         || error.is::<crate::protocol_proxy::LocalMemoryPressure>()
         || error.is::<crate::protocol_proxy::UnsupportedEncryptedAgentContent>()
         || error.is::<crate::protocol_proxy::UnsupportedNativeWebSearch>()
+        || error.is::<crate::protocol_proxy::UnsupportedToolChoice>()
         || error.is::<crate::protocol_proxy::UnsupportedInputFile>()
         || error.is::<crate::vision::VlmPreprocessError>()
         || error.is::<LocalRateLimited>()
@@ -1751,6 +1816,44 @@ mod window_tests {
     }
 
     #[tokio::test]
+    async fn final_send_and_retry_recheck_usage_but_only_refund_unsent_requests() {
+        use crate::gateway::quota::{self, ProviderQuota, QuotaWindow};
+        use crate::gateway::store::{CredentialSettings, GatewayProvider};
+
+        for submitted in [false, true] {
+            let mut candidate = candidate(&format!("final-dispatch-{submitted}"), None);
+            candidate.relay.relay_mode = crate::settings::RelayMode::PureApi;
+            candidate.relay.auth_contents = json!({
+                "codex_plus_account": "copilot", "login": "fixture"
+            }).to_string();
+            let mut provider = GatewayProvider::new(candidate.relay.clone(), "login:copilot");
+            provider.key_rpm = Some(1);
+            provider.credentials.settings.insert(key_pool::PRIMARY_KEY_ID.into(), CredentialSettings {
+                used_percent_limit: Some(80),
+                ..Default::default()
+            });
+            key_pool::register_provider(&provider);
+            candidate.key = key_pool::expand_keys(&provider.relay).remove(0).key;
+            candidate.limits = provider.key_limits();
+            let slot = key_pool::try_acquire(&candidate.key, candidate.limits, Instant::now()).unwrap();
+            with_dispatch(&candidate, Default::default(), Some(slot), async {
+                if submitted {
+                    before_upstream_send().unwrap();
+                }
+                quota::record_for_relay(&candidate.relay, ProviderQuota {
+                    windows: vec![QuotaWindow { used_percent: 95.0, ..Default::default() }],
+                    ..Default::default()
+                });
+                assert!(before_upstream_send().unwrap_err().is::<LocalRateLimited>());
+            }).await;
+            let state = key_pool::limit_state(&candidate.key, candidate.limits, Instant::now());
+            assert_eq!(state == KeyLimitState::Free, !submitted);
+            quota::forget(&candidate.relay.id);
+            key_pool::remove_provider(&candidate.relay.id);
+        }
+    }
+
+    #[tokio::test]
     async fn preview_rechecks_the_key_before_retries_without_consuming_rpm() {
         let mut candidate = candidate("preview-dispatch", None);
         candidate.limits.rpm = Some(1);
@@ -1856,7 +1959,7 @@ mod limit_tests {
             },
             ..candidate.clone()
         };
-        let error = LocalRateLimited::new(&[&candidate, &second], key_pool::LIMIT_QUEUE_TIMEOUT);
+        let error = LocalRateLimited::new(&[&candidate, &second], key_pool::LIMIT_QUEUE_TIMEOUT, Default::default());
         assert_eq!(
             error.message.matches("「慢供应商」").count(),
             1,

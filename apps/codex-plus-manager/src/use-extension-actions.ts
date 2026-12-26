@@ -15,7 +15,8 @@ import {
   type PendingDreamSkinCommunityResult,
   syncMarketInstalledState,
 } from "./app-support";
-import { claudeLocalizationMemo, isSuccessStatus, stringifyError } from "./app-shared";
+import { claudeLocalizationMemo, isSuccessStatus, normalizeSettings, stringifyError } from "./app-shared";
+import { rebaseSettingsReceipt } from "./settings-rebase";
 import { t, tf } from "@/i18n";
 import type { ExtensionHost } from "./extension-host-model";
 import { appConfirm } from "./app-dialog";
@@ -26,6 +27,7 @@ export type ExtensionActionsDeps = Pick<AppCore, "run" | "call" | "showResultNot
   overview: OverviewResult | null;
   launchForm: { appPath: string; debugPort: string; helperPort: string; };
   setSettingsWithRuntime: Dispatch<SetStateAction<SettingsResult | null>>;
+  settingsRef: RefObject<SettingsResult | null>;
   navigateRef: RefObject<(target: RouteTarget, { fromSwitch }?: { fromSwitch?: boolean | undefined; }) => Promise<void>>;
   refreshSettings: (silent?: boolean) => Promise<BackendSettings | null>;
   setRoute: (next: Route) => void;
@@ -40,6 +42,7 @@ export function useExtensionActions({
   call,
   showResultNotice,
   setSettingsWithRuntime,
+  settingsRef,
   setSettings,
   setSettingsForm,
   showNotice,
@@ -130,22 +133,29 @@ export function useExtensionActions({
   };
 
   const setUserScriptsEnabled = async (enabled: boolean, host: ExtensionHost = "codex") => {
+    const previous = settingsRef.current?.settings;
     const result = await run(() => call<SettingsResult>("set_user_scripts_enabled", { enabled, ...(host === "claude" ? { host } : {}) }));
     if (!result) return;
+    if (!isSuccessStatus(result.status)) {
+      showResultNotice(t("本地拓展"), result);
+      return;
+    }
     setSettings(result);
     setScriptMarket((current) => syncMarketInstalledState(current, result.user_scripts));
-    if (host === "claude" && isSuccessStatus(result.status)) {
+    if (host === "claude") {
+      const saved = normalizeSettings(result.settings);
+      const baseline = normalizeSettings(previous ?? result.settings);
+      const observed = settingsRef.current?.settings;
       setSettingsForm((current) => ({
-        ...current,
-        revision: result.settings.revision,
-        claudeAppExtensions: result.settings.claudeAppExtensions,
+        ...rebaseSettingsReceipt(normalizeSettings(current), baseline, saved, observed && normalizeSettings(observed)),
+        claudeAppExtensions: saved.claudeAppExtensions,
       }));
       if (claudeLocalizationMemo.status) {
         claudeLocalizationMemo.status = { ...claudeLocalizationMemo.status, extensions: result.user_scripts?.claude_enabled === true };
       }
     }
     showResultNotice(t("本地拓展"), result);
-    if (isSuccessStatus(result.status) && host === "codex") await reloadUserScripts();
+    if (host === "codex") await reloadUserScripts();
   };
 
   const setUserScriptsSkipNextStart = async (skip: boolean) => {

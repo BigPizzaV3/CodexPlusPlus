@@ -75,11 +75,45 @@ pub fn codex_session_db_paths_from_home(home: &Path) -> Vec<PathBuf> {
 /// 全量探测还包括用户副本和其他配置目录，只允许修改当前会话目录中的原生库。
 pub fn retention_writable_db_paths(home: &Path) -> anyhow::Result<[PathBuf; 3]> {
     let root = fs::canonicalize(resolve_sqlite_home_home_or_default(home))?;
-    Ok([
-        legacy_state_db_path(&root),
+    Ok(native_session_db_paths(&root))
+}
+
+fn native_session_db_paths(root: &Path) -> [PathBuf; 3] {
+    [
+        legacy_state_db_path(root),
         root.join("sqlite/state_5.sqlite"),
         root.join("sqlite/codex-dev.db"),
-    ])
+    ]
+}
+
+/// 会话列表允许发现独立副本。写入只认当前 SQLite 根目录下的原生文件，保留原有优先顺序。
+pub fn writable_session_db_paths_from_home(home: &Path) -> Vec<PathBuf> {
+    let root = resolve_sqlite_home_home_or_default(home);
+    let native = native_session_db_paths(&root);
+    codex_session_db_paths_in_home(&root)
+        .into_iter()
+        .filter(|path| native.contains(path) && !path.is_symlink())
+        .filter(|path| path.parent() == Some(&root) || !root.join("sqlite").is_symlink())
+        .collect()
+}
+
+/// 旧版独立目录库没有 threads 表，只参与侧栏维护。
+pub fn writable_thread_reference_db_paths_from_home(home: &Path) -> Vec<PathBuf> {
+    let root = resolve_sqlite_home_home_or_default(home);
+    let native = native_session_db_paths(&root);
+    codex_thread_reference_db_paths_from_home(home)
+        .into_iter()
+        .filter(|path| !path.is_symlink())
+        .filter(|path| path.parent() == Some(&root) || !root.join("sqlite").is_symlink())
+        .filter(|path| {
+            native.contains(path)
+                || (path == &root.join("sqlite/codex.db") && !sqlite_has_table(path, "threads"))
+        })
+        .collect()
+}
+
+pub fn codex_thread_history_db_path_from_home(home: &Path) -> PathBuf {
+    resolve_sqlite_home_home_or_default(home).join("thread_history_1.sqlite")
 }
 
 /// 保留原有 UI 发现逻辑；自动维护使用此完整、失败即退出的只读探测。
@@ -305,6 +339,8 @@ fn codex_sqlite_dir_thread_reference_dbs(home: &Path) -> Vec<PathBuf> {
             "thread_spawn_edges",
             "stage1_outputs",
             "agent_job_items",
+            "thread_turns",
+            "thread_items",
         ],
     )
 }
@@ -496,7 +532,7 @@ pub fn latest_unarchived_goal_thread_model(home: &Path) -> Option<String> {
 /// 记录改写为剥离后缀的 slug，使 codex 模型选择器不再显示带后缀的历史项。
 pub fn sanitize_thread_model_suffixes(home: &Path) -> anyhow::Result<SanitizeModelSuffixResult> {
     let mut result = SanitizeModelSuffixResult::default();
-    for db_path in codex_session_db_paths_from_home(home) {
+    for db_path in writable_session_db_paths_from_home(home) {
         if !db_path.exists() {
             continue;
         }
@@ -528,7 +564,7 @@ pub fn backfill_thread_models_to_default(
         return Ok(0);
     }
     let mut updated = 0;
-    for db_path in codex_session_db_paths_from_home(home) {
+    for db_path in writable_session_db_paths_from_home(home) {
         if !db_path.exists() {
             continue;
         }
@@ -561,15 +597,30 @@ pub fn record_pending_thread_model_migration(
     previous_model: &str,
     new_model: &str,
 ) -> anyhow::Result<()> {
+    record_pending_thread_model_migration_change(home, previous_model, new_model).map(|_| ())
+}
+
+pub(crate) fn record_pending_thread_model_migration_change(
+    home: &Path,
+    previous_model: &str,
+    new_model: &str,
+) -> anyhow::Result<Option<crate::relay_config::RelayFileChange>> {
     let previous_model = previous_model.trim();
     let new_model = new_model.trim();
     if previous_model.is_empty() || new_model.is_empty() || previous_model == new_model {
-        return Ok(());
+        return Ok(None);
     }
-    let path = pending_thread_model_migration_path(home);
-    let mut pending = fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<PendingThreadModelMigration>(&bytes).ok())
+    let _guard = crate::relay_config::native_auth_write_guard(home)?;
+    let path = pending_thread_model_migration_path(&home.canonicalize()?);
+    let before = match fs::read(&path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let mut pending = before
+        .as_deref()
+        .and_then(|bytes| serde_json::from_slice::<PendingThreadModelMigration>(bytes).ok())
+        .filter(|pending| pending.to.trim() == previous_model)
         .unwrap_or_default();
     if !pending.from.iter().any(|model| model == previous_model) {
         pending.from.push(previous_model.to_string());
@@ -577,12 +628,16 @@ pub fn record_pending_thread_model_migration(
     // 切回曾经的默认模型时，它不再是「旧默认」。
     pending.from.retain(|model| model != new_model);
     pending.to = new_model.to_string();
-    if pending.from.is_empty() {
-        let _ = fs::remove_file(&path);
-        return Ok(());
+    let written = serde_json::to_vec_pretty(&pending)?;
+    if before.as_deref() == Some(written.as_slice()) {
+        return Ok(None);
     }
-    crate::settings::atomic_write(&path, &serde_json::to_vec_pretty(&pending)?)?;
-    Ok(())
+    crate::settings::atomic_write(&path, &written)?;
+    Ok(Some(crate::relay_config::RelayFileChange {
+        path,
+        before,
+        written,
+    }))
 }
 
 /// 只读待迁移记录的目标模型，不消费文件。启动链路在消费记录之前用它判断
@@ -600,18 +655,32 @@ pub fn peek_pending_thread_model_migration_to(home: &Path) -> Option<String> {
 /// 避免用户之后打开开关时把很早以前的切换翻出来执行。返回回填的会话数。
 pub fn apply_pending_thread_model_migration(home: &Path, enabled: bool) -> anyhow::Result<usize> {
     let path = pending_thread_model_migration_path(home);
-    let Ok(bytes) = fs::read(&path) else {
+    if !path.try_exists()? {
         return Ok(0);
+    }
+    let _guard = crate::relay_config::native_auth_write_guard(home)?;
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
     };
     let pending = serde_json::from_slice::<PendingThreadModelMigration>(&bytes);
     let mut updated = 0;
     if let (true, Ok(pending)) = (enabled, &pending) {
-        for previous_model in &pending.from {
-            updated += backfill_thread_models_to_default(home, previous_model, &pending.to)?;
+        // 兼容旧版本回滚后遗留的记录。只有 live 仍以该目标为默认模型才迁移会话。
+        let config = crate::gateway::restore::read_optional(&home.join("config.toml"))?;
+        let config = crate::gateway::restore::toml_value(config.as_deref())?;
+        let model = config.get("model").and_then(|value| value.as_str());
+        if model.map(str::trim) == Some(pending.to.trim()) {
+            for previous_model in &pending.from {
+                updated += backfill_thread_models_to_default(home, previous_model, &pending.to)?;
+            }
         }
     }
-    // 回填失败时上面已经返回，记录保留到下次重试；成功或关闭时清掉。
-    let _ = fs::remove_file(&path);
+    // 回填失败时上面已经返回，记录保留到下次重试。保留外部写入者刚发布的新记录。
+    if fs::read(&path)? == bytes {
+        fs::remove_file(&path)?;
+    }
     Ok(updated)
 }
 
@@ -620,7 +689,10 @@ fn backfill_thread_models_in_db(
     previous_model: &str,
     new_model: &str,
 ) -> anyhow::Result<usize> {
-    let mut conn = Connection::open(db_path)?;
+    let mut conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
     conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
     // schema 不匹配时安静跳过，与 sanitize_thread_model_suffixes_in_db 一致。
     if !connection_has_table(&conn, "threads") || !connection_has_column(&conn, "threads", "model")
@@ -655,7 +727,10 @@ pub fn sanitize_historical_model_suffixes(
 }
 
 fn sanitize_thread_model_suffixes_in_db(db_path: &Path) -> anyhow::Result<(usize, usize)> {
-    let mut conn = Connection::open(db_path)?;
+    let mut conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
     conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
     let tx = conn.transaction()?;
     let has_model = tx

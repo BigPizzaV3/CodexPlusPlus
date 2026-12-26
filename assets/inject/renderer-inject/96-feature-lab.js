@@ -1710,7 +1710,7 @@
 
   async function codexPlusStatsigLabSave(key, value) {
     if (typeof setBackendSetting !== "function") throw new Error("Codex++ 设置还没就绪");
-    await setBackendSetting(key, value);
+    if (await setBackendSetting(key, value) === false) throw new Error("未能保存 Codex++ 设置");
   }
 
   /** 「Statsig 开关」页签。 */

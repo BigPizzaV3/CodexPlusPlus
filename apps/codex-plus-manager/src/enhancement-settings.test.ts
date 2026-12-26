@@ -380,12 +380,13 @@ test("enhancement settings save automatically and show a permanent status at the
   const firstGroup = elements(enhance).find((element) => element.tagName.getText(app) === "FeatureGroup");
   assert.ok(firstGroup && status[0].pos < firstGroup.pos);
 
-  // 保存不弹窗；保存期间的改动保留草稿并同步版本号。
+  // 保存不弹窗；回执基于提交快照合并后续编辑，包括服务端轮换的凭据。
   // 语音输入在 Codex 里改，配置不完整也不能挡住管理器里其他设置的保存。
   const autoSave = appSource.slice(appSource.indexOf("const autoSaveSettings = async"), appSource.indexOf("const useDesktopCodexCli"));
   assert.doesNotMatch(autoSave, /showNotice\(|dictationSettingsIssue/);
   assert.doesNotMatch(appSource, /dictationSettingsIssue/);
-  assert.match(autoSave, /backendSettingsEqual\(current, snapshot\) \? saved : \{ \.\.\.current, revision: saved\.revision \}/);
+  assert.match(autoSave, /acceptSavedSettings\(result, snapshot\)/);
+  assert.match(appSource, /rebaseSettingsReceipt\(normalizeSettings\(current\), submitted, saved, intermediate\)/);
 });
 
 test("standalone quota unlock lives in its own group and stays editable when enhancements are off", () => {

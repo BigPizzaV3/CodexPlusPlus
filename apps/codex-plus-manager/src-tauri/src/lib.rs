@@ -629,6 +629,7 @@ pub fn run() {
             gateway_commands::set_codex_login_identity,
             gateway_commands::add_gateway_provider_key,
             gateway_commands::remove_gateway_provider_account,
+            gateway_commands::save_gateway_credentials,
             gateway_commands::set_gateway_provider_rotation,
             gateway_commands::set_gateway_credential_settings,
             gateway_commands::set_gateway_credential_order,

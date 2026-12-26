@@ -588,15 +588,7 @@ pub(super) fn session_query(db: &Connection) -> anyhow::Result<String> {
             let rollout = column("rollout_path", "''");
             let source = column("source", "NULL");
             let originator = column("originator", "NULL");
-            let updated = if columns.contains("updated_at_ms") {
-                "updated_at_ms"
-            } else if columns.contains("updated_at") {
-                "updated_at * 1000"
-            } else if columns.contains("created_at_ms") {
-                "created_at_ms"
-            } else {
-                "NULL"
-            };
+            let updated = super::thread_updated_at_expression(&columns);
             let filter = codex_thread_filter(db)?;
             Ok(format!(
                 "SELECT id, {title} AS title, {cwd} AS cwd, {provider} AS model_provider, {archived} AS archived, {updated} AS updated_at_ms, {rollout} AS rollout_path, {source} AS source, {originator} AS originator FROM threads {filter}"

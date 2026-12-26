@@ -2,7 +2,7 @@
 import { ArrowRightLeft, CheckCircle2, RefreshCw, AppWindow, Bug, Server, type LucideIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
-import { parseContextEntries, splitContextConfigText, type CodexContextEntries } from "./context-config-text";
+import { parseContextEntries, splitContextConfigText, tomlSyntaxLines, type CodexContextEntries } from "./context-config-text";
 import { appConfirm } from "./app-dialog";
 import { enhancementPlatformFromUserAgent } from "./enhancement-catalog";
 import { defaultWhaleBalanceSettings, normalizeWhaleBalanceSettings } from "./whale-settings";
@@ -612,12 +612,16 @@ function normalizeDuplicateTomlTables(contents: string): string {
   const kept: string[] = [];
   let skipping = false;
 
-  for (const line of contents.split(/\r?\n/)) {
+  const lines = contents.split(/\r?\n/);
+  const structural = tomlSyntaxLines(lines);
+  for (const [index, line] of lines.entries()) {
     const trimmed = line.trim();
-    if (/^\[[^\]]+\]$/.test(trimmed)) {
+    if (structural[index] && /^\[[^\]]+\]$/.test(trimmed)) {
       skipping = seenHeaders.has(trimmed);
       seenHeaders.add(trimmed);
       if (skipping) continue;
+    } else if (structural[index] && trimmed.startsWith("[")) {
+      skipping = false;
     }
     if (!skipping) kept.push(line);
   }
@@ -626,21 +630,23 @@ function normalizeDuplicateTomlTables(contents: string): string {
 }
 
 function dedupeTomlRootLines(rootParts: string[]): string[] {
-  const rootLines = rootParts
-    .join("\n")
-    .split(/\r?\n/)
-    .map((line) => line.trimEnd());
+  const rootLines = rootParts.join("\n").split(/\r?\n/);
+  const structural = tomlSyntaxLines(rootLines);
   const rootSeen = new Set<string>();
   const kept: string[] = [];
 
+  let end = rootLines.length;
   for (let index = rootLines.length - 1; index >= 0; index -= 1) {
+    if (!structural[index]) continue;
     const line = rootLines[index];
     const key = tomlRootKeyFromLine(line.trim());
+    const assignment = rootLines.slice(index, end).join("\n");
+    end = index;
     if (key) {
       if (rootSeen.has(key)) continue;
       rootSeen.add(key);
     }
-    kept.push(line);
+    kept.push(assignment);
   }
 
   const normalized = kept.reverse().join("\n").trim();

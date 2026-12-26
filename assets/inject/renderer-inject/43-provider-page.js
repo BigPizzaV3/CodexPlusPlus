@@ -135,12 +135,30 @@
     return settings;
   }
 
-  function codexPlusProviderApplyList(result, { keepSelection = true } = {}) {
+  // 只把基线之后改过的字段叠到新版本上，保留其他窗口的改动和服务端的归一化结果。
+  function codexPlusProviderRebaseDraft(saved, baseline, draft) {
+    for (const [key, value] of Object.entries(draft)) {
+      if (codexPlusProviderStableJson(value) !== codexPlusProviderStableJson(baseline[key])) saved[key] = value;
+    }
+    return saved;
+  }
+
+  function codexPlusProviderApplyList(result, { keepSelection = true, submittedDraft = null } = {}) {
     const state = codexPlusProviderPageState;
+    // 各输入处理器都替换草稿对象。只清除本次提交的那份草稿，重读冲突时保留全部本地编辑。
+    const keepDraft = keepSelection && state.dirty && state.draft?.id === state.selectedId && state.draft !== submittedDraft;
+    const baseline = keepDraft && (submittedDraft?.id === state.selectedId
+      ? submittedDraft : codexPlusProviderDraftFrom(codexPlusProviderSelected()));
     // Codex 实际的连接方式变了（这里切的，或别处切的）：列表回到跟着实际走。
     if (state.data && (state.data.gatewayMode === true) !== (result.gatewayMode === true)) state.viewMode = "";
     state.data = result;
     state.settings = codexPlusProviderNormalizeSettings(result.settings);
+    if (keepDraft) {
+      const saved = codexPlusProviderDraftFrom(codexPlusProviderSelected());
+      if (saved && baseline) state.draft = codexPlusProviderRebaseDraft(saved, baseline, state.draft);
+      state.isNew = !saved;
+      return;
+    }
     state.keySources = {};
     const ids = state.settings.relayProfiles.map((profile) => profile.id);
     if (!keepSelection || !ids.includes(state.selectedId)) state.selectedId = state.settings.activeRelayId || ids[0] || "";
@@ -174,6 +192,9 @@
    */
   async function codexPlusProviderCommit(settings, { activate = "", busy = "save", successMessage = "" } = {}) {
     const state = codexPlusProviderPageState;
+    const submittedDraft = state.draft;
+    const revision = state.data?.revision || "";
+    const keySources = { ...state.keySources };
     state.busy = busy;
     renderCodexPlusProviderPage();
     let conflictResolution = "stop";
@@ -181,11 +202,11 @@
     const relayProfiles = codexPlusProviderProfilesForCommit(settings.relayProfiles);
     for (;;) {
       result = await postJson("/providers/commit", {
-        revision: state.data?.revision || "",
+        revision,
         relayProfiles,
         aggregateRelayProfiles: settings.aggregateRelayProfiles,
         activeAggregateRelayId: settings.activeAggregateRelayId,
-        keySources: state.keySources,
+        keySources,
         ...(activate ? { activate } : {}),
         conflictResolution,
       });
@@ -208,18 +229,16 @@
     state.busy = "";
     if (result?.status !== "ok" || !result.settings) {
       const conflict = String(result?.message || "").includes("settings_revision_conflict");
-      codexPlusProviderSetStatus(conflict ? "供应商配置已在别处被修改，已重新读取，请再改一次。" : (result?.message || "保存失败"), "error");
+      codexPlusProviderSetStatus(conflict ? "供应商配置已在别处被修改，请核对保留的草稿后再保存。" : (result?.message || "保存失败"), "error");
       if (conflict) await codexPlusProviderLoad({ quiet: true });
       else renderCodexPlusProviderPage();
       return false;
     }
-    const selectedId = state.selectedId;
-    codexPlusProviderApplyList(result);
-    if (result.settings.relayProfiles.some((profile) => profile.id === selectedId)) codexPlusProviderSelect(selectedId);
+    codexPlusProviderApplyList(result, { submittedDraft });
     const switched = result.switched === true;
-    const message = successMessage || result.message || "已保存。";
+    const message = state.dirty ? "上次提交已保存，后续修改仍待保存。" : successMessage || result.message || "已保存。";
     codexPlusProviderSetStatus(switched ? `${message} 新对话立即生效，已打开的对话在下一次发送时切换。` : message, "ok");
-    showToast(switched ? "供应商已切换" : "供应商已保存", { type: "success" });
+    showToast(state.dirty ? message : switched ? "供应商已切换" : "供应商已保存", { type: "success" });
     renderCodexPlusProviderPage();
     return true;
   }
@@ -1082,10 +1101,22 @@
     const previous = panel.querySelector(".codex-plus-provider-detail");
     // 同一层重画（轮询、操作之后）保留滚动位置；换了一层从顶上看起。
     const scroll = previous?.dataset.view === view ? previous.scrollTop : 0;
+    // 保存响应可能落在下一次输入中间。只恢复同一草稿中内容仍一致的字段。
+    const editing = state.detailKind === "pool" ? codexPlusGatewayPageState : state;
+    const active = view === "detail" && editing.dirty && previous?.contains(document.activeElement) ? document.activeElement : null;
+    const field = active?.matches(".codex-plus-provider-input") && [...active.attributes].find(attr =>
+      /^data-codex-(gateway-field|provider-field|provider-file|provider-agg-.*)$/.test(attr.name));
     const body = view === "detail" ? renderCodexPlusProviderDetailView() : renderCodexPlusProviderListView(gatewayMode);
     panel.innerHTML = `<div class="codex-plus-provider-shell"><section class="codex-plus-provider-detail" data-view="${view}">${body}</section></div>${renderCodexPlusGatewayDisconnectDialog()}`;
     const detail = panel.querySelector(".codex-plus-provider-detail");
     if (detail) detail.scrollTop = scroll;
+    if (field) {
+      const next = detail?.querySelector(`[${field.name}="${CSS.escape(field.value)}"]`);
+      if (next && next.value === active.value) {
+        next.focus({ preventScroll: true });
+        if (active.selectionStart != null) next.setSelectionRange(active.selectionStart, active.selectionEnd, active.selectionDirection);
+      }
+    }
     if (view === "list" && !document.hidden) void codexPlusProviderLoadRowReadings();
   }
 

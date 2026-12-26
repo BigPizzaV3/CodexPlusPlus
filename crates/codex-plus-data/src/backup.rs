@@ -445,6 +445,19 @@ impl BackupStore {
         Ok(())
     }
 
+    /// 路径已迁移的归档、仅索引会话额外校验备份正文，不能只信任清单中的目标路径。
+    pub(crate) fn verify_rollout_blob(&self, token: &str, entry: &Value, id: &str) -> anyhow::Result<()> {
+        let file = File::open(self.blob_path(token, entry)?)?;
+        let path = Path::new(entry["path"].as_str().context("missing rollout path")?);
+        let header = if crate::rollout::compressed(path) {
+            crate::rollout::header_from(std::io::BufReader::new(zstd::stream::read::Decoder::new(file)?))?
+        } else {
+            crate::rollout::header_from(std::io::BufReader::new(file))?
+        };
+        ensure!(header.is_some_and(|meta| meta.id == id), "unverified backup rollout owner");
+        Ok(())
+    }
+
     pub(crate) fn source_file_unchanged(&self, entry: &Value) -> anyhow::Result<()> {
         let path = Path::new(
             entry["path"]
@@ -452,6 +465,14 @@ impl BackupStore {
                 .ok_or_else(|| anyhow::anyhow!("missing original file path"))?,
         );
         let (bytes, hash) = hash_file(path)?;
+        if let Some(content) = entry.get("content_b64").and_then(Value::as_str) {
+            let mut reader = base64::read::DecoderReader::new(
+                content.as_bytes(), &base64::engine::general_purpose::STANDARD,
+            );
+            let expected = copy_hashed(&mut reader, &mut std::io::sink(), u64::MAX)?;
+            ensure!((bytes, hash) == expected, "rollout changed after backup: {}", path.display());
+            return Ok(());
+        }
         if entry["size_bytes"].as_u64() != Some(bytes)
             || entry["sha256"].as_str() != Some(hash.as_str())
         {

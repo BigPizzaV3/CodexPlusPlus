@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mergeRotatedAuthContents, rebaseSettingsEdits } from "./settings-rebase.ts";
+import { mergeRelayProfileEdits, rebaseSettingsEdits } from "./settings-rebase.ts";
 
 type Settings = { revision: string; a: boolean; b: boolean; list: string[] };
 
@@ -50,7 +50,7 @@ test("外部只轮换 token 时，用户编辑的供应商列表采用最新 aut
     revision: "r2",
     relayProfiles: [{ ...profileBase, authContents: "auth-new" }],
   };
-  const merged = mergeRotatedAuthContents(form, previous, latest);
+  const merged = rebaseSettingsEdits(form, previous, latest);
   assert.deepEqual(merged.relayProfiles, [
     { ...profileBase, apiKey: "sk-2", authContents: "auth-new" },
   ]);
@@ -66,7 +66,7 @@ test("用户自己粘贴过新凭据的 profile 不被外部 token 覆盖", () =
     revision: "r2",
     relayProfiles: [{ ...profileBase, authContents: "auth-new" }],
   };
-  const merged = mergeRotatedAuthContents(form, previous, latest);
+  const merged = rebaseSettingsEdits(form, previous, latest);
   assert.equal(merged.relayProfiles[0].authContents, "auth-user-pasted");
 });
 
@@ -80,6 +80,38 @@ test("外部没有动 authContents 时合并结果保持不变", () => {
     revision: "r2",
     relayProfiles: [profileBase],
   };
-  const merged = mergeRotatedAuthContents(form, previous, latest);
-  assert.deepEqual(merged, form);
+  const merged = rebaseSettingsEdits(form, previous, latest);
+  assert.deepEqual(merged, { ...form, revision: latest.revision });
+});
+
+test("详情改名及保存期间再次编辑都保留外部删除和新增的 Key", () => {
+  const first = { id: "a", name: "a", apiKey: "one" };
+  const second = { id: "b", name: "b", apiKey: "two" };
+  const third = { id: "c", name: "c", apiKey: "three" };
+  const original = { ...profileBase, apiKey: first.apiKey, activeApiKeyId: first.id, apiKeys: [first, second] };
+  const latest = { ...original, apiKeys: [first, third], authContents: "rotated" };
+  const renamed = { ...original, name: "edited" };
+  assert.deepEqual(mergeRelayProfileEdits(renamed, original, latest), { ...latest, name: "edited" });
+  const draft = { ...renamed, apiKeys: [{ ...first, name: "renamed-key" }, second] };
+  const merged = rebaseSettingsEdits({ relayProfiles: [draft] }, { relayProfiles: [original] }, { relayProfiles: [latest] });
+  assert.deepEqual(merged.relayProfiles, [{ ...latest, name: "edited", apiKeys: [draft.apiKeys[0], third] }]);
+  assert.equal(mergeRelayProfileEdits({ ...original, apiKeys: [first, { ...second, name: "conflict" }] }, original, latest), null);
+  assert.equal(mergeRelayProfileEdits(renamed, original, { ...latest, name: "remote" }), null);
+});
+
+test("双方删除同一个 Key 时可以合并各自的其他修改", () => {
+  const original = { id: "provider", name: "initial", apiKeys: [{ id: "removed" }] };
+  const local = { ...original, name: "local", apiKeys: [] };
+  const remote = { ...original, apiKeys: [{ id: "new" }] };
+  assert.deepEqual(mergeRelayProfileEdits(original, original, remote), remote);
+  assert.deepEqual(mergeRelayProfileEdits(local, original, remote), { ...remote, name: "local" });
+});
+
+test("外部删除供应商时拒绝重试该供应商的并发编辑", () => {
+  const original = { relayProfiles: [profileBase] };
+  const local = { relayProfiles: [{ ...profileBase, name: "mine" }] };
+  let conflict = false;
+  const merged = rebaseSettingsEdits(local, original, { relayProfiles: [] }, () => { conflict = true; });
+  assert.equal(conflict, true);
+  assert.deepEqual(merged.relayProfiles, []);
 });

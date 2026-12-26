@@ -190,14 +190,14 @@ fn skipping_extensions_gives_replaced_builtins_back_for_the_whole_session() {
     assert!(!manager.load_config().skipped_session);
 }
 
-/// 页面早就初始化过（桥接恢复时的重复加载请求）却消费了跳过标记：什么也没跳过，标记要留给真正的下一次启动。
+/// 页面早就初始化过（桥接恢复时的重复加载请求），标记要留给真正的下一次启动。
 #[test]
-fn skip_marker_consumed_without_a_fresh_page_is_put_back() {
+fn skip_marker_waits_for_a_fresh_page() {
     let temp = tempfile::tempdir().unwrap();
     let manager = manager(temp.path());
     manager.set_skip_next_start(true).unwrap();
     manager.build_initial_bundle().unwrap();
-    assert!(!manager.load_config().skip_next_start);
+    assert!(manager.load_config().skip_next_start);
     manager.settle_initial_load(true, false).unwrap();
     let config = manager.load_config();
     assert!(config.skip_next_start && !config.skipped_session);

@@ -120,7 +120,7 @@ pub trait BridgeSettingsService: Send + Sync {
 
     /// 虚拟账号（本地 ChatGPT 兼容后端）当前是否实际生效；测试可覆盖。
     fn chatgpt_compat_active(&self) -> bool {
-        crate::chatgpt_compat_apply::enabled()
+        crate::chatgpt_compat_apply::enabled_for(&self.codex_home_dir())
     }
 
     /// 虚拟账号的账号级设置存储；测试可覆盖到临时目录。
@@ -1365,8 +1365,7 @@ impl BridgeRuntimeService for CoreRuntimeService {
         let user_scripts = self.user_script_manager()?;
         let websocket_url = self.websocket_url.as_deref().context("Codex 页面尚未连接")?;
         if let Some(evaluator) = &self.user_script_evaluator {
-            evaluator(websocket_url, &user_scripts.build_initial_bundle()?)?;
-            return user_scripts.inventory();
+            return user_scripts.load_initial_with(|bundle| evaluator(websocket_url, bundle));
         }
         crate::user_scripts::load_scripts_at(websocket_url, user_scripts).await
     }

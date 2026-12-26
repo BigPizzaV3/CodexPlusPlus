@@ -756,7 +756,7 @@ export function DynamicRoutingPanel({ availableModels, agents, notify, onSaved }
   }, [load]);
 
   const persist = useCallback(
-    async (next: DynamicRoutingSettings, key: string, successTitle?: string) => {
+    async (next: DynamicRoutingSettings, key: string, successTitle?: string, submittedIntent?: IntentRouterConfig) => {
       setBusy(key);
       try {
         const response = await invoke<LoadResponse>("dynamic_route_request", {
@@ -765,7 +765,10 @@ export function DynamicRoutingPanel({ availableModels, agents, notify, onSaved }
         });
         const saved = normalizeLoadedSettings(response?.dynamicRouting ?? next);
         setSettings(saved);
-        setIntentDraft(saved.intent);
+        // 规则和主开关只提交已保存的意图配置。意图提交期间的后续编辑也应保留。
+        if (submittedIntent) {
+          setIntentDraft((current) => current === submittedIntent ? saved.intent : current);
+        }
         onSaved?.();
         if (successTitle) await notify?.(successTitle, t("动态路由配置已保存"), "ok");
         return true;
@@ -860,7 +863,7 @@ export function DynamicRoutingPanel({ availableModels, agents, notify, onSaved }
       ),
     };
     setIntentDraft(nextIntent);
-    void persist({ ...settings, intent: nextIntent }, "intent-toggle");
+    void persist({ ...settings, intent: nextIntent }, "intent-toggle", undefined, nextIntent);
   };
 
   const saveIntentConfig = () => {
@@ -883,7 +886,7 @@ export function DynamicRoutingPanel({ availableModels, agents, notify, onSaved }
         }))
         .filter((entry) => entry.intent || entry.description || entry.targetModel),
     };
-    void persist({ ...settings, intent: cleaned }, "intent-save", t("已保存意图分类配置"));
+    void persist({ ...settings, intent: cleaned }, "intent-save", t("已保存意图分类配置"), intentDraft);
   };
 
   const addIntentRoute = () => {

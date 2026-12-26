@@ -29,7 +29,7 @@ use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value as TomlValue
 
 /// 表单直接支持的键。其余键一律进 `extra_toml` 原样保留，
 /// 免得用户手写的 oauth / scopes 之类被表单一存就抹掉。
-const FORM_KEYS: [&str; 9] = [
+const FORM_KEYS: [&str; 10] = [
     "command",
     "args",
     "env",
@@ -39,6 +39,23 @@ const FORM_KEYS: [&str; 9] = [
     "bearer_token",
     "startup_timeout_sec",
     "enabled",
+    "disabled",
+];
+
+// JSON 和一键链接共同支持的高级配置。只透传明确支持的键，未知字段不能随外部链接写入配置。
+pub(crate) const MCP_EXTRA_FIELDS: &[&str] = &[
+    "enabled_tools",
+    "disabled_tools",
+    "tools",
+    "tool_timeout_sec",
+    "default_tools_approval_mode",
+    "required",
+    "startup_timeout_ms",
+    "env_vars",
+    "env_http_headers",
+    "bearer_token_env_var",
+    "scopes",
+    "oauth_resource",
 ];
 
 /// JSON 里出现就丢掉的键，附带说明用于 warning。
@@ -213,6 +230,39 @@ pub struct McpJsonImport {
     pub warnings: Vec<String>,
 }
 
+/// 旧配置也可能用 disabled。只处理服务器根表，保留子表、注释和多行字符串。
+pub(crate) fn set_server_enabled(
+    table: &mut dyn toml_edit::TableLike,
+    enabled: bool,
+) -> anyhow::Result<()> {
+    for key in ["enabled", "disabled"] {
+        if table.get(key).is_some_and(|item| !item.is_bool()) {
+            anyhow::bail!("MCP 的 {key} 必须是布尔值");
+        }
+    }
+    if !table.contains_key("enabled") && table.contains_key("disabled") {
+        // 迁移旧写法时把原键和值两侧的注释一起带过去。
+        let decor = table.key("disabled").map(|key| key.leaf_decor().clone());
+        if let Some(value) = table.remove("disabled") {
+            table.insert("enabled", value);
+            if let (Some(mut key), Some(decor)) = (table.key_mut("enabled"), decor) {
+                *key.leaf_decor_mut() = decor;
+            }
+        }
+    } else if table.contains_key("disabled") {
+        // 两个开关同时存在时也保留各自的注释，并消除相互矛盾的状态。
+        crate::managed_mcp::set_value_preserving_decor(table, "disabled", (!enabled).into());
+    }
+    crate::managed_mcp::set_value_preserving_decor(table, "enabled", enabled.into());
+    Ok(())
+}
+
+pub fn set_mcp_body_enabled(body: &str, enabled: bool) -> anyhow::Result<String> {
+    let mut doc: DocumentMut = body.parse().context("MCP 配置不是合法的 TOML")?;
+    set_server_enabled(doc.as_table_mut(), enabled)?;
+    Ok(doc.to_string())
+}
+
 /// 把 `[mcp_servers.<id>]` 的表体拆成表单字段。
 ///
 /// 表单不认识的键收进 `extra_toml`；传输方式由 `url` 是否存在推断。
@@ -229,7 +279,8 @@ pub fn parse_mcp_toml_body(body: &str) -> anyhow::Result<McpServerForm> {
         http_headers: map_field(table, "http_headers"),
         bearer_token: string_field(table, "bearer_token"),
         startup_timeout_sec: number_field(table, "startup_timeout_sec"),
-        enabled: table.get("enabled").and_then(Item::as_bool).unwrap_or(true),
+        enabled: table.get("enabled").and_then(Item::as_bool) != Some(false)
+            && table.get("disabled").and_then(Item::as_bool) != Some(true),
         ..Default::default()
     };
     form.transport = if form.url.is_empty() {
@@ -387,6 +438,11 @@ fn json_server_to_toml(
     warnings: &mut Vec<String>,
 ) -> anyhow::Result<String> {
     let mut form = McpServerForm::default();
+    for key in ["enabled", "disabled"] {
+        if config.get(key).is_some_and(|value| !value.is_boolean()) {
+            anyhow::bail!("{key} 必须是布尔值");
+        }
+    }
 
     for (key, description) in DROPPED_JSON_KEYS {
         if config.contains_key(key) {
@@ -433,8 +489,21 @@ fn json_server_to_toml(
         form.startup_timeout_sec = format_number(timeout);
     }
     if let Some(enabled) = config.get("enabled").and_then(Value::as_bool) {
-        form.enabled = enabled;
+        form.enabled &= enabled;
     }
+    let mut extra = toml::Table::new();
+    for (key, value) in config {
+        if MCP_EXTRA_FIELDS.contains(&key.as_str()) {
+            let field = toml::Value::try_from(value)
+                .with_context(|| format!("{key} 无法转换为 TOML"))?;
+            extra.insert(key.clone(), field);
+        } else if !FORM_KEYS.contains(&key.as_str()) && key != "headers"
+            && !DROPPED_JSON_KEYS.iter().any(|(known, _)| key == known)
+        {
+            warnings.push(format!("{id}：已忽略不支持的字段 {key}"));
+        }
+    }
+    form.extra_toml = toml::to_string(&extra)?;
 
     form.transport = if form.url.is_empty() {
         McpTransport::Stdio
@@ -680,6 +749,92 @@ client_id = "abc"
         .unwrap();
 
         assert!(body.contains("enabled = false"));
+    }
+
+    #[test]
+    fn switching_root_state_preserves_comments_strings_and_nested_tool_switches() {
+        use crate::relay_config::{
+            sync_live_config_context_entries, upsert_context_entry_in_common_config,
+        };
+        let original = r#"command = "example"
+# 服务器开关
+disabled = true # 历史写法
+description = """
+enabled = false
+disabled = true
+"""
+[tools.search]
+enabled = false # 工具开关
+disabled = true
+"#;
+        let enabled = set_mcp_body_enabled(original, true).unwrap();
+        assert!(enabled.contains("# 服务器开关\nenabled = true # 历史写法"));
+        assert!(enabled.contains("# 工具开关"));
+        let common = upsert_context_entry_in_common_config("", "mcp", "example", &enabled).unwrap();
+        let live = sync_live_config_context_entries("", &common).unwrap();
+        for text in [&common, &live] {
+            let doc = text.parse::<DocumentMut>().unwrap();
+            let entry = &doc["mcp_servers"]["example"];
+            assert_eq!(entry["enabled"].as_bool(), Some(true));
+            assert!(entry.get("disabled").is_none());
+            assert_eq!(
+                entry["description"].as_str(),
+                Some("enabled = false\ndisabled = true\n")
+            );
+            assert_eq!(entry["tools"]["search"]["enabled"].as_bool(), Some(false));
+            assert_eq!(entry["tools"]["search"]["disabled"].as_bool(), Some(true));
+        }
+        let disabled = set_mcp_body_enabled(&enabled, false).unwrap();
+        assert!(disabled.contains("# 服务器开关\nenabled = false # 历史写法"));
+        assert_eq!(set_mcp_body_enabled(&disabled, true).unwrap(), enabled);
+        assert!(set_mcp_body_enabled("enabled = 'no'", true).is_err());
+        let both = "enabled = false # 首选\ndisabled = true # 旧版\n";
+        assert_eq!(
+            set_mcp_body_enabled(both, true).unwrap(),
+            "enabled = true # 首选\ndisabled = false # 旧版\n"
+        );
+    }
+
+    #[test]
+    fn codex_toggle_keeps_the_managed_table_and_supports_live_only_servers() {
+        use crate::relay_config::{
+            set_mcp_enabled_in_common_config, sync_live_config_context_entries,
+        };
+        let common = r#"# 服务器说明
+[mcp_servers.example] # 表头
+command = "kept"
+enabled = true # 根开关
+notes = """
+enabled = false
+[mcp_servers.example]
+"""
+[mcp_servers.example.tools.search] # 单独限制
+enabled = false # 工具开关
+disabled = true
+"#;
+        let stale = "command = 'stale'";
+        let off = set_mcp_enabled_in_common_config(common, "example", stale, false).unwrap();
+        assert_eq!(off, common.replacen("enabled = true", "enabled = false", 1));
+        let live = sync_live_config_context_entries(common, &off).unwrap();
+        assert!(!live.contains("command ="));
+        let on = set_mcp_enabled_in_common_config(&off, "example", stale, true).unwrap();
+        assert_eq!(on, common);
+        let live = sync_live_config_context_entries(&live, &on).unwrap();
+        assert!(live.contains("# 工具开关"));
+        let doc = live.parse::<DocumentMut>().unwrap();
+        let server = &doc["mcp_servers"]["example"];
+        assert_eq!(server["command"].as_str(), Some("kept"));
+        assert_eq!(server["tools"]["search"]["enabled"].as_bool(), Some(false));
+        assert_eq!(server["tools"]["search"]["disabled"].as_bool(), Some(true));
+
+        let body = "command = 'local'\n[metadata]\nenabled = false\n";
+        let managed = set_mcp_enabled_in_common_config("", "new", body, false).unwrap();
+        let doc = managed.parse::<DocumentMut>().unwrap();
+        assert_eq!(doc["mcp_servers"]["new"]["enabled"].as_bool(), Some(false));
+        assert_eq!(
+            doc["mcp_servers"]["new"]["metadata"]["enabled"].as_bool(),
+            Some(false)
+        );
     }
 
     #[test]

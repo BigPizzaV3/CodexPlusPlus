@@ -434,10 +434,10 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-function manualDeleteFixture(result: object, confirmation: boolean | Promise<boolean> = true, refreshFails = false) {
+function manualDeleteFixture(result: object | null, confirmation: boolean | Promise<boolean> = true, refreshFails = false, undoResults: object[] = []) {
   const app = ts.createSourceFile("App.tsx", readAppComponentSource(), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   const component = app.statements.find((node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node) && node.name?.text === "App")!;
-  const handlers = ["requestDeleteLocalSession", "undoDeleteLocalSessions", "undoDeleteAction", "deleteLocalSession", "deleteLocalSessions"];
+  const handlers = ["requestDeleteLocalSession", "undoDeleteLocalSessions", "undoDeleteAction", "deleteLocalSession", "deleteLocalSessions", "archiveLocalSessions"];
   const statements = component.body!.statements.filter((node) => ts.isVariableStatement(node) && node.declarationList.declarations.some((decl) => handlers.includes(decl.name.getText(app))));
   const helpers = [parseTsx("app-support.ts"), parseTsx("AgentSessions.tsx")].flatMap((file) => file.statements.filter(
     (node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node) && ["sessionDeleteSucceeded", "truncateSessionDeletePreview"].includes(node.name?.text ?? ""),
@@ -460,20 +460,26 @@ function manualDeleteFixture(result: object, confirmation: boolean | Promise<boo
       notices.push(error);
       return error;
     },
-    run: (work: () => unknown) => work(),
+    run: async (work: () => Promise<unknown>) => work().catch(() => null),
+    stringifyError: String,
     call: async (command: string, args: unknown) => {
       calls.push({ command, args: clone(args) });
-      return command === "undo_delete_local_sessions" ? { status: "undone", message: "restored" } : result;
+      const response = command === "undo_delete_local_sessions"
+        ? undoResults.shift() ?? { status: "undone", message: "restored" }
+        : result;
+      if (response instanceof Error) throw response;
+      return response;
     },
     showNotice: (title: string, message: string, status: string, action?: (typeof notices)[number]["action"]) => {
       notices.push({ title, message, status, action });
     },
   });
   const api = vm.runInContext(transpile([
-    ...helpers, ...statements.map((node) => node.getText(app)), "({ deleteLocalSession, deleteLocalSessions })",
+    ...helpers, ...statements.map((node) => node.getText(app)), "({ deleteLocalSession, deleteLocalSessions, archiveLocalSessions })",
   ].join("\n")), context) as {
     deleteLocalSession: (row: ManagedSession) => Promise<boolean>;
-    deleteLocalSessions: (rows: ManagedSession[]) => Promise<boolean>;
+    deleteLocalSessions: (rows: ManagedSession[]) => Promise<boolean | string[]>;
+    archiveLocalSessions: (rows: ManagedSession[], archived: boolean) => Promise<boolean | string[]>;
   };
   return { ...api, calls, notices, confirmations };
 }
@@ -498,6 +504,55 @@ for (const mode of ["single", "batch"] as const) {
     assert.equal(deletion.confirmations[0].danger, true);
     assert.deepEqual(deletion.calls, []);
     assert.deepEqual(deletion.notices, []);
+  });
+}
+
+for (const operation of ["delete", "archive"] as const) {
+  for (const [outcome, result, retained] of [
+    ["rejected", new Error("ipc"), 2],
+    ["no response", null, 2],
+    ["all failed", { status: "failed", succeeded: 0, failed: 2 }, 2],
+    ["partial", { status: "ok", succeeded: 1, failed: 1, succeededIds: ["first"],
+      results: [{ sessionId: "first", deleted: true }, { sessionId: "off-page", deleted: false }] }, 1],
+    ["success", { status: "ok", succeeded: 2, failed: 0 }, 0],
+  ] as const) {
+    test("batch " + operation + " preserves cross-page failures on " + outcome, async () => {
+      const api = manualDeleteFixture(result);
+      const page = fixture({
+        onListProjectSessions: async (cwd: string) => [session("first", cwd), session("off-page", cwd)],
+        onDeleteMany: api.deleteLocalSessions,
+        onArchiveMany: api.archiveLocalSessions,
+      });
+      button(page.render(), "选择多个…").props.onClick();
+      const group = nodes(page.render()).find((node) => node.props.className === "cx-session-group-head" && text(node).includes("/projects/alpha"))!;
+      button(group, "全选项目").props.onClick();
+      await flushActions();
+      button(page.render(), operation === "delete" ? "删除已选 (2)" : "归档已选").props.onClick();
+      await flushActions();
+      const buttonAfter = button(page.render(), "删除已选 (" + retained + ")");
+      assert.equal(buttonAfter.props.disabled, retained === 0);
+      if (retained === 1) {
+        buttonAfter.props.onClick();
+        await flushActions();
+        const args = api.calls.at(-1)?.args as { request: { sessions: { sessionId: string }[] } };
+        assert.deepEqual(args.request.sessions.map((row) => row.sessionId), ["off-page"]);
+      }
+    });
+  }
+}
+
+for (const refreshFails of [false, true]) {
+  test(`manual undo offers the same token after a business error and rejected IPC (refreshFails=${refreshFails})`, async () => {
+    const api = manualDeleteFixture({ status: "partial", undo_token: "retry", message: "partial" },
+      true, refreshFails, [{ status: "failed", message: "busy" }, new Error("ipc")]);
+    await api.deleteLocalSession(firstSourceRow);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      api.notices.at(-1)!.action!.run();
+      await flushActions();
+      assert.deepEqual(api.calls.at(-1)?.args, { token: "retry" });
+    }
+    assert.equal(api.notices.at(-1)?.action, undefined);
+    assert.equal(api.notices.at(-1)?.status, refreshFails ? "failed" : "ok");
   });
 }
 

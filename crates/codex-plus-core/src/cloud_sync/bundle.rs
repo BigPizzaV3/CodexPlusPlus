@@ -1,7 +1,7 @@
 //! 云同步数据包采集、预览与安全恢复。
 //!
 //! 备份后，在 SettingsStore 的版本锁内写入设置、侧边配置与同步记录。
-//! GatewayStore::save 还会切换运行期状态，因此最后执行。失败时逆序回滚本次写入。
+//! 网关恢复还会切换运行期状态，因此最后执行。失败时逆序回滚本次写入。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::gateway::store::{GatewaySettings, GatewayStore};
+use crate::gateway::store::{GatewayBackup, GatewayStore};
 use crate::settings::{BackendSettings, SettingsStore, atomic_write};
 
 use super::config::{self, CloudSyncConfig, CloudSyncScope};
@@ -356,6 +356,36 @@ fn current_bytes(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
     Ok(Some(fs::read(path)?))
 }
 
+// 自定义设置路径可能通过 ..、目录链接或硬链接与另一份配置重合。
+// 锁文件也要一并核对，否则同一次恢复可能在第二次加锁时永久等待自己。
+fn check_restore_paths(paths: &[PathBuf]) -> anyhow::Result<()> {
+    let mut existing = std::collections::HashSet::new();
+    let mut missing = std::collections::HashSet::new();
+    for path in paths {
+        // 目录不能与普通文件共用锁。沿用发布阶段的类型校验和失败备份流程。
+        if path.is_dir() {
+            continue;
+        }
+        let unique = if path.try_exists()? {
+            ensure!(path.is_file(), "恢复路径不是普通文件：{}", path.display());
+            let file = fs::File::open(path)?;
+            existing.insert(crate::codex_sqlite::opened_file_identity(&file)?)
+        } else {
+            ensure!(!path.is_symlink(), "无法恢复到失效的链接：{}", path.display());
+            let parent = path.parent().context("恢复路径缺少父目录")?;
+            if !parent.try_exists()? {
+                continue;
+            }
+            let name = path.file_name().context("恢复路径缺少文件名")?;
+            #[cfg(any(windows, target_os = "macos"))]
+            let name = name.to_ascii_lowercase();
+            missing.insert(fs::canonicalize(parent)?.join(name))
+        };
+        ensure!(unique, "本机配置文件或写锁路径冲突：{}", path.display());
+    }
+    Ok(())
+}
+
 struct WrittenFile {
     path: PathBuf,
     before: Option<Vec<u8>>,
@@ -479,7 +509,7 @@ pub(super) fn restore_at(
 
     let prepared_gateway = if scope.include_gateway {
         if let Some(remote_gateway) = &bundle.gateway {
-            let gw: GatewaySettings = serde_json::from_value(remote_gateway.clone())
+            let gw = GatewayBackup::from_value(remote_gateway.clone())
                 .context("云端 gateway.json 格式无效，已中止恢复")?;
             Some(gw)
         } else {
@@ -505,6 +535,41 @@ pub(super) fn restore_at(
         .map(prepare_prompt_presets)
         .transpose()?;
 
+    // 和本机编辑共用跨进程锁，覆盖备份、版本比较、发布和可能的回滚。
+    let sidecars: Vec<_> = [
+        (RELAY_PROXIES_FILE, scope.include_relay_sidecars, &bundle.relay_proxies),
+        (RELAY_FEATURES_FILE, scope.include_relay_sidecars, &bundle.relay_features),
+        (PROMPT_PRESETS_FILE, scope.include_prompt_presets, &prepared_presets),
+    ]
+    .into_iter()
+    .filter_map(|(name, enabled, value)| {
+        let value = value.as_ref().filter(|_| enabled)?;
+        Some((name, state_dir.join(name), value))
+    })
+    .collect();
+    // 单独恢复预设或代理时也要保护本机设置文件。
+    let mut paths = vec![settings_path.to_path_buf(), state_dir.join(RESTORE_LOCK_FILE)];
+    if prepared_settings.is_some() {
+        if let Some(parent) = settings_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        paths.push(settings_path.with_extension("json.lock"));
+    }
+    if prepared_gateway.is_some() {
+        paths.push(state_dir.join(GATEWAY_FILE));
+    }
+    if sync_record.is_some() {
+        paths.push(config::config_path_in(state_dir));
+    }
+    for (_, path, _) in &sidecars {
+        paths.push(path.with_extension("json.lock"));
+        paths.push(path.clone());
+    }
+    check_restore_paths(&paths)?;
+    let mut locks = Vec::new();
+    for (_, path, _) in &sidecars {
+        locks.push(crate::settings::lock_json_file(path)?);
+    }
     let backup_dir = create_backup_dir(state_dir)?;
     backup_file_if_exists(settings_path, &backup_dir.join("settings.json"))?;
     for name in [GATEWAY_FILE, RELAY_PROXIES_FILE, RELAY_FEATURES_FILE, PROMPT_PRESETS_FILE] {
@@ -516,15 +581,7 @@ pub(super) fn restore_at(
         restored_items.push("settings.json".to_string());
     }
     let publish = |written: &mut Vec<WrittenFile>| -> anyhow::Result<()> {
-        for (name, enabled, value) in [
-            (RELAY_PROXIES_FILE, scope.include_relay_sidecars, &bundle.relay_proxies),
-            (RELAY_FEATURES_FILE, scope.include_relay_sidecars, &bundle.relay_features),
-            (PROMPT_PRESETS_FILE, scope.include_prompt_presets, &prepared_presets),
-        ] {
-            let Some(value) = value.as_ref().filter(|_| enabled) else {
-                continue;
-            };
-            let path = state_dir.join(name);
+        for (name, path, value) in sidecars {
             let before = current_bytes(&backup_dir.join(name))?;
             ensure!(current_bytes(&path)? == before, "备份后 {name} 已变更，请重新恢复");
             let mut bytes = serde_json::to_vec_pretty(value)?;
@@ -540,14 +597,10 @@ pub(super) fn restore_at(
             config::write_config_bytes(&path, &bytes)?;
             written.push(WrittenFile { path, before, written: bytes });
         }
-        if let Some(gateway) = &prepared_gateway {
-            let path = state_dir.join(GATEWAY_FILE);
-            ensure!(
-                current_bytes(&path)? == current_bytes(&backup_dir.join(GATEWAY_FILE))?,
-                "备份后 gateway.json 已变更，请重新恢复"
-            );
-            GatewayStore::at(path)
-                .save(gateway)
+        if let Some(gateway) = prepared_gateway {
+            let before = current_bytes(&backup_dir.join(GATEWAY_FILE))?;
+            GatewayStore::at(state_dir.join(GATEWAY_FILE))
+                .restore_backup(gateway, before)
                 .context("写入恢复后的 gateway.json 失败")?;
             restored_items.push(GATEWAY_FILE.to_string());
         }

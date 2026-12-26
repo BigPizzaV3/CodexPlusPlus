@@ -231,6 +231,11 @@ pub fn save_store(store: &PromptPresetsStore) -> anyhow::Result<()> {
 
 /// 将预设库原子保存到指定路径（只写该文件，不触碰任何 Agent 文件）。
 pub fn save_store_at(path: &Path, store: &PromptPresetsStore) -> anyhow::Result<()> {
+    let _lock = crate::settings::lock_json_file(path)?;
+    save_store_locked(path, store)
+}
+
+fn save_store_locked(path: &Path, store: &PromptPresetsStore) -> anyhow::Result<()> {
     let mut encoded = serde_json::to_string_pretty(store).context("无法序列化系统提示词预设库")?;
     encoded.push('\n');
     crate::settings::atomic_write(path, encoded.as_bytes())
@@ -265,13 +270,14 @@ pub fn upsert_preset_at(path: &Path, input: PromptPresetInput) -> anyhow::Result
         updated_at_ms: now_unix_ms(),
     };
 
+    let _lock = crate::settings::lock_json_file(path)?;
     let mut store = load_store_at(path)?;
     if let Some(existing) = store.presets.iter_mut().find(|item| item.id == id) {
         *existing = preset.clone();
     } else {
         store.presets.push(preset.clone());
     }
-    save_store_at(path, &store)?;
+    save_store_locked(path, &store)?;
     Ok(preset)
 }
 
@@ -286,6 +292,7 @@ pub fn delete_preset_at(path: &Path, id: &str) -> anyhow::Result<bool> {
     if id.is_empty() {
         return Ok(false);
     }
+    let _lock = crate::settings::lock_json_file(path)?;
     let mut store = load_store_at(path)?;
     let before_presets = store.presets.len();
     store.presets.retain(|item| item.id != id);
@@ -296,38 +303,42 @@ pub fn delete_preset_at(path: &Path, id: &str) -> anyhow::Result<bool> {
     let cleaned_active = store.active_by_agent.len() != before_active;
 
     if removed || cleaned_active {
-        save_store_at(path, &store)?;
+        save_store_locked(path, &store)?;
     }
     Ok(removed)
 }
 
 /// 提取文本中 `PROMPT_BLOCK_START..PROMPT_BLOCK_END` 托管段落的内部正文。
 pub fn extract_managed_block(existing: &str) -> Option<String> {
-    let (_, inner_start, inner_end, _) = find_managed_block_range(existing)?;
-    Some(existing[inner_start..inner_end].trim().to_string())
+    let blocks = managed_blocks(existing).ok()?;
+    Some(existing[blocks.first()?.body.clone()].trim().to_string())
 }
 
 /// 去除文本中全部 `PROMPT_BLOCK_START..PROMPT_BLOCK_END` 托管段落，
 /// 完整保留前后的用户正文与 `codexpp-extensions` 段落，并收拢接缝处多余空行。
 pub fn strip_managed_block(existing: &str) -> String {
-    let mut text = existing.to_string();
-    while let Some((start, _, _, end)) = find_managed_block_range(&text) {
-        let before = &text[..start];
-        let after = &text[end..];
-        let before_has_content = !before.trim().is_empty();
-        let after_has_content = !after.trim().is_empty();
-        text = match (before_has_content, after_has_content) {
-            (false, false) => String::new(),
-            (false, true) => after.trim_start_matches(['\r', '\n']).to_string(),
-            (true, false) => before.trim_end().to_string(),
-            (true, true) => format!(
-                "{}\n\n{}",
-                before.trim_end(),
-                after.trim_start_matches(['\r', '\n'])
-            ),
-        };
+    let Ok(blocks) = managed_blocks(existing) else {
+        return existing.to_string();
+    };
+    without_managed_blocks(existing, blocks)
+}
+
+fn without_managed_blocks(existing: &str, blocks: Vec<ManagedBlock>) -> String {
+    // 偏移量只用于切原文，避免移除相邻托管段时前一段的换行已经被裁掉。
+    let mut parts = Vec::new();
+    let mut cursor = 0;
+    for block in blocks {
+        parts.push(&existing[cursor..block.outer.start]);
+        cursor = block.outer.end;
     }
-    text.trim().to_string()
+    parts.push(&existing[cursor..]);
+    let newline = if existing.contains("\r\n") { "\r\n" } else { "\n" };
+    parts
+        .into_iter()
+        .map(|part| part.trim_matches(['\r', '\n']))
+        .filter(|part| !part.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(&newline.repeat(2))
 }
 
 /// 将提示词文件的托管段落替换为 `block`（或在其为 `None` / 仅空白时移除）。
@@ -336,29 +347,36 @@ pub fn strip_managed_block(existing: &str) -> String {
 /// - 若 `block` 去除首尾空白后非空，则将其规范地追加到文末并带结尾换行；
 /// - 若 `block` 为 `None` 或仅空白，则返回清理托管段后的剩余正文（非空时保留结尾换行，空则返回空串）。
 pub fn sync_prompt_block(existing: &str, block: Option<&str>) -> String {
-    let stripped = strip_managed_block(existing);
+    checked_prompt_block(existing, block).unwrap_or_else(|_| existing.to_string())
+}
+
+fn checked_prompt_block(existing: &str, block: Option<&str>) -> anyhow::Result<String> {
+    let stripped = without_managed_blocks(existing, managed_blocks(existing)?);
     let next_block = block.map(str::trim).filter(|value| !value.is_empty());
+    let newline = if existing.contains("\r\n") { "\r\n" } else { "\n" };
 
     let Some(block_body) = next_block else {
-        return if stripped.is_empty() {
+        return Ok(if stripped.is_empty() {
             String::new()
         } else {
-            format!("{stripped}\n")
-        };
+            format!("{stripped}{newline}")
+        });
     };
 
     let mut out = String::new();
     if !stripped.is_empty() {
         out.push_str(&stripped);
-        out.push_str("\n\n");
+        out.push_str(newline);
+        out.push_str(newline);
     }
     out.push_str(PROMPT_BLOCK_START);
-    out.push('\n');
+    out.push_str(newline);
     out.push_str(block_body);
-    out.push('\n');
+    out.push_str(newline);
     out.push_str(PROMPT_BLOCK_END);
-    out.push('\n');
-    out
+    out.push_str(newline);
+    anyhow::ensure!(managed_blocks(&out)?.len() == 1, "请先检查提示词中的托管标记和代码围栏");
+    Ok(out)
 }
 
 /// 检查指定 Agent 在给定路径下的提示词文件状态。
@@ -434,6 +452,7 @@ pub fn apply_preset_to_agent_at(
     store_path: &Path,
     preset_id: Option<&str>,
 ) -> anyhow::Result<AgentPromptStatus> {
+    let _lock = crate::settings::lock_json_file(store_path)?;
     let mut store = load_store_at(store_path)?;
     let existing = crate::computer_use::read_text(file_path)?;
 
@@ -451,7 +470,7 @@ pub fn apply_preset_to_agent_at(
             }
 
             let before_str = existing.as_deref().unwrap_or("");
-            let after = sync_prompt_block(before_str, Some(&preset.content));
+            let after = checked_prompt_block(before_str, Some(&preset.content))?;
             match existing.as_deref() {
                 Some(before) => {
                     if after != before {
@@ -468,12 +487,12 @@ pub fn apply_preset_to_agent_at(
             store
                 .active_by_agent
                 .insert(agent.id().to_string(), preset.id.clone());
-            save_store_at(store_path, &store)?;
+            save_store_locked(store_path, &store)?;
         }
         None => {
             if let Some(before) = existing.as_deref() {
-                if extract_managed_block(before).is_some() {
-                    let after = sync_prompt_block(before, None);
+                if !managed_blocks(before)?.is_empty() {
+                    let after = checked_prompt_block(before, None)?;
                     if after != before {
                         crate::computer_use::write_with_backup(file_path, Some(before), &after)?;
                     }
@@ -481,7 +500,7 @@ pub fn apply_preset_to_agent_at(
             }
 
             if store.active_by_agent.remove(agent.id()).is_some() {
-                save_store_at(store_path, &store)?;
+                save_store_locked(store_path, &store)?;
             }
         }
     }
@@ -516,7 +535,7 @@ pub fn import_agent_prompt_as_preset_at(
             file_path.display()
         )
     })?;
-    let stripped = strip_managed_block(&raw);
+    let stripped = without_managed_blocks(&raw, managed_blocks(&raw)?);
     if stripped.trim().is_empty() {
         bail!("{} 的提示词文件中没有可导入的用户内容", agent.label());
     }
@@ -539,13 +558,47 @@ pub fn import_agent_prompt_as_preset_at(
     )
 }
 
-fn find_managed_block_range(existing: &str) -> Option<(usize, usize, usize, usize)> {
-    let start = existing.find(PROMPT_BLOCK_START)?;
-    let inner_start = start + PROMPT_BLOCK_START.len();
-    let rel_end = existing[inner_start..].find(PROMPT_BLOCK_END)?;
-    let inner_end = inner_start + rel_end;
-    let end = inner_end + PROMPT_BLOCK_END.len();
-    Some((start, inner_start, inner_end, end))
+struct ManagedBlock {
+    outer: std::ops::Range<usize>,
+    body: std::ops::Range<usize>,
+}
+
+// Markdown 围栏必须由同一字符且至少同样长的独占行关闭。缩进代码、
+// 围栏内示例和行内提到的标记都属于用户正文。
+fn managed_blocks(existing: &str) -> anyhow::Result<Vec<ManagedBlock>> {
+    let mut blocks = Vec::new();
+    let mut open = None;
+    let mut fence: Option<(char, usize)> = None;
+    let mut offset = 0;
+    for raw in existing.split_inclusive('\n') {
+        let start = offset;
+        offset += raw.len();
+        let line = raw.trim_start_matches(' ');
+        if raw.len() - line.len() >= 4 {
+            continue;
+        }
+        let line = line.trim_end();
+        if let Some((marker, len)) = fence {
+            if line.len() >= len && line.chars().all(|ch| ch == marker) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(marker @ ('`' | '~')) = line.chars().next() {
+            let len = line.chars().take_while(|ch| *ch == marker).count();
+            if len >= 3 && (marker == '~' || !line[len..].contains(marker)) {
+                fence = Some((marker, len));
+            }
+        } else if line == PROMPT_BLOCK_START {
+            anyhow::ensure!(open.is_none(), "提示词托管段落存在嵌套标记，请先修复");
+            open = Some((start, offset));
+        } else if line == PROMPT_BLOCK_END {
+            let (outer, inner) = open.take().context("提示词托管段落缺少起始标记，请先修复")?;
+            blocks.push(ManagedBlock { outer: outer..offset, body: inner..start });
+        }
+    }
+    anyhow::ensure!(open.is_none(), "提示词托管段落缺少结束标记，请先修复");
+    Ok(blocks)
 }
 
 fn normalize_tags(tags: Vec<String>) -> Vec<String> {

@@ -52,6 +52,116 @@ fn create_skips_ids_taken_by_hand_written_files() {
 }
 
 #[test]
+fn invalid_indexes_do_not_publish_tasks_or_reset_numbering() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let index = dir.join(".tasks.json");
+    std::fs::create_dir(&index).unwrap();
+    assert!(create_task(dir, new_task("重试")).is_err());
+    assert!(list_tasks(dir).is_empty());
+    std::fs::remove_dir(&index).unwrap();
+    let first = create_task(dir, new_task("重试")).unwrap();
+    assert_eq!(first.id, 1);
+    assert_eq!(list_tasks(dir), [first]);
+    delete_task(dir, 1).unwrap();
+    for bad in ["{", "{}", r#"{"next":0}"#, r#"{"next":18446744073709551615}"#] {
+        std::fs::write(&index, bad).unwrap();
+        assert!(create_task(dir, new_task("重试")).is_err());
+        assert_eq!(std::fs::read_to_string(&index).unwrap(), bad);
+        assert!(list_tasks(dir).is_empty());
+    }
+}
+
+#[test]
+fn missing_index_recovers_after_the_highest_existing_task() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    create_task(dir, new_task("旧任务")).unwrap();
+    create_task(dir, new_task("保留")).unwrap();
+    delete_task(dir, 1).unwrap();
+    std::fs::remove_file(dir.join(".tasks.json")).unwrap();
+    assert_eq!(create_task(dir, new_task("新任务")).unwrap().id, 3);
+    assert_eq!(std::fs::read_to_string(dir.join(".tasks.json")).unwrap(), r#"{"next":4}"#);
+}
+
+#[cfg(unix)]
+#[test]
+fn publication_failure_keeps_the_reserved_number_and_cleans_the_stage() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    std::fs::write(dir.join(".tasks.json"), r#"{"next":1}"#).unwrap();
+    // 悬空链接通过 try_exists 检查，但完整文件发布时目标位置已占用。
+    let occupied = dir.join("1.md");
+    std::os::unix::fs::symlink(dir.join("missing"), &occupied).unwrap();
+    assert!(create_task(dir, new_task("重试")).is_err());
+    assert!(occupied.is_symlink());
+    assert_eq!(std::fs::read_to_string(dir.join(".tasks.json")).unwrap(), r#"{"next":2}"#);
+    assert!(std::fs::read_dir(dir).unwrap().all(|entry| !entry.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
+    let task = create_task(dir, new_task("重试")).unwrap();
+    assert_eq!(task.id, 2);
+    assert_eq!(list_tasks(dir), [task]);
+}
+
+#[test]
+fn markdown_limit_includes_headers_and_reports_existing_oversized_paths() {
+    let _lock = crate::common::global_state_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    set_tasks_dir_for_tests(Some(dir.to_owned()));
+    set_codex_home_for_tests(Some(dir.join("codex-home")));
+    let oversized = "甲".repeat(350_000);
+    assert!(bridge_route(&json!({"action":"create","task":{"title":"过大","body":oversized}})).is_err());
+    assert!(!dir.join(".tasks.json").exists());
+    let task = create_task(dir, new_task("大小")).unwrap();
+    let path = dir.join("1.md");
+    let before = std::fs::read(&path).unwrap();
+    let update = |body: &str| bridge_route(&json!({"action":"update","id":1,"patch":{"body":body}}));
+    assert!(update(&oversized).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let exact = "a".repeat(1024 * 1024 - render_task(&task).len() - 2);
+    assert_eq!(update(&exact).unwrap()["tasks"][0]["id"], 1);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 1024 * 1024);
+    assert!(update(&(exact + "b")).is_err(), "正文没超限，完整文件多一个字节");
+    assert!(update_task(dir, 1, TaskPatch { project: Some("/demo".into()), ..Default::default() }).is_err());
+    std::fs::write(&path, oversized).unwrap();
+    for action in ["taskFiles", "list"] {
+        let data = bridge_route(&json!({"action":action})).unwrap();
+        assert!(data["tasks"].as_array().unwrap().is_empty());
+        assert_eq!(data["oversizedFiles"], json!([path]));
+    }
+    assert!(read_task(dir, 1).is_err());
+    std::fs::write(&path, before).unwrap();
+    assert_eq!(bridge_route(&json!({"action":"list"})).unwrap()["oversizedFiles"], json!([]));
+    set_tasks_dir_for_tests(None);
+    set_codex_home_for_tests(None);
+}
+
+#[test]
+fn stale_task_field_cannot_overwrite_a_concurrent_edit() {
+    let _lock = crate::common::global_state_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    set_tasks_dir_for_tests(Some(dir.to_owned()));
+    set_codex_home_for_tests(Some(dir.join("codex-home")));
+    let task = create_task(dir, new_task("原标题")).unwrap();
+    let update = |patch| bridge_route(&json!({"action":"update","id":task.id,"patch":patch}));
+    update(json!({"body":"外部正文"})).unwrap();
+    let ack = update(json!({"title":" 新标题 ","expectedTitle":"原标题"})).unwrap();
+    assert_eq!(ack["savedFields"], json!({"title":"新标题"}));
+    assert!(update(json!({"body":"我的草稿","expectedBody":""})).is_err());
+    assert!(update(json!({"title":"标题草稿","expectedTitle":"原标题"})).is_err());
+    update(json!({"title":"新标题","expectedTitle":"原标题"})).unwrap();
+    let saved = read_task(dir, task.id).unwrap();
+    assert_eq!(saved.body, "外部正文");
+    assert_eq!(saved.title, "新标题");
+    let ack = update(json!({"body":"\n新正文\n","expectedBody":"外部正文"})).unwrap();
+    assert_eq!(ack["savedFields"], json!({"body":"新正文"}));
+    assert_eq!(ack["savedFields"]["body"], ack["tasks"][0]["body"]);
+    set_tasks_dir_for_tests(None);
+    set_codex_home_for_tests(None);
+}
+
+#[test]
 fn create_requires_title_or_body() {
     let temp = tempfile::tempdir().unwrap();
     assert!(create_task(temp.path(), new_task("   ")).is_err());

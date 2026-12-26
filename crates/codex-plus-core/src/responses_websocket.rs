@@ -1870,7 +1870,13 @@ async fn send_sse<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     lane: &str,
     bytes: &[u8],
 ) -> anyhow::Result<()> {
-    for block in String::from_utf8_lossy(bytes).split("\n\n") {
+    let text = String::from_utf8_lossy(bytes);
+    let mut rest = text.as_ref();
+    while !rest.is_empty() {
+        let (len, delimiter) =
+            crate::protocol_proxy::sse_framing::next_sse_boundary(rest).unwrap_or((rest.len(), 0));
+        let block = &rest[..len];
+        rest = &rest[len + delimiter..];
         let data = block
             .lines()
             .filter_map(|line| line.strip_prefix("data:").map(str::trim))
@@ -1892,14 +1898,17 @@ async fn forward_response_event<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
     ws: &mut WebSocketStream<S>,
     lane: &str,
     response: &mut ActiveResponse,
-    text: &str,
+    event: &Value,
     record_usage: bool,
 ) -> anyhow::Result<()> {
     // 已看到上游计量就保存；成功回执仍需等下游写完。
-    if record_usage {
-        response.log.record_usage_json(text.as_bytes());
+    if record_usage && response.log.entry.usage.is_none() {
+        response.log.entry.usage = crate::request_log::usage_from_body_json(event);
     }
-    let bytes = response.transformer.push_bytes(format!("data: {text}\n\n").as_bytes());
+    // WS 帧允许任意缩进，交给 SSE 中间件时必须是一条完整的 data 行。
+    let bytes = response
+        .transformer
+        .push_bytes(format!("data: {event}\n\n").as_bytes());
     let bytes = if let Some(filter) = response.filter.as_mut() {
         filter.push(&bytes).await
     } else {
@@ -2003,7 +2012,7 @@ async fn handle_upstream_terminal_failure<S: tokio::io::AsyncRead + tokio::io::A
                     }),
                 );
             } else {
-                forward_response_event(ws, &lane, &mut response, text, record_usage).await?;
+                forward_response_event(ws, &lane, &mut response, event, record_usage).await?;
                 finish_response(ws, &lane, &mut response).await?;
             }
         }
@@ -2028,11 +2037,36 @@ async fn handle_upstream_terminal_failure<S: tokio::io::AsyncRead + tokio::io::A
             .await?;
         }
         WsFailureAction::PassThrough(_) => {
-            forward_response_event(ws, &lane, &mut response, text, record_usage).await?;
+            forward_response_event(ws, &lane, &mut response, event, record_usage).await?;
             finish_response(ws, &lane, &mut response).await?;
         }
     }
     Ok(())
+}
+
+/// 只在同一上游连接中寻找归属。已知响应 ID 优先，尚未收到 created 的流也可能直接收到完成帧。
+fn unlabelled_response_lanes(
+    active: &HashMap<String, ActiveResponse>,
+    connection: &str,
+    response_id: Option<&str>,
+) -> Vec<String> {
+    let mut matched = Vec::new();
+    let mut possible = Vec::new();
+    for (lane, response) in active {
+        if response.ready.connection != connection {
+            continue;
+        }
+        match (response_id, response.response_id.as_deref()) {
+            (Some(id), Some(known)) if id == known => matched.push(lane.clone()),
+            (Some(_), Some(_)) => {}
+            _ => possible.push(lane.clone()),
+        }
+    }
+    if matched.is_empty() {
+        possible
+    } else {
+        matched
+    }
 }
 
 fn prune_idle_lane(
@@ -2385,7 +2419,7 @@ async fn handle_with_limit(
                 }
                 UpstreamEvent::Frame(id, Message::Text(text)) => {
                     let event: Value = serde_json::from_str(&text).context("WS 上游返回无效 JSON")?;
-                    let lane = event.get("stream_id").and_then(Value::as_str).unwrap_or("").to_string();
+                    let mut lane = event.get("stream_id").and_then(Value::as_str).unwrap_or("").to_string();
                     let kind = event["type"].as_str().unwrap_or("");
                     // 中断回执独立于响应流，不能按当前默认 lane 进入中间件或计量。
                     if matches!(kind, "response.interrupt.accepted" | "response.interrupt.failed") {
@@ -2428,6 +2462,45 @@ async fn handle_with_limit(
                         }
                         continue;
                     }
+                    let terminal = matches!(kind, "response.completed" | "response.failed" | "response.incomplete" | "error");
+                    if lane.is_empty() && kind.starts_with("response.") {
+                        let response_id = event.pointer("/response/id")
+                            .and_then(Value::as_str)
+                            .or_else(|| event["response_id"].as_str())
+                            .filter(|value| !value.is_empty());
+                        let mut candidates = unlabelled_response_lanes(&active, &id, response_id);
+                        if candidates.len() == 1 {
+                            lane = candidates.remove(0);
+                        } else if terminal {
+                            if candidates.is_empty() {
+                                // 已完成响应的迟到终态不能影响下一轮。全新的冲突 ID 则无法归给任何活动流。
+                                if let Some(response_id) = response_id
+                                    && registry.lock().unwrap_or_else(|p| p.into_inner()).responses
+                                        .get(response_id).is_some_and(|prior| prior.connection == id)
+                                {
+                                    continue;
+                                }
+                                candidates.extend(active.iter()
+                                    .filter(|(_, response)| response.ready.connection == id)
+                                    .map(|(lane, _)| lane.clone()));
+                            }
+                            // 不能把一条无法确认归属的完成帧记给任意一个客户端，也不能让队列永久阻塞。
+                            let reason = "WS 上游终态缺少 stream_id，无法确定所属响应";
+                            for affected in candidates {
+                                if let Some(mut response) = active.remove(&affected) {
+                                    if let Some(response_id) = &response.response_id {
+                                        registry.lock().unwrap_or_else(|p| p.into_inner()).responses.remove(response_id);
+                                    }
+                                    response.log.entry.status_code = 502;
+                                    response.log.record_stream(Some(reason), None, None);
+                                    finish_response(&mut ws, &affected, &mut response).await?;
+                                    send_message(&mut ws, error_event(&affected, 502, reason)).await?;
+                                }
+                                prune_idle_lane(&mut lanes, &affected, &active, &preparing.0, &queue);
+                            }
+                            continue;
+                        }
+                    }
                     let matches_lane = active
                         .get(&lane)
                         .is_some_and(|r| r.ready.connection == id);
@@ -2436,8 +2509,8 @@ async fn handle_with_limit(
                         send_message(&mut ws, Message::Text(text)).await?;
                         continue;
                     }
-                    let terminal = matches!(kind, "response.completed" | "response.failed" | "response.incomplete" | "error");
                     let success = kind == "response.completed"
+                        && event["response"]["error"].is_null()
                         && event
                             .pointer("/response/status")
                             .and_then(Value::as_str)
@@ -2474,7 +2547,9 @@ async fn handle_with_limit(
                     let Some(response) = active.get_mut(&lane) else {
                         continue;
                     };
-                    if response.response_id.is_none() && let Some(response_id) = event.pointer("/response/id").and_then(Value::as_str) {
+                    if response.response_id.is_none()
+                        && let Some(response_id) = event.pointer("/response/id").and_then(Value::as_str).filter(|id| !id.is_empty())
+                    {
                         // Codex 只对 response.created 给出的 ID 发中断，不能用其他事件猜测目标。
                         response.ready.can_interrupt &= kind == "response.created";
                         response.response_id = Some(response_id.into());
@@ -2485,7 +2560,7 @@ async fn handle_with_limit(
                         });
                     }
                     if kind.ends_with(".delta") { response.log.mark_first_token_at(crate::launcher::current_time_ms()); }
-                    forward_response_event(&mut ws, &lane, response, &text, terminal).await?;
+                    forward_response_event(&mut ws, &lane, response, &event, terminal).await?;
                     if !terminal {
                         response.mark_event_forwarded();
                     }

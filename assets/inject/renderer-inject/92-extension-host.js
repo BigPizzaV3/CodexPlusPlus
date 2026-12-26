@@ -105,15 +105,30 @@
       : String(id).replace(/["\\]/g, "\\$&");
     const panel = overlay.querySelector(`[data-codex-plus-extension-panel="${escapedId}"]`);
     if (!panel) return;
+    let closed = false;
+    let release;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (release) runCodexPlusExtensionCallback(definition.scriptKey, "page.cleanup", release);
+      if (definition.onCleanup && definition.onCleanup !== release) {
+        runCodexPlusExtensionCallback(definition.scriptKey, "page.onCleanup", definition.onCleanup);
+      }
+    };
+    cleanup.page = definition;
+    window.__codexPlusExtensionPageCleanup = cleanup;
     // 拓展的 render 每次打开都重新调用，禁止缓存 DOM——见 91 顶部的生命周期约定。
     const outcome = runCodexPlusExtensionCallback(definition.scriptKey, "page.render", () =>
       definition.render({ container: panel, close: returnFromCodexPlusPage, script: definition.scriptKey }));
+    if (outcome.ok && typeof outcome.value === "function") {
+      release = outcome.value;
+      // render 里也可以同步关闭或切换页面。
+      if (closed && release !== definition.onCleanup) runCodexPlusExtensionCallback(definition.scriptKey, "page.cleanup", release);
+    }
     if (!outcome.ok) {
       panel.innerHTML = `<div class="codex-plus-row"><div><div class="codex-plus-row-title">拓展页面加载失败</div><div class="codex-plus-row-description">${escapeHtml(definition.scriptKey || "")}：${escapeHtml(outcome.error)}</div></div></div>`;
       panel.dataset.extensionError = "true";
     }
-    if (definition.onCleanup) window.__codexPlusExtensionPageCleanup = () =>
-      runCodexPlusExtensionCallback(definition.scriptKey, "page.onCleanup", definition.onCleanup);
   }
 
   /**
@@ -371,6 +386,46 @@
       // 这个标记节点本身常是空的（empty:hidden），按它所在输入框是否可见判断。
       .find((node) => node.closest("[data-codex-composer-root]")?.getBoundingClientRect().width > 0);
     return normalizedCodexThreadUuid(marked?.getAttribute("data-above-composer-conversation-id")) || "";
+  }
+
+  /** 键盘操作只认事件所在的输入框。侧栏可以补充同一会话的主机，不能替它选择会话。 */
+  function codexPlusComposerTarget(editor) {
+    const root = editor?.closest?.("[data-codex-composer-root]");
+    if (!root || !editor.isConnected || !visibleElement(root)
+      || editor.closest('[inert], [aria-hidden="true"], [data-app-shell-active-page="false"], [data-codex-inactive-chat-pane]')) return null;
+    const markers = [...root.querySelectorAll("[data-above-composer-conversation-id]")]
+      .filter(node => node.closest("[data-codex-composer-root]") === root && !isExtensionUiNode(node));
+    if (!markers.length && root.getAttribute("data-composer-placement") === "home") {
+      return { root, threadId: "", hostId: "" };
+    }
+    if (markers.length !== 1) return null;
+    const marker = markers[0];
+    const raw = marker.getAttribute("data-above-composer-conversation-id")?.trim() || "";
+    const separator = raw.lastIndexOf(":");
+    const threadId = normalizedCodexThreadUuid(raw.slice(separator + 1));
+    if (!threadId || isClientNewThreadId(raw)) return null;
+    const hosts = new Set();
+    if (separator > 0) hosts.add(raw.slice(0, separator));
+    for (const node of [marker, root]) {
+      for (const attr of ["data-above-composer-host-id", "data-composer-host-id", "data-host-id"]) {
+        const host = node.getAttribute(attr)?.trim();
+        if (host) hosts.add(host);
+      }
+    }
+    const mounted = sessionHostEvidenceFromRow(marker, threadId);
+    if (mounted.reason === "conflicting") return null;
+    if (mounted.hostId) hosts.add(mounted.hostId);
+    for (const row of sessionRows(true)) {
+      const rowId = row.getAttribute("data-app-action-sidebar-thread-id") || "";
+      if (rowId !== threadId && !rowId.endsWith(`:${threadId}`)
+        && row.getAttribute("data-sidebar-archive-thread-id") !== threadId) continue;
+      const evidence = sessionHostEvidenceFromRow(row, threadId);
+      if (evidence.reason === "conflicting") return null;
+      if (evidence.hostId) hosts.add(evidence.hostId);
+    }
+    if (!hosts.size && window.location.pathname === `/local/${threadId}`) hosts.add("local");
+    if (hosts.size > 1) return null;
+    return { root, threadId, hostId: [...hosts][0] || "" };
   }
 
   function codexPlusFindExtensionCommand(name) {

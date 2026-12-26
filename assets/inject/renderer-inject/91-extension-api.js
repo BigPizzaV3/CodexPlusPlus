@@ -395,6 +395,7 @@
     const scriptKey = codexPlusCurrentExtensionScriptKey(options);
     const pageId = `${scriptKey}:page:${options.id || codexPlusExtensionIdSeed()}`;
     const disposePage = registerCodexPlusExtension("page", codexPlusRegistry.pages, pageId, definition, scriptKey);
+    const registeredPage = codexPlusRegistry.pages.get(pageId);
     // 入口与页面成对存在：页面没了，入口也该消失，否则点了没有任何反应。
     const entry = {
       ...definition,
@@ -417,6 +418,7 @@
         disposeNav?.();
       } catch {}
       disposePage();
+      if (registeredPage && window.__codexPlusExtensionPageCleanup?.page === registeredPage) closeCodexPlusPage();
       codexPlusRefreshExtensionHosts();
     };
   }

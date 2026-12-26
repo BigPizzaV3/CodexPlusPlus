@@ -144,11 +144,12 @@
     let root = codexPlusMessageSlotChild(parent, "decorations");
     const applicable = items.filter((item) => codexPlusMessageItemApplies(item, info));
     if (!applicable.length) {
+      if (root) [...root.children].forEach(codexPlusRunSlotCleanup);
       root?.remove();
       return;
     }
     // 文字变了（流式输出、编辑后重发）才重画；只比长度和结尾，避免每轮都拼整段字符串。
-    const renderKey = `${applicable.map((item) => item.id).join("\n")}|${info.id}|${info.text.length}|${info.text.slice(-32)}`;
+    const renderKey = `${info.conversationId}|${info.id}|${info.text.length}|${info.text.slice(-32)}`;
     if (!root) {
       root = document.createElement("div");
       root.className = "codex-plus-message-decorations";
@@ -163,15 +164,21 @@
     if (root.parentElement !== parent || (before ? root.nextElementSibling !== before : parent.lastElementChild !== root)) {
       parent.insertBefore(root, before);
     }
-    if (root.dataset.renderKey === renderKey) return;
+    if (root.dataset.renderKey === renderKey && root.children.length === applicable.length
+      && applicable.every((item, index) => root.children[index].__codexPlusDecoration === item)) return;
+    [...root.children].forEach(codexPlusRunSlotCleanup);
     root.dataset.renderKey = renderKey;
     root.textContent = "";
     for (const item of applicable) {
       const container = document.createElement("div");
       container.className = "codex-plus-message-decoration";
+      container.setAttribute("data-codex-plus-slot-item", "");
+      container.dataset.scriptKey = item.scriptKey;
+      container.__codexPlusDecoration = item;
       markCodexPlusExtensionNode(container, item.scriptKey);
       root.appendChild(container);
-      runCodexPlusExtensionCallback(item.scriptKey, "messageDecoration.render", () => item.render({ message: info, container }));
+      const result = runCodexPlusExtensionCallback(item.scriptKey, "messageDecoration.render", () => item.render({ message: info, container }));
+      if (result.ok) codexPlusTrackSlotCleanup(container, item, result.value, codexPlusRegistry.messageDecorations);
     }
   }
 
@@ -271,6 +278,9 @@
   }
 
   function refreshCodexPlusMessageSlots() {
+    for (const [node, { item, registry }] of [...codexPlusUiSlotCleanups]) {
+      if (registry === codexPlusRegistry.messageDecorations && (!node.isConnected || registry.get(item.id) !== item)) codexPlusRunSlotCleanup(node);
+    }
     const actions = codexPlusExtensionItems(codexPlusRegistry.messageActions);
     const decorations = codexPlusExtensionItems(codexPlusRegistry.messageDecorations);
     const active = actions.length > 0 || decorations.length > 0;
@@ -287,7 +297,10 @@
     }
     if (!active) {
       if (codexPlusMessageSlotsRendered) {
-        document.querySelectorAll(`[${codexPlusMessageSlotAttribute}]`).forEach((node) => node.remove());
+        document.querySelectorAll(`[${codexPlusMessageSlotAttribute}]`).forEach((node) => {
+          if (node.getAttribute(codexPlusMessageSlotAttribute) === "decorations") [...node.children].forEach(codexPlusRunSlotCleanup);
+          node.remove();
+        });
         codexPlusMessageSlotsRendered = false;
       }
       return;
@@ -629,7 +642,27 @@
     codexPlusUiSlotCleanups.delete(node);
     delete node.dataset.slotVersion;
     delete node.__codexPlusSlotInfo;
+    delete node.__codexPlusDecoration;
     if (typeof cleanup === "function") runCodexPlusExtensionCallback(node.dataset.scriptKey || "", "slot.cleanup", cleanup);
+  }
+
+  /** 消息装饰和界面插槽都可能被虚拟化回收。新注入通过旧节点撤销时，也要摘掉原闭包的记录。 */
+  function codexPlusTrackSlotCleanup(container, item, release, registry) {
+    if (typeof release !== "function") return;
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      codexPlusUiSlotCleanups.delete(container);
+      delete container.dataset.slotVersion;
+      delete container.__codexPlusSlotInfo;
+      delete container.__codexPlusDecoration;
+      if (container.__codexPlusSlotCleanup === cleanup) container.__codexPlusSlotCleanup = null;
+      release();
+    };
+    container.__codexPlusSlotCleanup = cleanup;
+    codexPlusUiSlotCleanups.set(container, { item, registry });
+    if (!container.isConnected || registry.get(item.id) !== item) codexPlusRunSlotCleanup(container);
   }
 
   /** 共用主观察器的移除记录；同批移动已重新连接的节点不清理。 */
@@ -668,8 +701,8 @@
   let codexPlusUiSlotsRendered = false;
 
   function refreshCodexPlusUiSlots(slots = codexPlusUiSlotNames) {
-    for (const [node, item] of [...codexPlusUiSlotCleanups]) {
-      if (!node.isConnected || codexPlusRegistry.slots.get(item.id) !== item) codexPlusRunSlotCleanup(node);
+    for (const [node, { item, registry }] of [...codexPlusUiSlotCleanups]) {
+      if (!node.isConnected || registry.get(item.id) !== item) codexPlusRunSlotCleanup(node);
     }
     const items = codexPlusExtensionItems(codexPlusRegistry.slots);
     if (!items.length) {
@@ -748,23 +781,7 @@
           container.__codexPlusSlotInfo = infoKey;
           placeAfterPrevious(container);
           const result = runCodexPlusExtensionCallback(item.scriptKey, "slot.render", () => item.render({ container, slot, ...(info || {}) }));
-          if (result.ok && typeof result.value === "function") {
-            // 新注入可经旧节点撤销资源；包装器必须摘掉原闭包的记录，且重入只执行一次。
-            const release = result.value;
-            let cleaned = false;
-            const cleanup = () => {
-              if (cleaned) return;
-              cleaned = true;
-              codexPlusUiSlotCleanups.delete(container);
-              delete container.dataset.slotVersion;
-              delete container.__codexPlusSlotInfo;
-              if (container.__codexPlusSlotCleanup === cleanup) container.__codexPlusSlotCleanup = null;
-              release();
-            };
-            container.__codexPlusSlotCleanup = cleanup;
-            codexPlusUiSlotCleanups.set(container, item);
-            if (!container.isConnected || codexPlusRegistry.slots.get(item.id) !== item) codexPlusRunSlotCleanup(container);
-          }
+          if (result.ok) codexPlusTrackSlotCleanup(container, item, result.value, codexPlusRegistry.slots);
         }
       }
     }

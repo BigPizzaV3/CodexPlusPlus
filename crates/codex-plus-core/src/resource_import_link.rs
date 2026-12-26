@@ -8,7 +8,7 @@
 //! 链接到达时只落盘成待确认请求（`pending-resource-import.json`），绝不静默写入用户配置；
 //! 前端弹窗展示时读取内容与 SHA-256 指纹，用户确认或取消时带回指纹比对，避免被新链接悄悄覆盖。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
@@ -18,8 +18,8 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::mcp_config::{
-    McpKeyValue, McpServerForm, McpTransport, build_mcp_toml_body, parse_mcp_servers_json,
-    parse_mcp_toml_body,
+    MCP_EXTRA_FIELDS, McpKeyValue, McpServerForm, McpTransport, build_mcp_toml_body,
+    parse_mcp_servers_json, parse_mcp_toml_body,
 };
 
 pub const MCP_IMPORT_URL_V1: &str = "codexplusplus://v1/import/mcp";
@@ -67,6 +67,79 @@ pub struct McpImportItem {
     pub header_keys: Vec<String>,
     #[serde(default)]
     pub warnings: Vec<String>,
+}
+
+/// 只展示链接会用到的字段、环境变量名和请求头名，避免将原始表体交给弹窗。
+pub struct McpImportDetails {
+    pub enabled: bool,
+    pub env_keys: BTreeSet<String>,
+    pub header_keys: BTreeSet<String>,
+    pub advanced_keys: Vec<String>,
+    pub claude_skip_reason: Option<String>,
+}
+
+impl McpImportItem {
+    /// 兼容旧 pending 文件。以实际写入的 TOML 为准，不能信任预览摘要或链接自报的状态。
+    pub fn details(&self) -> anyhow::Result<McpImportDetails> {
+        let form = parse_mcp_toml_body(&self.toml_body)?;
+        let extra: toml::Table = form.extra_toml.parse().context("MCP 高级配置格式无效")?;
+        let mut env_keys = form
+            .env
+            .into_iter()
+            .map(|kv| kv.key)
+            .collect::<BTreeSet<_>>();
+        let mut header_keys = form
+            .http_headers
+            .into_iter()
+            .map(|kv| kv.key)
+            .collect::<BTreeSet<_>>();
+        if let Some(vars) = extra.get("env_vars").and_then(toml::Value::as_array) {
+            env_keys.extend(
+                vars.iter()
+                    .filter_map(toml::Value::as_str)
+                    .map(str::to_owned),
+            );
+        }
+        if let Some(headers) = extra
+            .get("env_http_headers")
+            .and_then(toml::Value::as_table)
+        {
+            header_keys.extend(headers.keys().cloned());
+            env_keys.extend(
+                headers
+                    .values()
+                    .filter_map(toml::Value::as_str)
+                    .map(str::to_owned),
+            );
+        }
+        if let Some(name) = extra
+            .get("bearer_token_env_var")
+            .and_then(toml::Value::as_str)
+        {
+            env_keys.insert(name.to_owned());
+        }
+        let mut fields = extra.keys().cloned().collect::<Vec<_>>();
+        if !form.cwd.is_empty() {
+            fields.push("cwd".into());
+        }
+        if !form.startup_timeout_sec.is_empty() {
+            fields.push("startup_timeout_sec".into());
+        }
+        let claude_skip_reason = if !form.enabled {
+            Some("Claude Code 不支持导入停用项，将跳过并保留本机配置。".into())
+        } else if !fields.is_empty() {
+            Some(format!("无法保留以下字段，将跳过：{}", fields.join("、")))
+        } else {
+            None
+        };
+        Ok(McpImportDetails {
+            enabled: form.enabled,
+            env_keys,
+            header_keys,
+            advanced_keys: fields,
+            claude_skip_reason,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +191,134 @@ pub enum ResourceImportRequest {
 pub struct PendingResourceImport {
     pub request: ResourceImportRequest,
     pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_progress: Option<McpImportProgress>,
+}
+
+/// 进度单独原子写入，只含目标和指纹。原请求的字节、指纹和旧版本格式保持稳定。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpImportProgress {
+    fingerprint: String,
+    pub targets: Vec<String>,
+    pub completed: Vec<String>,
+}
+
+impl McpImportProgress {
+    fn persist_at(&self, path: &Path) -> anyhow::Result<()> {
+        crate::settings::atomic_write_secret(
+            &path.with_extension("mcp-progress.json"),
+            &serde_json::to_vec(self)?,
+        )
+        .context("记录 MCP 导入进度失败")
+    }
+}
+
+fn pending_lock(path: &Path) -> anyhow::Result<std::fs::File> {
+    if let Some(parent) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    fs2::FileExt::lock_exclusive(&lock)?;
+    Ok(lock)
+}
+
+fn load_mcp_progress(path: &Path, fingerprint: &str) -> anyhow::Result<Option<McpImportProgress>> {
+    let bytes = match std::fs::read(path.with_extension("mcp-progress.json")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("读取 MCP 导入进度失败"),
+    };
+    let progress: McpImportProgress = serde_json::from_slice(&bytes).context("MCP 导入进度无效")?;
+    Ok((progress.fingerprint == fingerprint && !progress.completed.is_empty()).then_some(progress))
+}
+
+/// 确认、取消和新链接写入共用文件锁。任一目标失败时，释放锁但保留请求及已完成的目标。
+pub struct McpImportConfirmation {
+    _lock: std::fs::File,
+    path: PathBuf,
+    progress: McpImportProgress,
+    pub request: McpImportPayload,
+}
+
+impl McpImportConfirmation {
+    pub fn begin_at(path: &Path, fingerprint: &str, targets: &[String]) -> anyhow::Result<Self> {
+        let lock = pending_lock(path)?;
+        let pending = load_pending_resource_import_with_fingerprint_at(path)?
+            .ok_or(PendingResourceImportChanged)?;
+        if pending.fingerprint != fingerprint {
+            return Err(PendingResourceImportChanged.into());
+        }
+        let ResourceImportRequest::Mcp(request) = pending.request else {
+            return Err(PendingResourceImportChanged.into());
+        };
+        if targets.is_empty()
+            || targets.iter().enumerate().any(|(index, agent)| {
+                !VALID_MCP_AGENTS.contains(&agent.as_str()) || targets[..index].contains(agent)
+            })
+        {
+            bail!("请选择受支持的目标 Agent。");
+        }
+        let progress = pending.mcp_progress.unwrap_or_else(|| McpImportProgress {
+            fingerprint: pending.fingerprint,
+            targets: targets.to_vec(),
+            completed: Vec::new(),
+        });
+        if targets.len() != progress.targets.len()
+            || !progress.targets.iter().all(|agent| targets.contains(agent))
+        {
+            bail!("已有部分目标写入成功，请按原选择重试或取消本次导入。");
+        }
+        // 先确认能够记录进度。尚无成功目标时，预检失败后仍可重新选择目标。
+        if progress.completed.is_empty() {
+            progress.persist_at(path)?;
+        }
+        Ok(Self {
+            _lock: lock,
+            path: path.to_owned(),
+            progress,
+            request,
+        })
+    }
+
+    pub fn completed(&self, target: &str) -> bool {
+        self.progress.completed.iter().any(|agent| agent == target)
+    }
+
+    pub fn mark_completed(&mut self, target: &str) -> anyhow::Result<()> {
+        if !self.progress.targets.iter().any(|agent| agent == target) {
+            bail!("本次导入未选择该 Agent。");
+        }
+        if self.completed(target) {
+            return Ok(());
+        }
+        let mut progress = self.progress.clone();
+        progress.completed.push(target.into());
+        progress.persist_at(&self.path)?;
+        self.progress = progress;
+        Ok(())
+    }
+
+    pub fn finish(self) -> anyhow::Result<()> {
+        if self
+            .progress
+            .targets
+            .iter()
+            .any(|agent| !self.completed(agent))
+        {
+            bail!("仍有 MCP 目标尚未写入。");
+        }
+        let contents = std::fs::read(&self.path).context("读取待确认 MCP 导入失败")?;
+        if pending_fingerprint(&contents) != self.progress.fingerprint {
+            return Err(PendingResourceImportChanged.into());
+        }
+        clear_pending_resource_import_at(&self.path)
+    }
 }
 
 /// 确认时 pending 文件已被新链接覆盖。
@@ -210,7 +411,21 @@ pub fn save_pending_resource_import_at(
     request: &ResourceImportRequest,
 ) -> anyhow::Result<()> {
     let contents = serde_json::to_string_pretty(request)?;
-    crate::settings::atomic_write(path, format!("{contents}\n").as_bytes())
+    let _lock = pending_lock(path)?;
+    let progress = path.with_extension("mcp-progress.json");
+    if progress.try_exists()? {
+        if let Some(pending) = load_pending_resource_import_with_fingerprint_at(path)?
+            && pending.mcp_progress.is_some()
+        {
+            if pending.request == *request {
+                return Ok(());
+            }
+            bail!("上次 MCP 导入已部分完成，请先重试或取消，再打开新链接。");
+        }
+        // 清理先前已完成请求的进度，防止再次打开完全相同的链接时误跳过目标。
+        std::fs::remove_file(progress).context("清理上次 MCP 导入进度失败")?;
+    }
+    crate::settings::atomic_write_secret(path, format!("{contents}\n").as_bytes())
 }
 
 /// 从默认路径读取待确认资源导入及其指纹。
@@ -227,16 +442,22 @@ pub fn load_pending_resource_import_with_fingerprint_at(
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(error).with_context(|| {
-                format!("读取待确认资源导入失败：{}", path.to_string_lossy())
-            });
+            return Err(error)
+                .with_context(|| format!("读取待确认资源导入失败：{}", path.to_string_lossy()));
         }
     };
     let request: ResourceImportRequest =
         serde_json::from_slice(&contents).context("待确认资源导入内容无效")?;
+    let fingerprint = pending_fingerprint(&contents);
+    let mcp_progress = if matches!(request, ResourceImportRequest::Mcp(_)) {
+        load_mcp_progress(path, &fingerprint)?
+    } else {
+        None
+    };
     Ok(Some(PendingResourceImport {
         request,
-        fingerprint: pending_fingerprint(&contents),
+        fingerprint,
+        mcp_progress,
     }))
 }
 
@@ -255,6 +476,7 @@ pub fn dismiss_pending_resource_import_matching_at(
     path: &Path,
     fingerprint: Option<&str>,
 ) -> anyhow::Result<Option<PendingResourceImport>> {
+    let _lock = pending_lock(path)?;
     let Some(fingerprint) = fingerprint.map(str::trim).filter(|value| !value.is_empty()) else {
         clear_pending_resource_import_at(path)?;
         return Ok(None);
@@ -275,11 +497,15 @@ pub fn take_pending_resource_import_matching_at(
     path: &Path,
     fingerprint: &str,
 ) -> anyhow::Result<Option<ResourceImportRequest>> {
+    let _lock = pending_lock(path)?;
     let Some(pending) = load_pending_resource_import_with_fingerprint_at(path)? else {
         return Ok(None);
     };
     if pending.fingerprint != fingerprint.trim() {
         return Err(PendingResourceImportChanged.into());
+    }
+    if pending.mcp_progress.is_some() {
+        bail!("MCP 导入已部分完成，请重试或明确取消。");
     }
     clear_pending_resource_import_if_unchanged_at(path, &pending.fingerprint)?;
     Ok(Some(pending.request))
@@ -375,6 +601,36 @@ pub fn build_mcp_import_url(
         server.insert("enabled".to_string(), Value::Bool(false));
     }
 
+    // 工具限制、超时和逐工具配置必须在 v1 JSON 中无损往返。错误只列键名。
+    let extra: toml::Table = form.extra_toml.parse().context("MCP 高级配置格式无效")?;
+    let mut unsupported = Vec::new();
+    for (key, value) in &extra {
+        if !MCP_EXTRA_FIELDS.contains(&key.as_str()) {
+            unsupported.push(key.as_str());
+            continue;
+        }
+        let encoded = serde_json::to_value(value)?;
+        if toml::Value::try_from(&encoded).as_ref().ok() != Some(value) {
+            unsupported.push(key.as_str());
+            continue;
+        }
+        server.insert(key.clone(), encoded);
+    }
+    if !unsupported.is_empty() {
+        bail!(
+            "一键导入链接无法无损保留以下字段：{}。请改用复制配置。",
+            unsupported.join("、")
+        );
+    }
+    if !extra.is_empty()
+        && agents
+            .iter()
+            .any(|agent| agent.trim().eq_ignore_ascii_case("claude"))
+    {
+        let fields = extra.keys().cloned().collect::<Vec<_>>().join("、");
+        bail!("Claude Code 无法保留以下字段：{fields}。请改用复制配置。");
+    }
+
     let mut servers = Map::new();
     servers.insert(id, Value::Object(server));
     let mut root = Map::new();
@@ -387,13 +643,56 @@ pub fn build_mcp_import_url(
     let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&json_bytes);
     let mut url = format!("{MCP_IMPORT_URL_V1}?configB64={encoded}");
 
-    if agents.iter().any(|id| !VALID_MCP_AGENTS.contains(&id.trim().to_ascii_lowercase().as_str())) {
+    if agents
+        .iter()
+        .any(|id| !VALID_MCP_AGENTS.contains(&id.trim().to_ascii_lowercase().as_str()))
+    {
         bail!("一键导入暂不支持选中的 MCP Agent");
     }
     let filtered_agents = filter_agents(agents.iter().map(String::as_str), VALID_MCP_AGENTS);
     if !filtered_agents.is_empty() {
         url.push_str("&agents=");
         url.push_str(&filtered_agents.join(","));
+    }
+    // 按接收端的实际解析路径复验，连同表单已知但在另一种传输下会丢掉的字段一起检查。
+    let ResourceImportRequest::Mcp(parsed) = parse_resource_import_url(&url)? else {
+        bail!("生成的链接不是 MCP 导入链接");
+    };
+    let item = parsed.items.first().context("生成的链接缺少 MCP 配置")?;
+    let original: toml::Table = toml_body.parse().context("原始 MCP 配置格式无效")?;
+    let restored: toml::Table = item.toml_body.parse().context("生成的 MCP 配置格式无效")?;
+    let mut changed = Vec::new();
+    for (key, value) in &original {
+        let current = restored.get(key);
+        if current == Some(value) {
+            continue;
+        }
+        let equivalent = match key.as_str() {
+            "enabled" | "disabled" => {
+                let enabled = restored
+                    .get("enabled")
+                    .and_then(toml::Value::as_bool)
+                    .unwrap_or(true);
+                value.as_bool() == Some(if key == "enabled" { enabled } else { !enabled })
+            }
+            "startup_timeout_sec" => value.as_float().is_some_and(|seconds| {
+                current
+                    .and_then(toml::Value::as_integer)
+                    .is_some_and(|integer| integer as f64 == seconds)
+            }),
+            "args" => value.as_array().is_some_and(Vec::is_empty),
+            "env" | "http_headers" => value.as_table().is_some_and(toml::Table::is_empty),
+            _ => false,
+        };
+        if !equivalent {
+            changed.push(key.as_str());
+        }
+    }
+    if !changed.is_empty() {
+        bail!(
+            "一键导入链接无法无损保留以下字段：{}。请改用复制配置。",
+            changed.join("、")
+        );
     }
     Ok(url)
 }
@@ -468,6 +767,15 @@ pub fn build_prompt_import_url(
 
 fn parse_mcp_import(values: &BTreeMap<String, String>) -> anyhow::Result<McpImportPayload> {
     let target_agents = parse_mcp_agents(values.get("agents").map(String::as_str))?;
+    let flag = |key: &str| {
+        values
+            .get(key)
+            .map(|value| value.trim().parse::<bool>())
+            .transpose()
+            .with_context(|| format!("MCP 的 {key} 必须是布尔值"))
+    };
+    let flags = (flag("enabled")?, flag("disabled")?);
+    let enabled = flags.0 != Some(false) && flags.1 != Some(true);
 
     let raw_config_b64 = values
         .get("configB64")
@@ -509,7 +817,12 @@ fn parse_mcp_import(values: &BTreeMap<String, String>) -> anyhow::Result<McpImpo
                 &entry.id
             };
             let id = validate_mcp_id(raw_id)?;
-            let form = parse_mcp_toml_body(&entry.toml_body)?;
+            let body = if enabled {
+                entry.toml_body
+            } else {
+                crate::mcp_config::set_mcp_body_enabled(&entry.toml_body, false)?
+            };
+            let form = parse_mcp_toml_body(&body)?;
             if form.transport == McpTransport::Http {
                 validate_http_url(&form.url)?;
             }
@@ -531,7 +844,7 @@ fn parse_mcp_import(values: &BTreeMap<String, String>) -> anyhow::Result<McpImpo
                 matched
             };
 
-            items.push(mcp_item_from_form(id, entry.toml_body, &form, warnings));
+            items.push(mcp_item_from_form(id, body, &form, warnings));
         }
 
         // 将未归属到具体条目的告警（例如已跳过项）附加到首条，避免信息丢失。
@@ -574,7 +887,7 @@ fn parse_mcp_import(values: &BTreeMap<String, String>) -> anyhow::Result<McpImpo
         bail!("MCP 导入链接不能同时指定 url 和 command");
     }
 
-    let mut form = McpServerForm::default();
+    let mut form = McpServerForm { enabled, ..Default::default() };
     if let Some(url) = url_param {
         validate_http_url(url)?;
         form.transport = McpTransport::Http;
@@ -633,7 +946,7 @@ fn mcp_item_from_form(
     id: String,
     toml_body: String,
     form: &McpServerForm,
-    warnings: Vec<String>,
+    mut warnings: Vec<String>,
 ) -> McpImportItem {
     let transport = match form.transport {
         McpTransport::Stdio => "stdio".to_string(),
@@ -643,6 +956,9 @@ fn mcp_item_from_form(
     let url = (!form.url.trim().is_empty()).then(|| form.url.clone());
     let env_keys = form.env.iter().map(|kv| kv.key.clone()).collect();
     let header_keys = form.http_headers.iter().map(|kv| kv.key.clone()).collect();
+    if !form.enabled {
+        warnings.push("此服务器已标记为停用。Claude Code 将跳过此项并保留本机配置。".into());
+    }
 
     McpImportItem {
         id,
@@ -832,7 +1148,7 @@ fn parse_prompt_import(values: &BTreeMap<String, String>) -> anyhow::Result<Prom
 fn validate_http_url(value: &str) -> anyhow::Result<()> {
     let trimmed = value.trim();
     let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|_| anyhow::anyhow!("MCP URL 不是有效的网址：{trimmed}"))?;
+        .map_err(|_| anyhow::anyhow!("MCP URL 不是有效的网址"))?;
     match parsed.scheme() {
         "http" | "https" => {}
         other => bail!("MCP URL 只支持 http:// 或 https:// 地址，不支持 {other}://"),
@@ -1011,11 +1327,16 @@ fn pending_fingerprint(contents: &[u8]) -> String {
 
 fn clear_pending_resource_import_at(path: &Path) -> anyhow::Result<()> {
     match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error)
-            .with_context(|| format!("清理待确认资源导入失败：{}", path.to_string_lossy())),
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("清理待确认资源导入失败：{}", path.display()));
+        }
     }
+    // 请求删除后操作已完成，残留的进度在下一次发布请求前清理。
+    let _ = std::fs::remove_file(path.with_extension("mcp-progress.json"));
+    Ok(())
 }
 
 fn clear_pending_resource_import_if_unchanged_at(

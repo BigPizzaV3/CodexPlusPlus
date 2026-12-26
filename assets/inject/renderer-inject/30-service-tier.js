@@ -1716,6 +1716,7 @@
   }
 
   async function loadBackendSettingsState(timeoutMs = 0) {
+    if (typeof codexPlusBackendWrites !== "undefined" && codexPlusBackendWrites.size) return false;
     const seq = codexPlusBackendSettingsSeq;
     try {
       const settings = await (timeoutMs > 0

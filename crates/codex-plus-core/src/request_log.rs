@@ -1612,6 +1612,19 @@ pub(crate) fn converted_final_response_usage(
     })
 }
 
+/// 服务等级以实际答复为准，部分上游把等级放在 usage 里。
+pub(crate) fn response_service_tier(value: &Value) -> Option<&str> {
+    [
+        value.get("service_tier"),
+        value.pointer("/usage/service_tier"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .map(str::trim)
+    .find(|tier| !tier.is_empty())
+}
+
 /// 从非流式 Responses JSON（或 `response.completed` 的 data）里提取 usage 与实际 service_tier（#3065）。
 pub fn usage_from_response_json(value: &Value) -> Option<RequestUsage> {
     let response_obj = value.get("response");
@@ -1619,17 +1632,33 @@ pub fn usage_from_response_json(value: &Value) -> Option<RequestUsage> {
         .and_then(|response| response.get("usage"))
         .or_else(|| value.get("usage"))?;
     let mut parsed = usage_from_responses_usage(usage)?;
-    let tier = response_obj
-        .and_then(|response| response.get("service_tier"))
-        .or_else(|| value.get("service_tier"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    parsed.service_tier = response_obj
+        .and_then(response_service_tier)
+        .or_else(|| response_service_tier(value))
         .map(str::to_string);
-    if tier.is_some() {
-        parsed.service_tier = tier;
-    }
     Some(parsed)
+}
+
+/// Anthropic 的缓存写入总量与分时明细是同一批 token。兼容原始和桥接后摊平的两种字段。
+pub(crate) fn cache_creation_tokens(usage: &Value) -> Option<u64> {
+    let total = usage
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64);
+    if total.is_some_and(|tokens| tokens > 0) {
+        return total;
+    }
+    let short = usage
+        .get("cache_creation_5m_input_tokens")
+        .or_else(|| usage.pointer("/cache_creation/ephemeral_5m_input_tokens"))
+        .and_then(Value::as_u64);
+    let long = usage
+        .get("cache_creation_1h_input_tokens")
+        .or_else(|| usage.pointer("/cache_creation/ephemeral_1h_input_tokens"))
+        .and_then(Value::as_u64);
+    if short.is_none() && long.is_none() {
+        return total;
+    }
+    Some(short.unwrap_or(0).saturating_add(long.unwrap_or(0)))
 }
 
 /// Responses / Anthropic 形状的 usage 对象（input_tokens / output_tokens）。
@@ -1642,9 +1671,7 @@ fn usage_from_responses_usage(usage: &Value) -> Option<RequestUsage> {
     let cache_read = usage
         .get("cache_read_input_tokens")
         .and_then(Value::as_u64);
-    let cache_creation = usage
-        .get("cache_creation_input_tokens")
-        .and_then(Value::as_u64);
+    let cache_creation = cache_creation_tokens(usage);
     let total_input_tokens = input_tokens
         .checked_add(cache_read.unwrap_or(0))?
         .checked_add(cache_creation.unwrap_or(0))?;
@@ -1678,14 +1705,7 @@ pub(crate) fn usage_from_body_json(value: &Value) -> Option<RequestUsage> {
         return Some(usage);
     }
     let mut parsed = usage_from_usage_value(value.get("usage")?)?;
-    if parsed.service_tier.is_none() {
-        parsed.service_tier = value
-            .get("service_tier")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-    }
+    parsed.service_tier = response_service_tier(value).map(str::to_string);
     Some(parsed)
 }
 

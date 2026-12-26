@@ -6233,3 +6233,106 @@ describe("Codex 侧注入设置项英文词表覆盖（#3335）", () => {
     assert.deepEqual(missing, [], `以下 enhancement-settings.json 条目缺少英文文案：\n${missing.join("\n")}`);
   });
 });
+
+describe("local session recovery and archived export", () => {
+  async function fragmentRuntime(file: string, names: string[], context: Record<string, unknown>) {
+    const source = await readFile(new URL("../../../assets/inject/renderer-inject/" + file, import.meta.url), "utf8");
+    const parsed = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
+    const declarations = parsed.statements.filter((node) =>
+      ts.isFunctionDeclaration(node) && node.name && names.includes(node.name.text));
+    assert.equal(declarations.length, names.length);
+    const body = declarations.map((node) => node.getText(parsed)).join("\n");
+    return new Function(...Object.keys(context), body + "\nreturn { " + names.join(", ") + " };")(...Object.values(context));
+  }
+
+  it("keeps the undo action usable after a partial delete and a failed restore", async () => {
+    const elements: any[] = [];
+    const requests: string[] = [];
+    const reference = { session_id: "local:x", title: "Fixture", host_id: "local" };
+    const responses = [
+      { status: "partial", session_id: "x", undo_token: "one" },
+      { status: "failed" },
+      null,
+      { status: "undone" },
+    ];
+    const runtime = await fragmentRuntime("80-session-share.js", [
+      "openDeleteConfirmForRow", "sessionDeleteSkipsConfirm", "showToast",
+    ], {
+      document: {
+        body: { appendChild() {} }, querySelectorAll: () => [],
+        createElement: (tag: string) => {
+          const node = {
+            tag, dataset: {}, removed: false, setAttribute() {}, appendChild() {},
+            addEventListener(event: string, handler: () => void) { Object.assign(this, { [event]: handler }); },
+            remove() { this.removed = true; },
+          };
+          elements.push(node);
+          return node;
+        },
+      },
+      postJson: async (path: string, args: { undo_token?: string }) => {
+        requests.push(path);
+        if (path === "/undo") assert.equal(args.undo_token, "one");
+        return responses.shift();
+      },
+      window: { location: { href: "fixture" } }, codexPlusSettings: () => ({ sessionDeleteSkipConfirm: true }),
+      releaseDeleteFocus() {}, sameDeletedSessionRef: () => true, isCurrentSessionRow: () => false,
+      sessionRefFromRow: () => reference, codexPlusToastLimit: 3, codexPlusToastIcons: {},
+      layoutCodexPlusToasts() {}, setTimeout() {}, clearTimeout() {}, codexPlusToastLifetimeMs: 10,
+      refreshRecentConversationsForHost: async () => true,
+    });
+    await runtime.openDeleteConfirmForRow({ isConnected: true }, {}, reference, { preventDefault() {}, stopPropagation() {} });
+    const undo = elements.find((node) => node.tag === "button" && node.textContent === "撤销");
+    assert.ok(undo);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const pending = undo.click();
+      assert.equal(undo.disabled, true);
+      await undo.click();
+      await pending;
+      assert.equal(undo.disabled, false);
+      assert.equal(undo.removed, false);
+    }
+    await undo.click();
+    assert.equal(undo.removed, true);
+    assert.deepEqual(requests, ["/delete", "/undo", "/undo", "/undo"]);
+  });
+
+  it("uses explicit archived IDs and refuses similar titles or stale rows", async () => {
+    const requests: string[] = [];
+    let host: string | null = null;
+    let title = "Build";
+    const row = {
+      isConnected: true,
+      getAttribute: (name: string) => name === "data-app-action-sidebar-thread-host-id" ? host : null,
+      querySelector: () => ({ textContent: title, getAttribute: () => null }),
+      querySelectorAll: () => [] as unknown[],
+    };
+    const runtime = await fragmentRuntime("90-action-groups.js", [
+      "reactArchivedThreadFromNode", "archivedThreadFromRow", "archivedRefFromRow", "resolveArchivedThread",
+    ], {
+      sessionRefFromRow: () => ({ session_id: "", title: "Build UI Unarchive" }),
+      postJson: async (_: string, payload: { title: string }) => {
+        requests.push(payload.title);
+        return { session_id: "from-title", title: "Build UI" };
+      },
+    });
+    assert.equal((await runtime.resolveArchivedThread(row)).session_id, "");
+    title = "Build UI";
+    const pending = runtime.resolveArchivedThread(row);
+    title = "Another";
+    assert.equal((await pending).session_id, "");
+    host = "ssh";
+    assert.equal((await runtime.resolveArchivedThread(row)).session_id, "");
+    Object.assign(row, { __reactFiber$fixture: { memoizedProps: { archivedThread: { sessionId: "native", hostId: "ssh", title } } } });
+    assert.deepEqual(await runtime.resolveArchivedThread(row), { session_id: "native", host_id: "ssh", title });
+    Object.assign(row, { __reactFiber$fixture: { memoizedProps: { archivedThread: { id: "other", sessionId: "native", hostId: "ssh", title } } } });
+    assert.equal((await runtime.resolveArchivedThread(row)).session_id, "");
+    host = null;
+    title = "Build UI";
+    Object.assign(row, { __reactFiber$fixture: { memoizedProps: { archivedThread: { hostId: "ssh", title } } } });
+    assert.deepEqual(await runtime.resolveArchivedThread(row), { session_id: "", host_id: "ssh", title });
+    host = "local";
+    assert.equal((await runtime.resolveArchivedThread(row)).session_id, "");
+    assert.deepEqual(requests, ["Build", "Build UI"]);
+  });
+});

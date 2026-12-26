@@ -12,7 +12,7 @@
 //!
 //! 关掉时按存档还原，只改回动过的键，期间的其它改动保留。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use serde_json::{Value, json};
@@ -23,6 +23,161 @@ use crate::gateway::restore::{self, FileStash};
 
 const CONFIG_STASH: &str = "chatgpt-compat-config.json";
 const AUTH_STASH: &str = "chatgpt-compat-auth.json";
+const PROVIDER_STASH: &str = "chatgpt-compat-provider.json";
+const LOGIN_STASHES: [&str; 3] = [PROVIDER_STASH, CONFIG_STASH, AUTH_STASH];
+
+/// 旧版存档只有 before/changed 或 provider/original。保留这些字段，给每一份加上原目录，
+/// 即使上次关闭只剩下其中一份，也能独立核验归属。
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LoginStash<T> {
+    codex_home: Option<PathBuf>,
+    #[serde(flatten)]
+    data: T,
+}
+
+fn save_login_stash(home: &Path, name: &str, data: &impl serde::Serialize) -> anyhow::Result<()> {
+    restore::save_stash(
+        &stash_path(name),
+        &LoginStash {
+            codex_home: Some(home.canonicalize()?),
+            data,
+        },
+    )
+}
+
+fn load_login_stash<T: serde::de::DeserializeOwned>(
+    home: &Path,
+    name: &'static str,
+    legacy: &mut Vec<&'static str>,
+) -> anyhow::Result<Option<T>> {
+    let Some(text) = restore::read_optional(&stash_path(name))? else {
+        return Ok(None);
+    };
+    let corrupt = || anyhow::anyhow!("本地登录存档 {name} 损坏，已保留存档，请检查后重试。");
+    let value: Value = serde_json::from_str(&text).map_err(|_| corrupt())?;
+    let required = if name == PROVIDER_STASH {
+        ["provider", "original"]
+    } else {
+        ["before", "changed"]
+    };
+    if required.iter().any(|field| value.get(field).is_none())
+        || value.get("codexHome").is_some_and(Value::is_null)
+    {
+        return Err(corrupt());
+    }
+    let stash: LoginStash<T> = serde_json::from_value(value).map_err(|_| corrupt())?;
+    if let Some(owner) = stash.codex_home {
+        anyhow::ensure!(
+            owner == home.canonicalize()?,
+            "本地登录存档属于其他 CODEX_HOME，请切回原目录后关闭本地登录。"
+        );
+    } else {
+        legacy.push(name);
+    }
+    Ok(Some(stash.data))
+}
+
+struct LoginBackups {
+    config: Option<FileStash>,
+    auth: Option<FileStash>,
+    provider: Option<ProviderDeclaration>,
+}
+
+impl LoginBackups {
+    fn load(home: &Path, bind_legacy: bool) -> anyhow::Result<Self> {
+        let mut legacy = Vec::new();
+        let backups = Self {
+            config: load_login_stash(home, CONFIG_STASH, &mut legacy)?,
+            auth: load_login_stash(home, AUTH_STASH, &mut legacy)?,
+            provider: load_login_stash(home, PROVIDER_STASH, &mut legacy)?,
+        };
+        if let Some(config) = &backups.config {
+            restore::toml_value(config.before.as_deref())?;
+            anyhow::ensure!(
+                config.changed.len() == 1
+                    && config.changed[0].path == ["chatgpt_base_url"]
+                    && config.changed[0].written.as_ref().is_some_and(Value::is_string),
+                "本地登录配置存档缺少后端地址变更记录。"
+            );
+        }
+        if let Some(auth) = &backups.auth {
+            anyhow::ensure!(
+                restore::json_value(auth.before.as_deref())?.is_object()
+                    && (recorded_token(auth, "account_id") == Some(ACCOUNT_ID)
+                        || ["id_token", "access_token"].iter().any(|field| {
+                            recorded_token(auth, field).and_then(jwt_account_id).as_deref()
+                                == Some(ACCOUNT_ID)
+                        }))
+                    && auth.changed.iter().all(|key| match key.path.as_slice() {
+                        [name] => matches!(
+                            name.as_str(),
+                            "auth_mode" | "last_refresh" | "tokens" | "OPENAI_API_KEY"
+                        ),
+                        [name, _] => name == "tokens",
+                        _ => false,
+                    }),
+                "本地登录认证存档损坏，已保留存档。"
+            );
+        }
+        if let Some(provider) = &backups.provider {
+            anyhow::ensure!(
+                !provider.provider.trim().is_empty(),
+                "本地登录供应商存档损坏，已保留存档。"
+            );
+        }
+        if !legacy.is_empty() {
+            // 所有存档都通过格式与归属检查后才能升级旧档。查询状态只读，不能认领存档。
+            let live = restore::read_optional(&home.join("auth.json"))?;
+            let current = restore::json_value(live.as_deref())?;
+            anyhow::ensure!(
+                current.get("tokens").is_some_and(Value::is_object)
+                    && login_is_local(&current)
+                    && backups
+                        .auth
+                        .as_ref()
+                        .is_some_and(|auth| legacy_token_matches(auth, &current)),
+                "无法确认旧版本地登录存档所属的 CODEX_HOME，已保留存档，请切回原目录后重试。"
+            );
+            if bind_legacy {
+                if let Some(config) = &backups.config
+                    && legacy.contains(&CONFIG_STASH)
+                {
+                    save_login_stash(home, CONFIG_STASH, config)?;
+                }
+                if let Some(auth) = &backups.auth
+                    && legacy.contains(&AUTH_STASH)
+                {
+                    save_login_stash(home, AUTH_STASH, auth)?;
+                }
+                if let Some(provider) = &backups.provider
+                    && legacy.contains(&PROVIDER_STASH)
+                {
+                    save_login_stash(home, PROVIDER_STASH, provider)?;
+                }
+            }
+        }
+        Ok(backups)
+    }
+}
+
+fn recorded_token<'a>(stash: &'a FileStash, field: &str) -> Option<&'a str> {
+    stash.changed.iter().find_map(|key| {
+        let written = key.written.as_ref()?;
+        match key.path.as_slice() {
+            [name] if name == "tokens" => written.get(field)?.as_str(),
+            [name, child] if name == "tokens" && child == field => written.as_str(),
+            _ => None,
+        }
+    })
+}
+
+fn legacy_token_matches(stash: &FileStash, current: &Value) -> bool {
+    ["id_token", "access_token"].iter().any(|field| {
+        recorded_token(stash, field)
+            .is_some_and(|token| !token.is_empty() && current["tokens"][*field].as_str() == Some(token))
+    })
+}
 
 /// 虚拟账号怎么登录。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,13 +207,31 @@ pub fn enabled() -> bool {
 
 /// 假登录是否写在用户的文件里（以存档是否存在为准）。
 pub fn written() -> bool {
-    stash_path(CONFIG_STASH).exists()
+    LOGIN_STASHES
+        .iter()
+        .any(|name| stash_path(name).try_exists().unwrap_or(true))
+}
+
+pub(crate) fn written_for(home: &Path) -> bool {
+    if !written() {
+        return false;
+    }
+    let Ok(_guard) = crate::relay_config::native_auth_write_guard(&stash_path("")) else {
+        return false;
+    };
+    LoginBackups::load(home, false).is_ok_and(|storage| storage.config.is_some() && storage.auth.is_some())
+}
+
+pub(crate) fn enabled_for(home: &Path) -> bool {
+    crate::codex_login_proxy::active_for(home) || written_for(home)
 }
 
 /// 假登录归文件管时，别处写 `config.toml` / `auth.json` 不能把它当成「不登录」清掉；
 /// 内存登录不在文件里，文件就按「不登录」来写。
 pub(crate) fn owns_files(settings: &crate::settings::BackendSettings) -> bool {
-    settings.chatgpt_compat_enabled && (written() || !crate::codex_login_proxy::supported())
+    settings.chatgpt_compat_enabled
+        && (written_for(&crate::codex_home::default_codex_home_dir())
+            || (!written() && !crate::codex_login_proxy::supported()))
 }
 
 /// Codex 已经退出、马上要重新启动时调：把老办法写进文件的假登录清掉，改成内存登录。返回是否迁移了。
@@ -99,9 +272,15 @@ pub fn prefer_work_home(home: &Path) -> anyhow::Result<()> {
 /// 已经开着时也会补写：切换供应商会去掉 `chatgpt_base_url`、改写 `auth.json`，
 /// 补写只动缺了的键，存档里接入前的原文保持不变。
 pub fn enable(home: &Path) -> anyhow::Result<()> {
-    let _guard = crate::official_login::native_auth_write_guard(home)?;
-    let outcome = write_config(home)?;
-    write_auth(home)?;
+    let _guard = crate::relay_config::reentrant_official_native_auth_write_guard(home)?;
+    let _home_guard = crate::relay_config::native_auth_write_guard(home)?;
+    let _stash_guard = crate::relay_config::native_auth_write_guard(&stash_path(""))?;
+    let backups = LoginBackups::load(home, true)?;
+    let live_auth = restore::read_optional(&home.join("auth.json"))?;
+    let auth_value = restore::json_value(live_auth.as_deref())?;
+    anyhow::ensure!(auth_value.is_object(), "auth.json 必须是 JSON 对象。");
+    let outcome = write_config(home, backups.config, backups.provider.as_ref())?;
+    write_auth(home, backups.auth, live_auth, auth_value)?;
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "chatgpt_compat.enabled",
         json!({
@@ -125,10 +304,75 @@ pub fn disable(home: &Path) -> anyhow::Result<()> {
 }
 
 fn restore_written(home: &Path) -> anyhow::Result<()> {
-    let _guard = crate::official_login::native_auth_write_guard(home)?;
-    restore_provider_declaration(home)?;
-    restore_file(home, "config.toml", CONFIG_STASH, true)?;
-    restore_file(home, "auth.json", AUTH_STASH, false)?;
+    let _guard = crate::relay_config::reentrant_official_native_auth_write_guard(home)?;
+    let _home_guard = crate::relay_config::native_auth_write_guard(home)?;
+    let _stash_guard = crate::relay_config::native_auth_write_guard(&stash_path(""))?;
+    let backups = LoginBackups::load(home, true)?;
+    // 先校验两份文件和全部存档，失败可重试。全部写回成功后才清理存档。
+    let config_path = home.join("config.toml");
+    let auth_path = home.join("auth.json");
+    let live_config = if backups.provider.is_some() || backups.config.is_some() {
+        restore::read_optional(&config_path)?
+    } else {
+        None
+    };
+    let live_auth = restore::read_optional(&auth_path)?;
+    let mut config = live_config.clone();
+    if let Some(provider) = backups.provider {
+        restore_provider_declaration(&mut config, &provider)?;
+    }
+    if let Some(stash) = backups.config {
+        let current = restore::toml_value(config.as_deref())?;
+        let managed = &stash.changed[0];
+        if current.get("chatgpt_base_url").is_none()
+            || current.get("chatgpt_base_url") == managed.written.as_ref()
+        {
+            config = restore::restore_toml(stash.before.as_deref(), config.as_deref(), &stash.paths())?;
+        }
+    }
+    let auth = if let Some(stash) = backups.auth {
+        if live_auth.is_none() {
+            // 文件整体丢失时，未被虚拟登录改动的 API Key 和其他字段也只能从原文恢复。
+            stash.before
+        } else {
+            let current = restore::json_value(live_auth.as_deref())?;
+            anyhow::ensure!(
+                current.is_object(),
+                "auth.json 必须是 JSON 对象，已保留本地登录存档。"
+            );
+            let local = login_is_local(&current);
+            restore::restore_json(
+                stash.before.as_deref(),
+                live_auth.as_deref(),
+                &auth_keys_to_restore(&stash.changed),
+                |key, _, now| keep_auth_key(key, local, now),
+            )?
+        }
+    } else {
+        let current = restore::json_value(live_auth.as_deref())?;
+        anyhow::ensure!(
+            !current.get("tokens").is_some_and(Value::is_object) || !login_is_local(&current),
+            "本地登录认证存档缺失，已保留现有文件和其余存档。"
+        );
+        live_auth.clone()
+    };
+    for (path, live, restored) in [(&config_path, live_config, config), (&auth_path, live_auth, auth)] {
+        if restored != live {
+            anyhow::ensure!(
+                restore::read_optional(path)? == live,
+                "{} 已被其他程序修改，已保留本地登录存档，请重试。",
+                path.display()
+            );
+            restore::write_or_remove(path, restored.as_deref())?;
+        }
+    }
+    for name in LOGIN_STASHES {
+        if let Err(error) = std::fs::remove_file(stash_path(name))
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error).with_context(|| format!("清理本地登录存档 {name} 失败，请重试"));
+        }
+    }
     let _ = crate::diagnostic_log::append_diagnostic_log("chatgpt_compat.disabled", json!({}));
     Ok(())
 }
@@ -319,8 +563,13 @@ pub(crate) fn auth_has_local_login(auth_contents: &str) -> bool {
 /// 写入默认 `codex_home/config.toml` 前的虚拟账号投影（#3807）：
 /// 虚拟账号已激活且目标配置支持虚拟账号时，在落盘前一次性叠加上 `chatgpt_base_url` 与
 /// `requires_openai_auth = true`，避免网关刷新或直连切换先写出无虚拟账号的中间态触发 Codex 刷新掉登录。
-pub(crate) fn project_config_contents(config_contents: &str) -> anyhow::Result<String> {
+pub(crate) fn project_config_contents(home: &Path, config_contents: &str) -> anyhow::Result<String> {
     if !written() || !config_supports_local_login(config_contents) {
+        return Ok(config_contents.to_string());
+    }
+    let _stash_guard = crate::relay_config::native_auth_write_guard(&stash_path(""))?;
+    let backups = LoginBackups::load(home, true)?;
+    if backups.config.is_none() || backups.auth.is_none() {
         return Ok(config_contents.to_string());
     }
     let Ok(mut doc) = config_contents.parse::<DocumentMut>() else {
@@ -328,10 +577,7 @@ pub(crate) fn project_config_contents(config_contents: &str) -> anyhow::Result<S
     };
     doc["chatgpt_base_url"] = toml_edit::value(backend_url());
     if let Some((provider, original)) = provider_needing_login_declaration(&doc) {
-        save_provider_declaration(&ProviderDeclaration {
-            provider: provider.clone(),
-            original,
-        })?;
+        save_provider_declaration(home, backups.provider.as_ref(), &provider, original)?;
         doc["model_providers"][provider.as_str()]["requires_openai_auth"] = toml_edit::value(true);
     }
     let mut rendered = doc.to_string();
@@ -393,18 +639,18 @@ impl WriteConfigOutcome {
     }
 }
 
-fn write_config(home: &Path) -> anyhow::Result<WriteConfigOutcome> {
+fn write_config(
+    home: &Path,
+    existing: Option<FileStash>,
+    declaration: Option<&ProviderDeclaration>,
+) -> anyhow::Result<WriteConfigOutcome> {
     let path = home.join("config.toml");
     let live = restore::read_optional(&path)?;
-    let mut doc = live
-        .as_deref()
-        .unwrap_or("")
-        .parse::<DocumentMut>()
-        .unwrap_or_else(|_| DocumentMut::new());
+    let mut doc = restore::parse_toml("config.toml", live.as_deref().unwrap_or(""))?;
     let base_url_written =
         doc.get("chatgpt_base_url").and_then(|item| item.as_str()) == Some(backend_url().as_str());
     let stash_file = stash_path(CONFIG_STASH);
-    let stash_exists = stash_file.exists();
+    let stash_exists = existing.is_some();
     let declare = provider_needing_login_declaration(&doc);
     if base_url_written && stash_exists && declare.is_none() {
         return Ok(WriteConfigOutcome::from_doc(&doc, true));
@@ -421,28 +667,25 @@ fn write_config(home: &Path) -> anyhow::Result<WriteConfigOutcome> {
         };
         doc["chatgpt_base_url"] = toml_edit::value(backend_url());
         let after = doc.to_string();
-        let mut stash = restore::load_stash::<FileStash>(&stash_file)
-            .unwrap_or_else(|| FileStash::new(stash_before.clone()));
+        let mut stash = existing.unwrap_or_else(|| FileStash::new(stash_before.clone()));
         stash.record_write(
             &restore::toml_value(stash_before.as_deref())?,
             &restore::toml_value(Some(&after))?,
         );
         // 先存档再写文件：写到一半退出时，还原仍知道接入前的原文。
-        restore::save_stash(&stash_file, &stash)?;
+        save_login_stash(home, CONFIG_STASH, &stash)?;
     }
     let need_write = !base_url_written || declare.is_some();
     if let Some((provider, original)) = declare {
         // 供应商声明要 OpenAI 登录：不另外存进两层存档（那会按 `model_providers.<id>` 整张表还原，
         // 把这期间网关改过的地址、token 一起退回去），原值单独记，关掉时只还原这一个键。
-        save_provider_declaration(&ProviderDeclaration {
-            provider: provider.clone(),
-            original,
-        })?;
+        save_provider_declaration(home, declaration, &provider, original)?;
         doc["model_providers"][provider.as_str()]["requires_openai_auth"] = toml_edit::value(true);
     }
     if need_write {
         let after = doc.to_string();
-        crate::settings::atomic_write(&path, after.as_bytes())
+        anyhow::ensure!(restore::read_optional(&path)? == live, "config.toml 已被其他程序修改，请重试。");
+        crate::settings::atomic_write_secret(&path, after.as_bytes())
             .with_context(|| format!("写 {} 失败", path.display()))?;
     }
     Ok(WriteConfigOutcome::from_doc(&doc, stash_file.exists()))
@@ -470,8 +713,6 @@ fn provider_needing_login_declaration(doc: &DocumentMut) -> Option<(String, Opti
     (has_own_key && current != Some(true)).then_some((provider, current))
 }
 
-const PROVIDER_STASH: &str = "chatgpt-compat-provider.json";
-
 /// 打开本地账号时改过的供应商声明：哪家供应商、`requires_openai_auth` 原来的值（没写过为 None）。
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct ProviderDeclaration {
@@ -479,28 +720,34 @@ struct ProviderDeclaration {
     original: Option<bool>,
 }
 
-fn save_provider_declaration(declaration: &ProviderDeclaration) -> anyhow::Result<()> {
-    let path = stash_path(PROVIDER_STASH);
+fn save_provider_declaration(
+    home: &Path,
+    known: Option<&ProviderDeclaration>,
+    provider: &str,
+    original: Option<bool>,
+) -> anyhow::Result<()> {
     // 同一家供应商已经记过原值：保留最早那份（中途被网关改回 false 再补写时，原值仍是接入前的）。
-    if let Some(known) = restore::load_stash::<ProviderDeclaration>(&path)
-        && known.provider == declaration.provider
-    {
+    if known.is_some_and(|known| known.provider == provider) {
         return Ok(());
     }
-    restore::save_stash(&path, declaration)
+    save_login_stash(
+        home,
+        PROVIDER_STASH,
+        &ProviderDeclaration {
+            provider: provider.to_string(),
+            original,
+        },
+    )
 }
 
 /// 关掉本地账号时还原供应商声明：还是那家供应商、值还是我们写的 true 时才改回原值；
 /// 这期间换了供应商或被别处改过就不动。
-fn restore_provider_declaration(home: &Path) -> anyhow::Result<()> {
-    let stash_file = stash_path(PROVIDER_STASH);
-    let Some(declaration) = restore::load_stash::<ProviderDeclaration>(&stash_file) else {
-        return Ok(());
-    };
-    let path = home.join("config.toml");
-    if let Some(live) = restore::read_optional(&path)?
-        && let Ok(mut doc) = live.parse::<DocumentMut>()
-    {
+fn restore_provider_declaration(
+    config: &mut Option<String>,
+    declaration: &ProviderDeclaration,
+) -> anyhow::Result<()> {
+    if let Some(live) = config {
+        let mut doc = restore::parse_toml("config.toml", live)?;
         let still_ours = doc.get("model_provider").and_then(toml_edit::Item::as_str)
             == Some(declaration.provider.as_str())
             && doc
@@ -519,19 +766,25 @@ fn restore_provider_declaration(home: &Path) -> anyhow::Result<()> {
                     }
                 }
             }
-            crate::settings::atomic_write(&path, doc.to_string().as_bytes())
-                .with_context(|| format!("写 {} 失败", path.display()))?;
+            *live = doc.to_string();
         }
     }
-    restore::remove_stash(&stash_file);
     Ok(())
 }
 
-fn write_auth(home: &Path) -> anyhow::Result<()> {
+fn write_auth(
+    home: &Path,
+    existing: Option<FileStash>,
+    live: Option<String>,
+    live_value: Value,
+) -> anyhow::Result<()> {
     let path = home.join("auth.json");
-    let live = restore::read_optional(&path)?;
-    let live_value = json_or_empty(live.as_deref());
-    if live_value.pointer("/tokens/account_id").and_then(Value::as_str) == Some(ACCOUNT_ID)
+    anyhow::ensure!(
+        restore::read_optional(&path)? == live,
+        "auth.json 已被其他程序修改，请重试。"
+    );
+    if existing.is_some()
+        && live_value.pointer("/tokens/account_id").and_then(Value::as_str) == Some(ACCOUNT_ID)
         && live_value.get("auth_mode").and_then(Value::as_str) == Some("chatgpt")
         && live_value
             .pointer("/tokens/id_token")
@@ -541,59 +794,43 @@ fn write_auth(home: &Path) -> anyhow::Result<()> {
         return Ok(());
     }
     let after = chatgpt_compat::fake_auth_json(live.as_deref());
-    let stash_file = stash_path(AUTH_STASH);
-    let mut stash = restore::load_stash::<FileStash>(&stash_file)
-        .unwrap_or_else(|| FileStash::new(live.clone()));
-    stash.record_write(&live_value, &json_or_empty(Some(&after)));
-    restore::save_stash(&stash_file, &stash)?;
-    crate::settings::atomic_write(&path, after.as_bytes())
-        .with_context(|| format!("写 {} 失败", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    // 旧登录存档丢失时，虚拟身份本身不能当成待恢复的真实登录。
+    let mut before = live_value;
+    let mut original = live.clone();
+    if existing.is_none() && before.get("tokens").is_some_and(Value::is_object) && login_is_local(&before) {
+        if let Some(object) = before.as_object_mut() {
+            for name in ["tokens", "auth_mode", "last_refresh"] {
+                object.remove(name);
+            }
+        }
+        original = Some(serde_json::to_string_pretty(&before)?);
     }
-    Ok(())
-}
-
-fn restore_file(home: &Path, name: &str, stash_name: &str, toml: bool) -> anyhow::Result<()> {
-    let stash_file = stash_path(stash_name);
-    let Some(stash) = restore::load_stash::<FileStash>(&stash_file) else {
-        return Ok(());
-    };
-    let path = home.join(name);
-    let live = restore::read_optional(&path)?;
-    let restored = if toml {
-        restore::restore_toml(stash.before.as_deref(), live.as_deref(), &stash.paths())?
-    } else {
-        restore::restore_json(
-            stash.before.as_deref(),
-            live.as_deref(),
-            &auth_keys_to_restore(&stash.changed),
-            keep_auth_key,
-        )?
-    };
-    restore::write_or_remove(&path, restored.as_deref())?;
-    restore::remove_stash(&stash_file);
+    let mut stash = existing.unwrap_or_else(|| FileStash::new(original));
+    stash.record_write(&before, &restore::json_value(Some(&after))?);
+    save_login_stash(home, AUTH_STASH, &stash)?;
+    anyhow::ensure!(
+        restore::read_optional(&path)? == live,
+        "auth.json 已被其他程序修改，请重试。"
+    );
+    crate::settings::atomic_write_secret(&path, after.as_bytes())
+        .with_context(|| format!("写 {} 失败", path.display()))?;
     Ok(())
 }
 
 /// 登录相关的键按顶层整体还原：存档按两层记了 `tokens.access_token` 这样的子键，
 /// 而 Codex 刷新 token 时会整块改写 `tokens`，逐个子键还原会留下半个登录。
 fn auth_keys_to_restore(changed: &[restore::ChangedKey]) -> Vec<restore::ChangedKey> {
-    let mut out: Vec<restore::ChangedKey> = Vec::new();
-    for key in changed {
-        let key = match key.path.first().map(String::as_str) {
-            Some(top @ ("tokens" | "last_refresh" | "auth_mode")) => restore::ChangedKey {
-                path: vec![top.to_string()],
-                written: None,
-            },
-            _ => key.clone(),
-        };
-        if !out.iter().any(|known| known.path == key.path) {
-            out.push(key);
-        }
-    }
+    let keys = ["tokens", "last_refresh", "auth_mode"];
+    let mut out = changed
+        .iter()
+        .filter(|key| !key.path.first().is_some_and(|name| keys.contains(&name.as_str())))
+        .cloned()
+        .collect::<Vec<_>>();
+    // Codex 刷新时也可能改写接入时碰巧相同的 auth_mode 等字段。
+    out.extend(keys.map(|name| restore::ChangedKey {
+        path: vec![name.to_string()],
+        written: None,
+    }));
     out
 }
 
@@ -602,9 +839,9 @@ fn auth_keys_to_restore(changed: &[restore::ChangedKey]) -> Vec<restore::Changed
 /// 登录相关的键（`tokens` / `last_refresh` / `auth_mode`）看当前登录是不是还是本地假账号：
 /// 开着期间 Codex 会自己刷新 token、改写这几项，不能当成用户改的；只有换成了真实登录才保留。
 /// 其它键（如 API Key）开着期间被改过就保留。
-fn keep_auth_key(key: &restore::ChangedKey, _before: &Value, current: &Value) -> bool {
+fn keep_auth_key(key: &restore::ChangedKey, local: bool, current: &Value) -> bool {
     match key.path.first().map(String::as_str) {
-        Some("tokens" | "last_refresh" | "auth_mode") => !login_is_local(current),
+        Some("tokens" | "last_refresh" | "auth_mode") => !local,
         _ => restore::value_at(current, &key.path) != key.written.as_ref(),
     }
 }
@@ -643,11 +880,6 @@ fn stash_path(name: &str) -> std::path::PathBuf {
     crate::paths::default_app_state_dir()
         .join("backups")
         .join(name)
-}
-
-fn json_or_empty(text: Option<&str>) -> Value {
-    text.and_then(|text| serde_json::from_str(text).ok())
-        .unwrap_or_else(|| json!({}))
 }
 
 /// 假登录里的账号 id，给测试和诊断用。
@@ -689,6 +921,163 @@ mod tests {
 
     fn home() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    const SAVED_AUTH: &str = r#"{"auth_mode":"chatgpt","tokens":{"account_id":"saved"},"last_refresh":"before"}"#;
+
+    fn enable_files(home: &Path) {
+        std::fs::write(home.join("config.toml"), "model_provider = 'custom'\n").unwrap();
+        std::fs::write(home.join("auth.json"), SAVED_AUTH).unwrap();
+        reconcile_with(home, true, LoginMode::Files).unwrap();
+    }
+
+    #[test]
+    fn file_login_cannot_be_applied_or_restored_across_homes() {
+        let _state = StateGuard::new();
+        let original = home();
+        let other = home();
+        enable_files(original.path());
+        assert!(disable(other.path()).is_err());
+        assert!(enable(other.path()).is_err());
+        assert!(!written_for(other.path()));
+        assert!(!other.path().join("auth.json").exists());
+        assert!(!other.path().join("config.toml").exists());
+        assert!(written_for(original.path()));
+        disable(&original.path().join(".")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(original.path().join("auth.json")).unwrap(),
+            SAVED_AUTH
+        );
+        assert!(!written());
+    }
+
+    #[test]
+    fn unbound_legacy_auth_stash_is_only_restored_over_a_local_login() {
+        let _state = StateGuard::new();
+        let original = home();
+        let other = home();
+        enable_files(original.path());
+        std::fs::remove_file(stash_path(CONFIG_STASH)).unwrap();
+        let legacy = restore::load_stash::<FileStash>(&stash_path(AUTH_STASH)).unwrap();
+        restore::save_stash(&stash_path(AUTH_STASH), &legacy).unwrap();
+        assert!(written());
+        assert!(release(other.path()).is_err());
+        assert!(!other.path().join("auth.json").exists());
+        assert!(written());
+        release(original.path()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(original.path().join("auth.json")).unwrap(),
+            SAVED_AUTH
+        );
+        assert!(!written());
+    }
+
+    #[test]
+    fn legacy_stashes_require_the_recorded_identity_and_status_never_claims_them() {
+        let _state = StateGuard::new();
+        let original = home();
+        let other = home();
+        enable_files(original.path());
+        for name in [CONFIG_STASH, AUTH_STASH] {
+            let legacy = restore::load_stash::<FileStash>(&stash_path(name)).unwrap();
+            restore::save_stash(&stash_path(name), &legacy).unwrap();
+        }
+        let auth_stash = std::fs::read(stash_path(AUTH_STASH)).unwrap();
+        let different = json!({"tokens": {"account_id": ACCOUNT_ID, "access_token": "another"}});
+        std::fs::write(other.path().join("auth.json"), different.to_string()).unwrap();
+        assert!(!written_for(other.path()));
+        assert!(release(other.path()).is_err());
+        assert!(written_for(original.path()));
+        assert_eq!(std::fs::read(stash_path(AUTH_STASH)).unwrap(), auth_stash);
+        assert!(!other.path().join("config.toml").exists());
+        release(original.path()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(original.path().join("auth.json")).unwrap(),
+            SAVED_AUTH
+        );
+    }
+
+    #[test]
+    fn incomplete_or_mixed_home_backups_block_writes_and_projection() {
+        let _state = StateGuard::new();
+        let first = home();
+        let second = home();
+        enable_files(first.path());
+        let first_config = std::fs::read(first.path().join("config.toml")).unwrap();
+        let auth = restore::load_stash::<FileStash>(&stash_path(AUTH_STASH)).unwrap();
+        save_login_stash(second.path(), AUTH_STASH, &auth).unwrap();
+        assert!(disable(first.path()).is_err());
+        assert!(enable(first.path()).is_err());
+        assert!(project_config_contents(first.path(), "model_provider = 'new'").is_err());
+        std::fs::remove_file(stash_path(AUTH_STASH)).unwrap();
+        assert!(disable(first.path()).is_err());
+        assert!(stash_path(CONFIG_STASH).is_file());
+        assert_eq!(
+            std::fs::read(first.path().join("config.toml")).unwrap(),
+            first_config
+        );
+    }
+
+    #[test]
+    fn failed_auth_restore_keeps_all_stashes_for_retry() {
+        let _state = StateGuard::new();
+        let dir = home();
+        let home = dir.path();
+        enable_files(home);
+        let auth = home.join("auth.json");
+        let fake = std::fs::read(&auth).unwrap();
+        std::fs::remove_file(&auth).unwrap();
+        std::fs::create_dir(&auth).unwrap();
+        assert!(disable(home).is_err());
+        assert!(stash_path(CONFIG_STASH).is_file() && stash_path(AUTH_STASH).is_file());
+        std::fs::remove_dir(&auth).unwrap();
+        std::fs::write(&auth, fake).unwrap();
+        disable(home).unwrap();
+        assert_eq!(std::fs::read_to_string(&auth).unwrap(), SAVED_AUTH);
+        assert!(!written());
+    }
+
+    #[test]
+    fn invalid_auth_stash_prevents_partial_restore_and_replacement() {
+        let _state = StateGuard::new();
+        let dir = home();
+        enable_files(dir.path());
+        let config = dir.path().join("config.toml");
+        let managed = std::fs::read(&config).unwrap();
+        for invalid in [
+            "{",
+            "{}",
+            r#"{"before":null,"changed":[]}"#,
+            r#"{"before":null,"changed":[{"path":["tokens"]}]}"#,
+        ] {
+            std::fs::write(stash_path(AUTH_STASH), invalid).unwrap();
+            assert!(disable(dir.path()).is_err());
+            assert!(enable(dir.path()).is_err());
+            assert_eq!(std::fs::read(&config).unwrap(), managed);
+            assert!(stash_path(CONFIG_STASH).is_file());
+            assert_eq!(std::fs::read_to_string(stash_path(AUTH_STASH)).unwrap(), invalid);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recreated_auth_and_login_backups_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let _state = StateGuard::new();
+        let dir = home();
+        let auth = dir.path().join("auth.json");
+        let mut original: Value = serde_json::from_str(SAVED_AUTH).unwrap();
+        original["retained"] = json!(true);
+        std::fs::write(&auth, original.to_string()).unwrap();
+        enable(dir.path()).unwrap();
+        let mode = |path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(stash_path(AUTH_STASH)), 0o600);
+        assert_eq!(mode(stash_path(CONFIG_STASH)), 0o600);
+        std::fs::remove_file(&auth).unwrap();
+        disable(dir.path()).unwrap();
+        assert_eq!(mode(auth.clone()), 0o600);
+        let restored = restore::json_value(restore::read_optional(&auth).unwrap().as_deref()).unwrap();
+        assert_eq!(restored, original);
     }
 
     #[test]
@@ -891,7 +1280,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(home.join("config.toml")).unwrap(), before);
         assert_eq!(std::fs::read(home.join("auth.json")).ok(), auth_before);
         // 别处重写 config.toml 时不会叠加虚拟账号的内容。
-        assert_eq!(project_config_contents(&before).unwrap(), before);
+        assert_eq!(project_config_contents(home, &before).unwrap(), before);
 
         reconcile_with(home, false, LoginMode::Memory).unwrap();
         assert!(!enabled());

@@ -146,6 +146,7 @@ fn parse_semver(value: &str) -> anyhow::Result<(Vec<u64>, Option<String>)> {
 }
 
 fn compare_prerelease(left: &str, right: &str) -> Ordering {
+    let numeric = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
     let mut left_parts = left.split('.');
     let mut right_parts = right.split('.');
     loop {
@@ -154,11 +155,16 @@ fn compare_prerelease(left: &str, right: &str) -> Ordering {
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
             (Some(a), Some(b)) => {
-                let ord = match (a.parse::<u64>(), b.parse::<u64>()) {
-                    (Ok(x), Ok(y)) => x.cmp(&y),
-                    (Ok(_), Err(_)) => Ordering::Less,
-                    (Err(_), Ok(_)) => Ordering::Greater,
-                    (Err(_), Err(_)) => a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()),
+                let ord = match (numeric(a), numeric(b)) {
+                    (true, true) => {
+                        // 预发布数字段没有位数限制，超出 u64 后仍按数值排序。
+                        let a = a.trim_start_matches('0');
+                        let b = b.trim_start_matches('0');
+                        a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+                    }
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (false, false) => a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()),
                 };
                 if ord != Ordering::Equal {
                     return ord;
@@ -610,7 +616,15 @@ where
             .await
             .map_err(|error| anyhow::anyhow!("准备 macOS 自动更新失败：{error}"))?
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    let launch_result = {
+        // xdg-open 要等桌面环境返回分发结果，不能阻塞异步执行器。
+        let path = installer_path.clone();
+        tokio::task::spawn_blocking(move || launch_installer(&path))
+            .await
+            .map_err(|error| anyhow::anyhow!("打开安装包失败：{error}"))?
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let launch_result = launch_installer(&installer_path);
     if let Err(error) = launch_result {
         let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -1050,7 +1064,7 @@ fn prune_old_installers(download_dir: &Path, current: &Path) {
     let mut installers: Vec<(std::time::SystemTime, PathBuf)> = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
-        .filter(|path| path != current && is_installer_asset_path(path))
+        .filter(|path| path != current && installer_asset_stem(path).is_some())
         .filter_map(|path| {
             let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
             Some((modified, path))
@@ -1073,7 +1087,7 @@ fn prune_old_installers(download_dir: &Path, current: &Path) {
 /// 安装包及其完成标记，比当前新的（后台已下好、还没装）保留。文件名里认不出版本号的不动。
 /// 安装器可能还在收尾、文件被占用时删不掉，留到下次启动再删。返回删掉的安装包。
 pub fn prune_installed_installers(download_dir: &Path, current_version: &str) -> Vec<PathBuf> {
-    let Ok(current) = parse_version_tag(current_version) else {
+    let Some(current) = installer_version(current_version) else {
         return Vec::new();
     };
     let Ok(entries) = std::fs::read_dir(download_dir) else {
@@ -1081,21 +1095,10 @@ pub fn prune_installed_installers(download_dir: &Path, current_version: &str) ->
     };
     let mut removed = Vec::new();
     for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
-        if !is_installer_asset_path(&path) {
-            continue;
-        }
-        let Some(mut version) = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(installer_file_version)
-        else {
+        let Some(version) = installer_asset_stem(&path).and_then(installer_file_version) else {
             continue;
         };
-        let mut current = current.clone();
-        let len = version.len().max(current.len());
-        version.resize(len, 0);
-        current.resize(len, 0);
-        if version > current {
+        if !compare_version_tags(version, current).is_ok_and(Ordering::is_le) {
             continue;
         }
         if std::fs::remove_file(&path).is_ok() {
@@ -1106,43 +1109,73 @@ pub fn prune_installed_installers(download_dir: &Path, current_version: &str) ->
     removed
 }
 
-/// 从 `CodexPlusPlus-2.6.7-windows-x64-setup.exe` 这类文件名里取第一个 `数字.数字.数字` 版本号。
-fn installer_file_version(name: &str) -> Option<Vec<u64>> {
-    name.split(['-', '_', ' '])
-        .map(|part| part.trim_start_matches(['v', 'V']))
-        .find(|part| {
-            let segments: Vec<&str> = part.split('.').collect();
-            segments.len() >= 3
-                && segments[..3]
-                    .iter()
-                    .all(|segment| !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit()))
-        })
-        .and_then(|part| {
-            part.split('.')
-                .take(3)
-                .map(|segment| segment.parse::<u64>().ok())
-                .collect()
-        })
+/// 清理只接受完整的发布版本；宽松的 parse_version_tag 会忽略未知后缀。
+fn installer_version(value: &str) -> Option<&str> {
+    let version = value.strip_prefix(['v', 'V']).unwrap_or(value);
+    let valid_number = |part: &str| {
+        !part.is_empty()
+            && (part == "0" || !part.starts_with('0'))
+            && part.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    let core = if let Some((core, pre)) = version.split_once('-') {
+        if !pre.split('.').all(|part| {
+            if part.bytes().all(|byte| byte.is_ascii_digit()) {
+                valid_number(part)
+            } else {
+                part.bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            }
+        }) {
+            return None;
+        }
+        core
+    } else {
+        version
+    };
+    (core.split('.').count() == 3 && core.split('.').all(valid_number)).then_some(version)
 }
 
-fn is_installer_asset_path(path: &Path) -> bool {
-    if let Some(file_name) = path.file_name().and_then(|name| name.to_str()) {
-        let lower = file_name.to_ascii_lowercase();
-        if lower.ends_with(".pkg.tar.zst")
-            || lower.ends_with(".pkg.tar.xz")
-            || lower.ends_with(".tar.gz")
-        {
-            return true;
-        }
-    }
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
+/// 从发布包右侧识别平台和架构，保留版本内的连字符，无法确定边界时不清理。
+fn installer_file_version(stem: &str) -> Option<&str> {
+    let rest = stem
+        .strip_prefix("CodexPlusPlus-")
+        .or_else(|| stem.strip_prefix("CodexPlusPlus_"))?;
+    let version = ["-windows-", "-macos-", "-linux-", "_"]
+        .into_iter()
+        .filter_map(|separator| rest.rsplit_once(separator))
+        .find_map(|(version, asset)| {
+            let arch = asset.strip_suffix("-setup").unwrap_or(asset);
             matches!(
-                extension.to_ascii_lowercase().as_str(),
-                "exe" | "msi" | "dmg" | "pkg" | "appimage" | "deb" | "rpm"
+                arch,
+                "x64" | "arm64" | "universal" | "amd64" | "aarch64" | "x86_64"
             )
+            .then_some(version)
         })
+        // 旧版 Windows 无架构标记，部分 Linux 包只有架构。
+        .or_else(|| rest.strip_suffix("-setup").filter(|v| !v.contains('-')))
+        .or_else(|| rest.strip_suffix("-x86_64").filter(|v| !v.contains('-')))
+        .or_else(|| (!rest.contains('-')).then_some(rest))?;
+    installer_version(version)
+}
+
+fn installer_asset_stem(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    let lower = name.to_ascii_lowercase();
+    let suffix = [
+        ".pkg.tar.zst",
+        ".pkg.tar.xz",
+        ".tar.gz",
+        ".exe",
+        ".msi",
+        ".dmg",
+        ".pkg",
+        ".appimage",
+        ".deb",
+        ".rpm",
+    ]
+    .into_iter()
+    .find(|suffix| lower.ends_with(suffix))?;
+    name.get(..name.len() - suffix.len())
 }
 
 pub fn safe_asset_name(name: &str) -> anyhow::Result<String> {
@@ -1344,6 +1377,17 @@ fn is_macos_installer_asset(name: &str) -> bool {
     name.contains("codex") && name.contains("plus") && name.ends_with(".dmg")
 }
 
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn check_linux_installer_status(
+    status: std::io::Result<std::process::ExitStatus>,
+) -> anyhow::Result<()> {
+    let status = status.map_err(|error| anyhow::anyhow!("打开安装包失败：{error}"))?;
+    if !status.success() {
+        anyhow::bail!("打开安装包失败：xdg-open {status}");
+    }
+    Ok(())
+}
+
 pub fn launch_installer(path: &Path) -> anyhow::Result<()> {
     #[cfg(windows)]
     {
@@ -1366,11 +1410,7 @@ pub fn launch_installer(path: &Path) -> anyhow::Result<()> {
 
     #[cfg(target_os = "linux")]
     {
-        std::process::Command::new("xdg-open")
-            .arg(path)
-            .spawn()
-            .map(|_| ())
-            .map_err(|error| anyhow::anyhow!("打开安装包失败：{error}"))
+        check_linux_installer_status(std::process::Command::new("xdg-open").arg(path).status())
     }
 
     #[cfg(all(not(windows), not(target_os = "macos"), not(target_os = "linux")))]
@@ -1635,6 +1675,20 @@ mod tests {
         .map(|asset| asset.name)
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn linux_installer_requires_successful_dispatch() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::ExitStatus;
+
+        check_linux_installer_status(Ok(ExitStatus::from_raw(0))).unwrap();
+        let failed = check_linux_installer_status(Ok(ExitStatus::from_raw(3 << 8))).unwrap_err();
+        assert!(failed.to_string().contains("xdg-open"));
+        assert!(failed.to_string().contains('3'));
+        assert!(check_linux_installer_status(Ok(ExitStatus::from_raw(9))).is_err());
+        assert!(check_linux_installer_status(Err(std::io::ErrorKind::NotFound.into())).is_err());
+    }
+
     #[test]
     fn linux_non_dpkg_never_selects_deb_installer() {
         let deb_only = [
@@ -1683,9 +1737,10 @@ mod tests {
             select_linux_asset(&mixed, "aarch64", LinuxPackageManager::Pacman),
             None
         );
-        assert!(is_installer_asset_path(Path::new(
-            "codex-plus-plus-2.9.3-1-x86_64.pkg.tar.zst"
-        )));
+        assert_eq!(
+            installer_asset_stem(Path::new("codex-plus-plus-2.9.3-1-x86_64.pkg.tar.zst")),
+            Some("codex-plus-plus-2.9.3-1-x86_64")
+        );
         assert_eq!(
             linux_package_manager_from_os_release("ID=cachyos\nID_LIKE=arch\n"),
             Some(LinuxPackageManager::Pacman)
@@ -1725,6 +1780,21 @@ mod tests {
     fn semver_prerelease_comparison_orders_beta_rc_and_stable() {
         assert!(is_newer_version("v2.10.0-beta.1", "2.9.11").unwrap());
         assert!(is_newer_version("v2.10.0-beta.10", "2.10.0-beta.2").unwrap());
+        assert!(is_newer_version("2.10.0-rc.10", "2.10.0-rc.9").unwrap());
+        assert!(is_newer_version("2.10.0-beta-2", "2.10.0-beta-1").unwrap());
+        assert!(is_newer_version("2.10.0-beta.1", "2.10.0-beta").unwrap());
+        assert!(is_newer_version("2.10.0-beta.x", "2.10.0-beta.100").unwrap());
+        assert!(
+            is_newer_version(
+                "2.10.0-rc.100000000000000000000",
+                "2.10.0-rc.99999999999999999999"
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            compare_version_tags("V2.10.0-RC.1+build", "2.10.0-rc.1").unwrap(),
+            Ordering::Equal
+        );
         assert!(is_newer_version("v2.10.0-rc.1", "2.10.0-beta.10").unwrap());
         assert!(is_newer_version("v2.10.0", "2.10.0-rc.1").unwrap());
         assert!(!is_newer_version("v2.10.0-beta.1", "2.10.0").unwrap());

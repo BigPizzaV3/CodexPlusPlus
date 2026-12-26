@@ -2466,9 +2466,10 @@ fn native_model_fixture() -> Fixture {
     }).unwrap();
     let mut gateway = ctx.gateway.load().unwrap();
     gateway.auto_models = false;
+    // 凭据池按供应商 ID 在进程内登记，避免与并行使用默认 ID 的其它临时库相互注销。
     let models = "gpt-6.3-astra\ngpt-6.2-sol";
     gateway.providers.push(GatewayProvider::new(RelayProfile {
-        id: "openapi".into(),
+        id: "native-default-api".into(),
         name: "API".into(),
         relay_mode: RelayMode::PureApi,
         base_url: "https://api.test/v1".into(),
@@ -2479,7 +2480,7 @@ fn native_model_fixture() -> Fixture {
         ..Default::default()
     }, "custom"));
     gateway.providers.push(GatewayProvider::new(RelayProfile {
-        id: "chatgpt".into(),
+        id: "native-default-login".into(),
         name: "ChatGPT".into(),
         relay_mode: RelayMode::Official,
         protocol: RelayProtocol::Responses,
@@ -2510,14 +2511,14 @@ fn native_model_default_is_independent_of_auto_groups_and_preserves_the_account(
     let model = "gpt-6.3-astra";
     let before = ctx.gateway.load().unwrap();
     assert!(!exposed_models(&before, &ToolId::Codex).contains(&model.to_string()));
-    credentials::set_credential_settings(&ctx.gateway, "chatgpt", "official", CredentialSettings {
+    credentials::set_credential_settings(&ctx.gateway, "native-default-login", "official", CredentialSettings {
         models: vec!["gpt-6.2-sol".into()],
         ..Default::default()
     }).unwrap();
-    assert!(native_models::save_default(&ctx.gateway, model, Some("chatgpt"), None).is_err());
-    assert!(native_models::save_default(&ctx.gateway, model, Some("chatgpt"), Some("official")).is_err());
-    native_models::save_default(&ctx.gateway, model, Some("chatgpt"), Some("second")).unwrap();
-    native_models::save_default(&ctx.gateway, "gpt-6.2-sol", Some("openapi"), None).unwrap();
+    assert!(native_models::save_default(&ctx.gateway, model, Some("native-default-login"), None).is_err());
+    assert!(native_models::save_default(&ctx.gateway, model, Some("native-default-login"), Some("official")).is_err());
+    native_models::save_default(&ctx.gateway, model, Some("native-default-login"), Some("second")).unwrap();
+    native_models::save_default(&ctx.gateway, "gpt-6.2-sol", Some("native-default-api"), None).unwrap();
     // 旧窗口仍可能用保存前的表单更新 Agent 接入设置。
     enable_binding(ctx, &ToolId::Codex, before.binding(&ToolId::Codex).unwrap().clone()).unwrap();
     for auto in [false, true] {
@@ -2530,14 +2531,14 @@ fn native_model_default_is_independent_of_auto_groups_and_preserves_the_account(
         let listed = exposed_models(&gateway, &ToolId::Codex);
         let catalog = codex_catalog(ctx);
         let entries = catalog["models"].as_array().unwrap();
-        for slug in [model, "chatgpt/gpt-6.3-astra", "openapi/gpt-6.3-astra"] {
+        for slug in [model, "native-default-login/gpt-6.3-astra", "native-default-api/gpt-6.3-astra"] {
             assert_eq!(listed.iter().filter(|item| *item == slug).count(), 1, "{slug}");
             let entry = entries.iter().find(|entry| entry["slug"] == slug).unwrap();
             assert_ne!(entry["visibility"], "hide", "{slug}");
         }
         let bare = entries.iter().find(|entry| entry["slug"] == model).unwrap();
-        let official = entries.iter().find(|entry| entry["slug"] == "chatgpt/gpt-6.3-astra").unwrap();
-        assert_eq!(bare["codex_plus_group_id"], "chatgpt");
+        let official = entries.iter().find(|entry| entry["slug"] == "native-default-login/gpt-6.3-astra").unwrap();
+        assert_eq!(bare["codex_plus_group_id"], "native-default-login");
         assert_eq!(bare["context_window"], official["context_window"]);
         assert_eq!(bare["supported_reasoning_levels"], official["supported_reasoning_levels"]);
         assert!(bare["supported_reasoning_levels"].as_array().unwrap()
@@ -2545,14 +2546,14 @@ fn native_model_default_is_independent_of_auto_groups_and_preserves_the_account(
         for slug in [model, "GPT-6.3-ASTRA[1M]"] {
             let plan = resolve_plan(&gateway, &ToolId::Codex, slug, None).unwrap();
             assert_eq!(plan.candidates.len(), 1);
-            assert_eq!(plan.candidates[0].relay.id, "chatgpt");
+            assert_eq!(plan.candidates[0].relay.id, "native-default-login");
             assert_eq!(plan.candidates[0].relay.account_id, "second");
             assert_eq!(plan.candidates[0].upstream_model, model);
         }
-        for slug in ["openapi/gpt-6.3-astra", "gpt-6.2-sol"] {
+        for slug in ["native-default-api/gpt-6.3-astra", "gpt-6.2-sol"] {
             let plan = resolve_plan(&gateway, &ToolId::Codex, slug, None).unwrap();
             assert_eq!(plan.candidates.len(), 1);
-            assert_eq!(plan.candidates[0].relay.id, "openapi");
+            assert_eq!(plan.candidates[0].relay.id, "native-default-api");
         }
     }
     native_models::save_default(&ctx.gateway, model, None, None).unwrap();
@@ -2571,8 +2572,8 @@ fn native_model_default_never_hands_off_to_another_account_or_paid_api() {
     let ctx = &fixture.ctx;
     let store = &ctx.gateway;
     let model = "gpt-6.3-astra";
-    native_models::save_default(store, model, Some("chatgpt"), Some("second")).unwrap();
-    native_models::save_default(store, "gpt-6.2-sol", Some("chatgpt"), Some("official")).unwrap();
+    native_models::save_default(store, model, Some("native-default-login"), Some("second")).unwrap();
+    native_models::save_default(store, "gpt-6.2-sol", Some("native-default-login"), Some("official")).unwrap();
     let mut selected = binding();
     selected.model = model.into();
     enable_binding(ctx, &ToolId::Codex, selected).unwrap();
@@ -2584,45 +2585,45 @@ fn native_model_default_never_hands_off_to_another_account_or_paid_api() {
         }
         let listed = exposed_models(&gateway, &ToolId::Codex);
         assert!(!listed.contains(&model.to_string()));
-        assert!(listed.contains(&format!("openapi/{model}")));
-        assert!(resolve_plan(&gateway, &ToolId::Codex, "openapi/gpt-6.3-astra", None).is_ok());
+        assert!(listed.contains(&format!("native-default-api/{model}")));
+        assert!(resolve_plan(&gateway, &ToolId::Codex, "native-default-api/gpt-6.3-astra", None).is_ok());
     };
-    credentials::set_credential_settings(store, "chatgpt", "second", CredentialSettings {
+    credentials::set_credential_settings(store, "native-default-login", "second", CredentialSettings {
         disabled: true,
         ..Default::default()
     }).unwrap();
     assert_blocked();
     refresh_enabled(ctx).unwrap();
     assert!(codex_catalog(ctx)["models"].as_array().unwrap().iter()
-        .any(|entry| entry["slug"] == "openapi/gpt-6.3-astra"));
-    credentials::set_credential_settings(store, "chatgpt", "second", Default::default()).unwrap();
-    set_provider_enabled(store, "chatgpt", false).unwrap();
+        .any(|entry| entry["slug"] == "native-default-api/gpt-6.3-astra"));
+    credentials::set_credential_settings(store, "native-default-login", "second", Default::default()).unwrap();
+    set_provider_enabled(store, "native-default-login", false).unwrap();
     assert_blocked();
-    set_provider_enabled(store, "chatgpt", true).unwrap();
-    set_pool_member(store, &[ToolId::Codex], "chatgpt", false).unwrap();
+    set_provider_enabled(store, "native-default-login", true).unwrap();
+    set_pool_member(store, &[ToolId::Codex], "native-default-login", false).unwrap();
     assert_blocked();
-    set_pool_member(store, &[ToolId::Codex], "chatgpt", true).unwrap();
-    let promoted = credentials::remove_account(store, "chatgpt", "official").unwrap();
+    set_pool_member(store, &[ToolId::Codex], "native-default-login", true).unwrap();
+    let promoted = credentials::remove_account(store, "native-default-login", "official").unwrap();
     let plan = resolve_plan(&promoted, &ToolId::Codex, model, None).unwrap();
     assert_eq!(plan.candidates.len(), 1);
-    assert_eq!(plan.candidates[0].relay.id, "chatgpt");
+    assert_eq!(plan.candidates[0].relay.id, "native-default-login");
     assert!(plan.candidates[0].relay.account_id.is_empty());
     assert!(resolve_plan(&promoted, &ToolId::Codex, "gpt-6.2-sol", None).is_err());
-    let provider = promoted.provider("chatgpt").unwrap().clone();
+    let provider = promoted.provider("native-default-login").unwrap().clone();
     store.update(|gateway| {
-        let relay = &mut gateway.providers.iter_mut().find(|p| p.relay.id == "chatgpt").unwrap().relay;
+        let relay = &mut gateway.providers.iter_mut().find(|p| p.relay.id == "native-default-login").unwrap().relay;
         relay.auth_contents = selected_login("replacement");
         Ok(())
     }).unwrap();
     assert_blocked();
-    delete_provider(store, "chatgpt").unwrap();
+    delete_provider(store, "native-default-login").unwrap();
     assert_blocked();
     store.update(|gateway| {
         gateway.providers.push(provider);
         Ok(())
     }).unwrap();
     assert_blocked();
-    native_models::save_default(store, model, Some("chatgpt"), Some("official")).unwrap();
+    native_models::save_default(store, model, Some("native-default-login"), Some("official")).unwrap();
     assert!(resolve_plan(&store.load().unwrap(), &ToolId::Codex, model, None).is_ok());
 }
 

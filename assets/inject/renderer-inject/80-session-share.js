@@ -213,6 +213,7 @@
     // 时按 undoToken 处理，传对象时按新签名处理。
     const settings = typeof options === "string" ? { undoToken: options } : (options || {});
     const undoToken = settings.undoToken;
+    let dismissTimer;
     const type = typeof settings.type === "string" ? settings.type : "";
     const live = document.querySelectorAll(".codex-delete-toast");
     // 队列满时挤掉最旧的（DOM 顺序即插入顺序）。用 dismiss 而不是裸 remove，
@@ -245,15 +246,23 @@
       const undo = document.createElement("button");
       undo.textContent = typeof codexPlusT === "function" ? codexPlusT("撤销") : "撤销";
       undo.addEventListener("click", async () => {
-        const result = await postJson("/undo", { undo_token: undoToken });
-        const undoneMessage = result.message || "撤销完成";
+        if (undo.disabled) return;
+        undo.disabled = true;
+        clearTimeout(dismissTimer);
+        const result = await postJson("/undo", { undo_token: undoToken })
+          .catch((error) => ({ status: "failed", message: error?.message }));
+        const undone = result?.status === "undone";
+        const undoneMessage = result?.message || (undone ? "撤销完成" : "失败");
         text.textContent = typeof codexPlusT === "function" ? codexPlusT(undoneMessage) : undoneMessage;
-        undo.remove();
-        if (result.status === "undone") {
-          settings.onUndone?.();
-          const refreshed = await refreshRecentConversationsForHost();
-          if (!refreshed) window.location.reload();
+        if (!undone) {
+          undo.disabled = false;
+          layoutCodexPlusToasts();
+          return;
         }
+        undo.remove();
+        settings.onUndone?.();
+        const refreshed = await refreshRecentConversationsForHost();
+        if (!refreshed) window.location.reload();
         setTimeout(() => dismissCodexPlusToast(toast), 5000);
       });
       toast.appendChild(undo);
@@ -284,7 +293,7 @@
     // append 之后统一重排：此时这条才进入 DOM，索引才是它真实的层号。
     layoutCodexPlusToasts();
     const lifetime = Number.isFinite(settings.durationMs) && settings.durationMs > 0 ? settings.durationMs : codexPlusToastLifetimeMs;
-    setTimeout(() => dismissCodexPlusToast(toast), lifetime);
+    dismissTimer = setTimeout(() => dismissCodexPlusToast(toast), lifetime);
     return () => dismissCodexPlusToast(toast);
   }
 
@@ -675,9 +684,11 @@
       }
       releaseDeleteFocus(row, button);
       const requestContext = { wasCurrent: !archived && isCurrentSessionRow(row, ref), locationHref: window.location.href };
-      const result = await postJson("/delete", ref);
+      const result = await postJson("/delete", ref) ?? { status: "failed" };
+      const matchesRequest = !result.session_id || result.session_id === ref.session_id
+        || (ref.host_id === "local" && result.session_id === ref.session_id.replace(/^local:/, ""));
       if (result.status === "server_deleted" || result.status === "local_deleted") {
-        if (result.session_id && result.session_id !== ref.session_id) {
+        if (!matchesRequest) {
           showToast("删除结果与请求会话不一致，未更新界面", null);
           return;
         }
@@ -706,7 +717,8 @@
           onUndone: () => unhideDeletedSessionRows(hiddenRowIds),
         });
       } else {
-        showToast(result.message || "删除失败", null);
+        const undoToken = ref.host_id === "local" && matchesRequest ? result.undo_token : null;
+        showToast(result.message || "删除失败", undoToken ? { undoToken, type: "warn" } : null);
       }
     });
   }

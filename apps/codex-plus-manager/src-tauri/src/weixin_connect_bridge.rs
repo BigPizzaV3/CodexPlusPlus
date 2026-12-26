@@ -107,7 +107,7 @@ fn state() -> anyhow::Result<Value> {
 fn save(patch: &Value) -> anyhow::Result<Value> {
     let mut settings = SettingsStore::default().load()?;
     page::apply_page_settings(&mut settings, patch)?;
-    let result = commands::save_settings(settings, None);
+    let result = commands::save_settings(settings, None, None);
     if result.status != "ok" {
         anyhow::bail!("{}", result.message);
     }

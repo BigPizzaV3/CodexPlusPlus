@@ -626,6 +626,98 @@ describe("codexPlus.call 的合并缓存", () => {
   });
 });
 
+describe("拓展作用域的配置和后台寿命", () => {
+  it("原地更新后重建依赖，父子作用域都使用最新包配置和本实例覆盖", () => {
+    const k = harness({ manifest: {
+      id: "multi", config: { version: "A", title: "old" },
+      instances: [{ id: "one", config: { title: "custom" } }, { id: "two" }],
+    } });
+    const provider = () => k.create((ctx: any) => ctx.provide("dep", {}), { scriptKey: "user:provider" });
+    const initial = provider();
+    const seen: string[] = [];
+    const observe = (ctx: any) => {
+      seen.push(`${ctx.instance.id}:${ctx.config.version}:${ctx.config.title}`);
+      ctx.onConfigUpdate(() => true);
+    };
+    k.runScript(k, { inject: ["dep"], apply(ctx: any) {
+      observe(ctx);
+      ctx.inject(["dep"], observe);
+    } });
+    assert.equal(k.window.__codexPlusUserScripts.updateConfig(scriptKey, { version: "B", title: "latest" }), "applied");
+    initial.dispose();
+    provider();
+    assert.deepEqual(seen, [
+      "one:A:custom", "one:A:custom", "two:A:old", "two:A:old",
+      "one:B:custom", "one:B:custom", "two:B:latest", "two:B:latest",
+    ]);
+  });
+
+  it("子作用域撤销和最后一个实例卸载都等待同脚本的在途调用，后台只停一次", async () => {
+    let resolveCall!: (value: unknown) => void;
+    const pending = new Promise((resolve) => { resolveCall = resolve; });
+    const k = harness({ bridge: (_path, payload) => payload.method === "slow" ? pending : { result: "ok" } });
+    const provider = k.create((ctx: any) => ctx.provide("dep", {}), { scriptKey: "user:provider" });
+    let child: any;
+    const parent = k.runScript(k, (ctx: any) => ctx.inject(["dep"], (sub: any) => { child = sub; }));
+    const slow = parent.backend.call("slow");
+    await child.backend.call("fast");
+    const requests = k.calls("/extensions/backend/call");
+    assert.equal(requests[0].payload.instance, requests[1].payload.instance);
+    provider.dispose();
+    assert.equal(k.calls("/extensions/backend/stop").length, 0);
+    parent.dispose();
+    assert.equal(k.calls("/extensions/backend/stop").length, 0);
+    resolveCall({ result: "done" });
+    assert.equal(await slow, "done");
+    assert.deepEqual(k.calls("/extensions/backend/stop").map(({ payload }) => payload),
+      [{ key: scriptKey, instance: requests[0].payload.instance }]);
+  });
+
+  it("同脚本的平级实例共用后台，旧代的失败调用结束后只停止本代的后台", async () => {
+    let reject!: (error: Error) => void;
+    const delayed = new Promise((_, fail) => { reject = fail; });
+    const k = harness({ bridge: (_path, payload) => payload.method === "slow" ? delayed : { result: "ok" } });
+    const a = k.create(() => {}, { scriptKey });
+    const b = k.create(() => {}, { scriptKey });
+    await a.backend.call("fast");
+    const slow = b.backend.call("slow");
+    b.dispose();
+    a.dispose();
+    k.window.__codexPlusRuntimeGeneration += 1;
+    const next = k.install().create(() => {}, { scriptKey });
+    await next.backend.call("new");
+    const instances = k.calls("/extensions/backend/call").map(({ payload }) => payload.instance);
+    assert.equal(instances[0], instances[1]);
+    assert.notEqual(instances[1], instances[2]);
+    const stops = () => k.calls("/extensions/backend/stop").map(({ payload }) => payload.instance);
+    assert.deepEqual(stops(), []);
+    reject(new Error("late failure"));
+    await assert.rejects(slow, /late failure/);
+    assert.deepEqual(stops(), [instances[0]]);
+    next.dispose();
+    assert.deepEqual(stops(), [instances[0], instances[2]]);
+  });
+
+  it("依赖快速恢复时先完成旧实例的异步清理再重新 apply", async () => {
+    const k = harness();
+    const provider = () => k.create((ctx: any) => ctx.provide("dep", {}), { scriptKey: "user:provider" });
+    const first = provider();
+    const seen: string[] = [];
+    let complete!: () => void;
+    const cleanup = new Promise<void>((done) => { complete = done; });
+    k.runScript(k, { inject: ["dep"], apply(ctx: any) {
+      seen.push("apply");
+      ctx.effect(() => async () => { await cleanup; seen.push("cleanup"); });
+    } });
+    first.dispose();
+    provider();
+    assert.deepEqual(seen, ["apply"]);
+    complete();
+    await flush();
+    assert.deepEqual(seen, ["apply", "cleanup", "apply"]);
+  });
+});
+
 describe("同页重复注入后把用户脚本搬到新内核上", () => {
   // 重载请求是用定时器延后发的（测试里延迟为 0），先让定时器走完再清空微任务。
   const settle = async () => {
@@ -635,6 +727,80 @@ describe("同页重复注入后把用户脚本搬到新内核上", () => {
   /** 在同一个 window 上执行真实的用户脚本运行时（registerCleanup / prepareReload）。 */
   const installUserScriptsRuntime = (window: any) => new Function("window", userScriptsRuntimeSource)(window);
   const interceptor = (ctx: any) => ctx.intercept("codex/request", (value: any, next: any) => next({ ...value, touched: true }));
+
+  it("异步 effect 撤销、尚未返回的 effect 和子作用域 dispose 都让 prepareReload 回退整页刷新", async () => {
+    for (const kind of ["cleanup", "pending", "child", "early"]) {
+      const k = harness();
+      installUserScriptsRuntime(k.window);
+      k.window.__codexPlusUserScriptsBootstrap = true;
+      k.window.setTimeout = () => 1;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      let calls = 0;
+      const cleanup = async () => { await gate; calls++; };
+      const handle = k.runScript(k, (ctx: any) => {
+        if (kind === "cleanup") ctx.effect(() => cleanup);
+        if (kind === "pending") ctx.effect(async () => { await gate; return cleanup; });
+        if (kind === "child") ctx.inject([], (child: any) => child.on("dispose", cleanup));
+        if (kind === "early") ctx.effect(() => cleanup)();
+      });
+      assert.equal(k.window.__codexPlusUserScripts.prepareReload(), "page", kind);
+      assert.equal(calls, 0);
+      release();
+      await handle.dispose();
+      assert.equal(calls, 1, kind);
+    }
+  });
+
+  it("异步清理出错也上报到所属脚本并释放后台", async () => {
+    const k = harness();
+    installUserScriptsRuntime(k.window);
+    k.window.__codexPlusUserScriptsBootstrap = true;
+    k.window.setTimeout = () => 1;
+    const handle = k.runScript(k, (ctx: any) => {
+      ctx.effect(() => async () => { throw new Error("cleanup failed"); });
+    });
+    await handle.backend.call("probe");
+    assert.equal(k.window.__codexPlusUserScripts.prepareReload(), "page");
+    await handle.dispose();
+    assert.match(k.record().extensionError, /cleanup failed/);
+    assert.equal(k.calls("/extensions/backend/stop").length, 1);
+  });
+
+  it("依赖实例在 apply 抛错时，回滚中的异步清理仍能阻止脚本热重载", async () => {
+    const k = harness();
+    installUserScriptsRuntime(k.window);
+    k.window.__codexPlusUserScriptsBootstrap = true;
+    k.window.setTimeout = () => 1;
+    k.create((ctx: any) => ctx.provide("dep", {}), { scriptKey: "user:provider" });
+    let finish!: () => void;
+    const gate = new Promise<void>((done) => { finish = done; });
+    const handle = k.runScript(k, { inject: ["dep"], apply(ctx: any) {
+      ctx.effect(() => () => gate);
+      throw new Error("failed");
+    } });
+    assert.equal(handle.state, "failed");
+    assert.equal(handle.ctx, null);
+    assert.equal(k.window.__codexPlusUserScripts.prepareReload(), "page");
+    finish();
+    await handle.dispose();
+    assert.equal(handle.dispose(), undefined);
+  });
+
+  it("已经完成异步清理的实例和依赖句柄不再要求整页刷新", async () => {
+    for (const inject of [[], ["dep"]]) {
+      const k = harness();
+      installUserScriptsRuntime(k.window);
+      const provider = k.create((ctx: any) => ctx.provide("dep", {}), { scriptKey: "user:provider" });
+      const handle = k.runScript(k, { inject, apply(ctx: any) {
+        ctx.effect(() => async () => {});
+      } });
+      await handle.dispose();
+      assert.equal(handle.dispose(), undefined);
+      assert.equal(k.window.__codexPlusUserScripts.prepareReload(), "scripts");
+      provider.dispose();
+    }
+  });
 
   it("首次注入不请求重载", async () => {
     const k = harness();

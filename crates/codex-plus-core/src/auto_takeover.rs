@@ -3,7 +3,7 @@
 //! 背景：Codex++ 原本只有「管理工具点启动」一条接管入口。用户自己双击 / `open -a`
 //! 启动官方 App 时，App 不带 `--remote-debugging-port`，Codex++ 接不上去。
 //! 本模块只负责**判断该不该动作**——纯逻辑、无 IO、无平台依赖，便于跨平台单测；
-//! 真正的探测（`ps`/`osascript`）与退出在 `launcher` 里，触发源在管理器进程。
+//! 触发源在管理器进程，启动器和接管共用主实例身份核验。
 //!
 //! 设计约束（来自对既有链路的实测，改动前请先读 `docs/plans/2026-10-13-官方App自动接管-design.md`）：
 //!
@@ -14,8 +14,7 @@
 //!    同一进程内自证无效，只能读 launcher 的内存态快照。
 //! 3. **降级态**：注入失败会写 `running_degraded` 且不启 watchdog，再点启动也只走
 //!    activate 不重注入。这种状态必须显式暴露，不能显示成「已接管」。
-//! 4. **多开**：`osascript quit` 按应用名发事件，会把用户正在用的多开实例一起退出，
-//!    必须先跳过。
+//! 4. **多开**：接管跳过并行实例，退出前再核对应用路径、数据目录和进程代际。
 //! 5. **平台**：macOS、Linux、Windows 支持，其它平台一律 `Skip`。Windows 自动接管只向
 //!    核验过的主窗口请求正常退出，不按 PID 强停进程树或清理子进程。
 
@@ -53,6 +52,22 @@ impl InstanceKey {
             pid,
             lstart: lstart.into(),
         }
+    }
+
+    /// 旧版 macOS 暂停标记用 ps lstart。只对暂停记录兼容这一格式，退出始终核验微秒级代际。
+    pub fn from_pause_record(pid: u32, lstart: &str) -> Self {
+        #[cfg(target_os = "macos")]
+        if lstart.contains(' ')
+            && let Ok(Some(info)) = crate::watcher::macos_process_identity(pid)
+            && let crate::watcher::ProcessInstanceState::Running {
+                birth_id: Some(birth),
+                ..
+            } = crate::watcher::inspect_process_instance(pid)
+            && birth.split_whitespace().eq(lstart.split_whitespace())
+        {
+            return Self::new(pid, info.birth_micros.to_string());
+        }
+        Self::new(pid, lstart)
     }
 
     /// 旧版 Windows 的秒级创建时间只用于延续「本次不接管」，绝不用于授权退出。
@@ -222,8 +237,7 @@ pub fn has_other_desktop_instance(
 ///
 /// - 跑在我们调试端口上的，是我们管的实例，不算。
 /// - 当前评估的实例本身也不算——**除非**它自带了别的调试端口：那是多开实例、
-///   截图/调试用的隔离实例，或别的工具拉起的，不是用户裸启动的。接管它要先
-///   `osascript quit`，而那会按应用名把所有实例一起退出。
+///   截图/调试用的隔离实例，或别的工具拉起的，自动接管应跳过它。
 #[cfg_attr(not(any(target_os = "macos", windows, target_os = "linux")), allow(dead_code))]
 fn counts_as_other_instance(
     pid: u32,
@@ -278,20 +292,10 @@ pub fn probe_desktop_app_state(app_dir: &Path, requested_port: u16) -> DesktopPr
 pub fn probe_desktop_app(app_dir: &Path) -> AppProbe {
     #[cfg(target_os = "macos")]
     {
-        let expected = crate::app_paths::build_codex_executable(app_dir)
-            .to_string_lossy()
-            .to_string();
-        // 不带端口过滤：主进程可能在跑但没带调试端口（正是要接管的场景）。
-        let processes = crate::watcher::find_macos_codex_desktop_main_processes(None);
-        return match processes
-            .into_iter()
-            .find(|process| process.executable == expected)
-        {
-            Some(process) => AppProbe::Running(InstanceKey::new(
-                process.pid,
-                process.lstart.clone(),
-            )),
-            None => AppProbe::NotRunning,
+        return match crate::watcher::macos_main_process(app_dir, &[]) {
+            Ok(Some(main)) => AppProbe::Running(InstanceKey::new(main.pid, main.birth_micros.to_string())),
+            Ok(None) => AppProbe::NotRunning,
+            Err(_) => AppProbe::Unknown,
         };
     }
     #[cfg(windows)]
@@ -550,54 +554,15 @@ fn request_linux_exit(instance: &InstanceKey, graceful: bool) -> bool {
     accepted
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn build_macos_exit_osascript_args(app_dir: &Path) -> Vec<String> {
-    let app_name = app_dir
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .unwrap_or("ChatGPT");
-    vec![
-        "-e".to_string(),
-        "on run argv\nignoring application responses\ntell application (item 1 of argv) to quit\nend ignoring\nend run".to_string(),
-        "--".to_string(),
-        app_name.to_string(),
-    ]
-}
-
 #[cfg(target_os = "macos")]
-fn request_macos_exit(app_dir: &Path, _instance: &InstanceKey, _graceful: bool) -> bool {
-    let args = build_macos_exit_osascript_args(app_dir);
-    match std::process::Command::new("osascript")
-        .args(&args)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .output()
-    {
-        Ok(output) => {
-            if !output.status.success() {
-                // 既有实现把 osascript 的退出码丢掉了：自动化授权被拒时表现为
-                // 「App 没退出」而不是「授权失败」，用户完全无从下手。
-                let reason = String::from_utf8_lossy(&output.stderr);
-                let reason = reason.trim();
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "takeover.exit_request_failed",
-                    serde_json::json!({
-                        "app_dir": app_dir.to_string_lossy(),
-                        "message": if reason.is_empty() { "osascript 退出码非 0" } else { reason },
-                    }),
-                );
-                return false;
-            }
-            true
-        }
-        Err(error) => {
-            let _ = crate::diagnostic_log::append_diagnostic_log(
-                "takeover.exit_request_failed",
-                serde_json::json!({ "message": error.to_string() }),
-            );
-            false
-        }
-    }
+fn request_macos_exit(app_dir: &Path, instance: &InstanceKey, graceful: bool) -> bool {
+    let Ok(Some(main)) = crate::watcher::macos_main_process(app_dir, &[]) else {
+        return false;
+    };
+    graceful
+        && instance.pid == main.pid
+        && instance.lstart == main.birth_micros.to_string()
+        && main.request_quit(app_dir, &[]).is_ok()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -772,7 +737,7 @@ pub fn decide(inputs: &TakeoverInputs) -> TakeoverDecision {
     if inputs.session.is_degraded() {
         return TakeoverDecision::Degraded("injection_ready_failed");
     }
-    // 多开实例在跑：osascript quit 按应用名走，会连带退出用户正在用的第二实例。
+    // 多开实例在跑，跳过自动接管。
     if inputs.multi_instance_running {
         return TakeoverDecision::Skip("multi_instance");
     }
@@ -1218,15 +1183,10 @@ mod tests {
     }
 
     #[test]
-    fn macos_exit_osascript_passes_app_name_as_argv_without_interpolation() {
-        let payload = r#"/Applications/Evil" & do shell script "id.app"#;
-        let args = build_macos_exit_osascript_args(Path::new(payload));
-        assert_eq!(args[0], "-e");
-        assert!(args[1].contains("on run argv"));
-        assert!(args[1].contains("ignoring application responses"));
-        assert!(!args[1].contains("Evil"));
-        assert!(!args[1].contains("do shell script"));
-        assert_eq!(args[2], "--");
-        assert_eq!(args[3], r#"Evil" & do shell script "id"#);
+    fn numeric_pause_generation_is_preserved() {
+        assert_eq!(
+            InstanceKey::from_pause_record(37, "137"),
+            InstanceKey::new(37, "137")
+        );
     }
 }

@@ -1809,7 +1809,7 @@ async fn request_log_recent_route_returns_latest_finished_entries() {
 }
 
 #[test]
-fn user_script_manager_tolerates_bad_config_fields_and_updates_atomically() {
+fn user_script_manager_pauses_on_bad_switches_and_preserves_valid_choices_on_repair() {
     let temp = tempfile::tempdir().unwrap();
     let config_path = temp.path().join("user_scripts.json");
     std::fs::write(
@@ -1823,7 +1823,7 @@ fn user_script_manager_tolerates_bad_config_fields_and_updates_atomically() {
         config_path.clone(),
     );
 
-    assert_eq!(manager.load_config().enabled, true);
+    assert!(!manager.load_config().enabled);
     assert_eq!(manager.load_config().scripts.get("user:a.js"), Some(&false));
     assert!(!manager.load_config().scripts.contains_key("user:b.js"));
 
@@ -1831,7 +1831,7 @@ fn user_script_manager_tolerates_bad_config_fields_and_updates_atomically() {
     let saved = serde_json::from_str::<Value>(&std::fs::read_to_string(config_path).unwrap())
         .expect("config should remain valid JSON");
 
-    assert_eq!(saved["enabled"], true);
+    assert_eq!(saved["enabled"], false);
     assert_eq!(saved["scripts"]["user:a.js"], false);
     assert_eq!(saved["scripts"]["user:c.js"], false);
 }

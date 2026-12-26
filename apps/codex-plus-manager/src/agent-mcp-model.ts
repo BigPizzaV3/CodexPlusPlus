@@ -1,6 +1,17 @@
 /** 按服务器名合并各 Agent 的 MCP 条目。配置格式统一在后端转换。 */
+import { contextEntryEnabledState as bodyEnabledState } from "./context-config-text.ts";
+
+export { bodyEnabledState };
 
 export type McpAgentId = string;
+
+export type McpSaveOptions = {
+  enabled: boolean;
+  toggleOnly?: boolean;
+  /** Codex 已保存到公共配置，但同步 live 失败时，重试只做同步。 */
+  retrySyncContents?: string;
+  onSyncFailed?: (contents: string) => void;
+};
 
 export type AgentMcpEntry = { id: string; tomlBody: string; enabled: boolean };
 export type AgentMcpConfig = { agent: string; configPath: string; exists: boolean; entries: AgentMcpEntry[] };
@@ -50,17 +61,6 @@ export function mergeMcpRows(codex: AgentMcpEntry[], others: Record<string, Agen
 /** 某一列「已启用」的数量，用于列头。 */
 export function mcpCount(rows: McpRow[], agent: McpAgentId): number {
   return rows.filter((row) => mcpOn(row, agent)).length;
-}
-
-/** 表体根上写明的启停状态：`enabled = true/false`（或旧写法 `disabled = …`）；没写返回 undefined。
- *  只看第一个子表（`[env]` 等）之前的根字段。 */
-export function bodyEnabledState(body: string | undefined): boolean | undefined {
-  for (const line of (body ?? "").split(/\r?\n/)) {
-    if (/^\s*\[/.test(line)) break;
-    const match = /^\s*(enabled|disabled)\s*=\s*(true|false)\s*(?:#.*)?$/i.exec(line);
-    if (match) return (match[1].toLowerCase() === "enabled") === (match[2].toLowerCase() === "true");
-  }
-  return undefined;
 }
 
 /** 编辑器里用户亲手改了启停（例如插件把 `enabled = true` 改成 `false`）时返回新状态，否则 undefined。

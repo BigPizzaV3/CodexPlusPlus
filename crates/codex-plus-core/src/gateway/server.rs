@@ -476,7 +476,7 @@ pub fn client_identity_headers(agent: &ToolId, raw_headers: &str) -> Vec<(String
     crate::protocol_proxy::codex_client_identity_headers(raw_headers)
 }
 
-/// 一个生图请求：`/images/edits`（multipart）或 `/images/generations`（JSON）。
+/// 一个生图请求：`/images/edits`（multipart 或 JSON）或 `/images/generations`（JSON）。
 pub(crate) struct ImageRequest<'a> {
     pub edits: bool,
     pub body: &'a [u8],
@@ -545,34 +545,61 @@ async fn handle_images(
             return write_error(stream, agent, 400, &message).await;
         }
     };
-    let count = targets.len();
+    let mut dispatch_gate = super::quota::DispatchGate::default();
+    let policy = key_pool::DispatchPolicy {
+        use_registered_limits: true,
+        ..Default::default()
+    };
+    let mut last_status = 502;
     let mut last_error = String::new();
-    for (index, target) in targets.into_iter().enumerate() {
-        let has_more = index + 1 < count;
-        let no_credentials = crate::gateway::store::ProviderCredentials::default();
-        let keys = crate::gateway::key_pool::order_credentials(
+    for (index, target) in targets.iter().enumerate() {
+        // API 可能改写模型名，官方账号保留来路模型；未指定时用该账号在生图列表中的默认模型。
+        let model = target.model.as_deref().or(requested.as_deref())
+            .unwrap_or(super::images::CHATGPT_IMAGE_LABEL).trim();
+        if model.is_empty() {
+            last_status = 400;
+            last_error = "生图模型不能为空".into();
+            continue;
+        }
+        let mut keys = match dispatch_gate.check_member_for(
+            gateway, &target.relay, model, Default::default(), std::time::Instant::now(),
+        ) {
+            Ok(keys) if !keys.is_empty() => keys,
+            Ok(_) => {
+                last_status = 403;
+                last_error = format!("{} 没有允许使用该生图模型的凭据", target.relay.name);
+                continue;
+            }
+            Err(blocked) => {
+                last_status = blocked.status;
+                last_error = blocked.message;
+                if blocked.action == super::store::SubscriptionLimitAction::Stop {
+                    break;
+                }
+                continue;
+            }
+        };
+        let Some(provider) = gateway.provider(&target.relay.id) else {
+            continue;
+        };
+        key_pool::sort_available(
+            &mut keys.available,
             &target.relay,
-            "",
-            gateway
-                .provider(&target.relay.id)
-                .map_or(&no_credentials, |provider| &provider.credentials),
+            &provider.credentials,
             gateway.key_policy.mode,
             None,
-            std::time::Instant::now(),
             true,
-        )
-        .available;
+        );
         // 主动限速：跳过名额满了的 Key（不排队），占到的名额持有到这一家的答复读完。
-        let limits = gateway
-            .provider(&target.relay.id)
-            .map(crate::gateway::store::GatewayProvider::key_limits)
-            .unwrap_or_default();
-        let Some((key, _slot)) = keys.into_iter().find_map(|key| {
-            key_pool::try_acquire(&key.key, limits, std::time::Instant::now())
+        let limits = provider.key_limits();
+        let Some((key, slot)) = keys.available.into_iter().find_map(|key| {
+            key_pool::try_acquire_for(&key.key, model, limits, policy, std::time::Instant::now())
+                .ok()
                 .map(|slot| (key, slot))
         }) else {
+            last_status = 429;
             last_error = format!(
-                "{} 的 Key 都在冷却、熔断中或达到了 Codex++ 本地限速上限",
+                "{} 没有能使用该生图模型的可用凭据，请检查模型限制、冷却状态和本地限速",
                 target.relay.name
             );
             continue;
@@ -580,6 +607,8 @@ async fn handle_images(
         let relay = match crate::gateway::accounts::prepare_relay(&key.relay).await {
             Ok(relay) => relay,
             Err(error) => {
+                slot.cancel();
+                last_status = 502;
                 last_error = format!("{}：{error:#}", target.relay.name);
                 continue;
             }
@@ -594,73 +623,89 @@ async fn handle_images(
         log.entry.attempts += 1;
         log.entry.relay_id = target.relay.id.clone();
         log.entry.relay_name = target.relay.name.clone();
-        log.entry.upstream_model = target
-            .model
-            .clone()
-            .or_else(|| requested.clone())
-            .unwrap_or_default();
-        let mut upstream = match crate::protocol_proxy::open_gateway_image_request(
-            &relay,
-            edits,
-            &request,
-            content_type,
-            user_agent,
-        )
-        .await
-        {
-            Ok(upstream) => upstream,
+        log.entry.upstream_model = model.to_string();
+        let candidate = route::GatewayCandidate {
+            relay: key.relay,
+            key: key.key,
+            upstream_model: model.to_string(),
+            window: None,
+            max_output_tokens: None,
+            limits,
+        };
+        let send = async |body: &[u8]| -> anyhow::Result<_> {
+            // 登录准备前检查一次，实际 HTTP 发送（含网络重试）再由 before_upstream_send 复核。
+            pipeline::check_upstream_dispatch()?;
+            let mut upstream = crate::protocol_proxy::open_gateway_image_request(
+                &relay, edits, body, content_type, user_agent,
+            ).await?;
+            let headers = upstream.response.as_ref()
+                .filter(|_| matches!(upstream.status_code, 402 | 403 | 429))
+                .map(|response| response.headers().clone());
+            let answer = upstream.read_body().await?;
+            let failure = headers.map(|headers| {
+                key_pool::classify_failure(upstream.status_code, &headers, &answer)
+            });
+            Ok((upstream, answer, failure))
+        };
+        let result = pipeline::with_dispatch(&candidate, policy, Some(slot), async {
+            let (upstream, answer, failure) = send(&request).await?;
+            // 若上游仍因可选扩展参数 400/422 拒收，剥离非通用字段后对同一上游重试一次（#3503）。
+            if !upstream.is_success()
+                && super::images::looks_like_unsupported_param_error(upstream.status_code, &answer)
+                && let Some(minimal_request) = super::images::strip_optional_fields_for_target(
+                    &request, content_type, Some(&relay), edits.then_some(answer.as_slice()),
+                )
+            {
+                match send(&minimal_request).await {
+                    Ok(retry) => {
+                        log.entry.auto_retries += 1;
+                        return Ok(retry);
+                    }
+                    Err(error) if error.is::<super::quota::SubscriptionBlocked>()
+                        || error.is::<pipeline::LocalRateLimited>()
+                        || error.is::<pipeline::DispatchBlocked>() => return Err(error),
+                    Err(_) => {}
+                }
+            }
+            Ok((upstream, answer, failure))
+        }).await;
+        let (upstream, mut answer, failure) = match result {
+            Ok(response) => response,
             Err(error) => {
                 last_error = format!("{}：{error:#}", target.relay.name);
+                if let Some(blocked) = error.downcast_ref::<super::quota::SubscriptionBlocked>() {
+                    last_status = blocked.status;
+                    if !dispatch_gate.allow_fallback(blocked.action) {
+                        break;
+                    }
+                } else if error.is::<pipeline::LocalRateLimited>() {
+                    last_status = 429;
+                } else if error.is::<pipeline::DispatchBlocked>() {
+                    last_status = 403;
+                } else {
+                    last_status = 502;
+                }
                 continue;
             }
         };
-        if has_more && crate::gateway::images::should_try_next(upstream.status_code) {
+        let mut try_next = super::images::should_try_next(upstream.status_code);
+        if let Some(class @ key_pool::FailureClass::QuotaExhausted { .. }) = failure
+            && crate::official_login::member_uses_official_login_transport(&candidate.relay)
+        {
+            pipeline::record_candidate_failure(&candidate, &class, gateway.key_policy.disable_on_auth_error);
+            try_next = dispatch_gate.after_exhaustion(gateway, &candidate.relay);
+        }
+        if try_next && targets[index + 1..].iter().any(|next| dispatch_gate.permits_transport(&next.relay)) {
+            last_status = upstream.status_code;
             last_error = format!("{} 返回 {}", target.relay.name, upstream.status_code);
             continue;
         }
-        let mut status = upstream.status();
-        let mut resp_content_type = if upstream.content_type.is_empty() {
+        let status = upstream.status();
+        let resp_content_type = if upstream.content_type.is_empty() {
             JSON.to_string()
         } else {
             upstream.content_type.clone()
         };
-        let mut answer = match upstream.read_body().await {
-            Ok(answer) => answer,
-            // 读答复时断了：和连不上一样，换下一家。
-            Err(error) => {
-                last_error = format!("{}：{error:#}", target.relay.name);
-                continue;
-            }
-        };
-        // 若上游仍因可选扩展参数 400/422 拒收，剥离非通用字段后对同一上游重试一次（#3503）。
-        if !upstream.is_success()
-            && crate::gateway::images::looks_like_unsupported_param_error(
-                upstream.status_code,
-                &answer,
-            )
-            && let Some(minimal_request) =
-                crate::gateway::images::strip_optional_fields_for_target(&request, content_type, Some(&relay))
-            && let Ok(mut retry_upstream) = crate::protocol_proxy::open_gateway_image_request(
-                &relay,
-                edits,
-                &minimal_request,
-                content_type,
-                user_agent,
-            )
-            .await
-        {
-            log.entry.auto_retries += 1;
-            if let Ok(retry_answer) = retry_upstream.read_body().await {
-                upstream = retry_upstream;
-                status = upstream.status();
-                resp_content_type = if upstream.content_type.is_empty() {
-                    JSON.to_string()
-                } else {
-                    upstream.content_type.clone()
-                };
-                answer = retry_answer;
-            }
-        }
         if upstream.is_success() {
             if gateway.inline_image_urls_for(agent)
                 && let Ok(client) =
@@ -699,8 +744,8 @@ async fn handle_images(
         return Ok(());
     }
     let message = format!("生图失败：{last_error}");
-    log.record_error("502", message.clone());
-    write_error(stream, agent, 502, &message).await
+    log.record_error(&last_status.to_string(), message.clone());
+    write_error(stream, agent, last_status, &message).await
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1508,8 +1553,11 @@ async fn handle_claude_messages(
         Ok(plan) => plan,
         Err(error) => {
             let message = crate::protocol_proxy::error_chain(&error);
-            request_log.record_error("503 Service Unavailable", message.clone());
-            return write_dialect_error(stream, &dialect, 503, &message).await;
+            let status = error.downcast_ref::<super::quota::SubscriptionBlocked>()
+                .map_or(503, |blocked| blocked.status);
+            request_log.entry.locally_rejected = true;
+            request_log.record_error(&crate::protocol_proxy::http_status_line(status), message.clone());
+            return write_dialect_error(stream, &dialect, status, &message).await;
         }
     };
     if routed_model.is_some() {
@@ -1597,6 +1645,9 @@ async fn handle_claude_messages(
             let message = crate::protocol_proxy::error_chain(&error);
             let status = if is_client_rejection(&error) {
                 400
+            } else if let Some(blocked) = error.downcast_ref::<super::quota::SubscriptionBlocked>() {
+                request_log.entry.locally_rejected = true;
+                blocked.status
             } else if error.downcast_ref::<pipeline::LocalRateLimited>().is_some() {
                 request_log.entry.locally_rejected = true;
                 // 本地限速排队超时：不是上游坏了，按限流回给客户端。
@@ -1705,7 +1756,15 @@ async fn handle_claude_messages(
             let upstream_json = response.content_type.to_ascii_lowercase().contains("json");
             if wants_stream && upstream_json {
                 // 上游没理会 stream:true、回了整段 JSON：转成完整消息后再拆成事件流。
-                let (responses_json, usage) = match read_pipeline_json(&mut response, &response_context, Some(live_request_id.as_str())).await {
+                let (message, usage) = match read_pipeline_reply(
+                    &mut response,
+                    &response_context,
+                    &dialect,
+                    &client_model,
+                    &live_request_id,
+                )
+                .await
+                {
                     Ok(json) => json,
                     Err(error) => {
                         return write_bad_upstream(
@@ -1720,7 +1779,6 @@ async fn handle_claude_messages(
                 };
                 request_log.entry.stream = true;
                 request_log.entry.usage = usage;
-                let message = dialect.json_reply(&responses_json, &client_model);
                 write_stream_headers(stream).await?;
                 let sse = dialect.reply_to_sse(&message);
                 if let Some(session) = redaction_session.as_ref().filter(|s| s.has_replacements())
@@ -1759,17 +1817,22 @@ async fn handle_claude_messages(
                     &mut filtered, &mut response, Some(&response_context), session_headers,
                     session.as_deref(), false, &mut None, &mut request_log,
                 ).await?;
-                let explicit_chat_zero = filtered.is_unmodified()
-                    && (response.wire_api == UpstreamWireApi::ChatCompletions
-                        || response.request_trace.as_ref().is_some_and(|trace| trace.buffered_chat_usage.is_some()))
-                    && request_log.entry.usage.as_ref().is_some_and(|usage| usage.cached_tokens_known && usage.cached_tokens == 0);
+                let unmodified = filtered.is_unmodified();
                 let delivery = filtered.finish().await;
                 drop(filtered);
                 let tail = sink.converter.finish();
                 let converter_failure = sink.converter.failure().map(str::to_string);
-                if let Some(mut usage) = sink.converter.usage() {
-                    if explicit_chat_zero && usage.cached_tokens == 0 {
-                        usage.cached_tokens_known = true;
+                // 原始统计保有缓存显式零值和实际服务等级。中间件改写用量时仍沿用上游等级。
+                if (!unmodified || request_log.entry.usage.is_none())
+                    && let Some(mut usage) = sink.converter.usage()
+                {
+                    if let Some(tier) = request_log
+                        .entry
+                        .usage
+                        .as_ref()
+                        .and_then(|u| u.service_tier.as_ref())
+                    {
+                        usage.service_tier = Some(tier.clone());
                     }
                     request_log.entry.usage = Some(usage);
                 }
@@ -1825,7 +1888,15 @@ async fn handle_claude_messages(
                 shutdown_downstream_after_delivery(stream, failure.is_none()).await?;
                 return Ok(());
             }
-            let (responses_json, usage) = match read_pipeline_json(&mut response, &response_context, Some(live_request_id.as_str())).await {
+            let (message, usage) = match read_pipeline_reply(
+                &mut response,
+                &response_context,
+                &dialect,
+                &client_model,
+                &live_request_id,
+            )
+            .await
+            {
                 Ok(json) => json,
                 Err(error) => {
                     return write_bad_upstream(
@@ -1838,8 +1909,6 @@ async fn handle_claude_messages(
                     .await;
                 }
             };
-            request_log.record_stream(None, usage, None);
-            let message = dialect.json_reply(&responses_json, &client_model);
             let mut body_bytes = serde_json::to_vec(&message)?;
             if let Some(session) = redaction_session.as_ref().filter(|s| s.has_replacements())
                 && let Ok(text) = std::str::from_utf8(&body_bytes)
@@ -1850,29 +1919,35 @@ async fn handle_claude_messages(
                 super::capture::set_downstream_response(&live_request_id, 200, &body_bytes);
             }
             write_http_response(stream, "200 OK", JSON, &body_bytes).await?;
+            request_log.record_stream(None, usage, None);
             shutdown_downstream_after_delivery(stream, true).await?;
             Ok(())
         }
     }
 }
 
-/// 读完上游的整段答复并转成 Responses JSON。
-async fn read_pipeline_json(
+/// 在发送成功头和记录成功前，检查 HTTP 200 内的业务终态以及目标协议对完整答复的校验结果。
+async fn read_pipeline_reply(
     response: &mut crate::protocol_proxy::UpstreamProxyResponse,
     responses_body: &Value,
-    live_request_id: Option<&str>,
+    dialect: &Dialect,
+    model: &str,
+    live_request_id: &str,
 ) -> anyhow::Result<(Value, Option<crate::request_log::RequestUsage>)> {
     let body = response.read_body().await?;
-    if super::capture::is_enabled()
-        && let Some(id) = live_request_id
-    {
-        super::capture::set_upstream_response(id, response.status_code, &body);
+    if super::capture::is_enabled() {
+        super::capture::set_upstream_response(live_request_id, response.status_code, &body);
     }
-    non_stream_body_to_responses(response.wire_api, &body, Some(responses_body))
+    let (responses, usage) =
+        non_stream_body_to_responses(response.wire_api, &body, Some(responses_body))?;
+    let reply = dialect.json_reply(&responses, model);
+    if let Some(message) = reply.pointer("/error/message").and_then(Value::as_str) {
+        anyhow::bail!("{message}");
+    }
+    Ok((reply, usage))
 }
 
-/// 上游答了 200 但读不出来或不是预期的格式（例如一段 HTML）：给客户端回 502 和原因，
-/// 请求日志记成失败，而不是直接断开连接、日志里还是 200。
+/// 上游 HTTP 200 包含失败终态或无法解析时，返回客户端协议的错误并记录失败。
 async fn write_bad_upstream(
     stream: &mut tokio::net::TcpStream,
     dialect: &Dialect,
@@ -1880,7 +1955,7 @@ async fn write_bad_upstream(
     error: &anyhow::Error,
     remote_addr_text: Option<&str>,
 ) -> anyhow::Result<()> {
-    let message = format!("上游答复无法解析：{error:#}");
+    let message = format!("上游答复异常：{error:#}");
     request_log.record_error("502 Bad Gateway", message.clone());
     log_gateway_failure(
         "gateway.claude_bad_upstream",
@@ -1898,6 +1973,7 @@ async fn write_bad_upstream(
 
 fn is_client_rejection(error: &anyhow::Error) -> bool {
     error.is::<crate::protocol_proxy::UnsupportedInputFile>()
+        || error.is::<crate::protocol_proxy::UnsupportedToolChoice>()
         || error.is::<crate::protocol_proxy::UnsupportedNativeWebSearch>()
         || error.is::<crate::protocol_proxy::UnsupportedEncryptedAgentContent>()
         || error
@@ -1963,16 +2039,20 @@ async fn write_native(
         if super::capture::is_enabled() {
             super::capture::set_upstream_response(&request_log.entry.id, response.status_code, &body);
         }
-        request_log.entry.usage = anthropic_usage(&body);
-        request_log.record_usage_json(&body);
+        let message = serde_json::from_slice::<Value>(&body).ok();
+        request_log.entry.usage = message.as_ref().and_then(anthropic_usage);
+        let failure = message
+            .as_ref()
+            .and_then(super::chat_outbound::response_failure);
         // 客户端要流式、上游没理会 stream:true 回了整段 JSON：拆成事件流再给，Claude Code 只认流。
         if wants_stream
-            && let Ok(message) = serde_json::from_slice::<Value>(&body)
+            && failure.is_none()
+            && let Some(message) = message.as_ref()
             && message.get("type").and_then(Value::as_str) == Some("message")
         {
             request_log.entry.stream = true;
             write_stream_headers(stream).await?;
-            let mut sse = anthropic_message_to_sse(&message);
+            let mut sse = anthropic_message_to_sse(message);
             if let Some(session) = active_redaction
                 && let Ok(text) = std::str::from_utf8(&sse)
             {
@@ -1996,8 +2076,8 @@ async fn write_native(
             super::capture::set_downstream_response(&request_log.entry.id, 200, &out_body);
         }
         write_http_response(stream, "200 OK", &response.content_type, &out_body).await?;
-        request_log.record_stream(None, None, None);
-        shutdown_downstream_after_delivery(stream, true).await?;
+        request_log.record_stream(failure.as_deref(), None, None);
+        shutdown_downstream_after_delivery(stream, failure.is_none()).await?;
         return Ok(());
     }
     write_stream_headers(stream).await?;
@@ -2073,6 +2153,7 @@ async fn write_native(
             write_downstream_stream_bytes(stream, &flushed, request_log).await?;
         }
     }
+    failure = failure.or(observer.failure.take());
     if failure.is_none() && !observer.stopped {
         failure = Some("上游在 message_stop 之前结束了响应流".to_string());
     }
@@ -2157,13 +2238,14 @@ fn log_gateway_failure(
 }
 
 /// 非流式 Anthropic 响应里的 usage。
-fn anthropic_usage(body: &[u8]) -> Option<crate::request_log::RequestUsage> {
-    let value: Value = serde_json::from_slice(body).ok()?;
+fn anthropic_usage(value: &Value) -> Option<crate::request_log::RequestUsage> {
     let usage = value.get("usage")?;
     let number = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
     let cached = number("cache_read_input_tokens");
     Some(crate::request_log::RequestUsage {
-        input_tokens: number("input_tokens") + cached + number("cache_creation_input_tokens"),
+        input_tokens: number("input_tokens")
+            .saturating_add(cached)
+            .saturating_add(crate::request_log::cache_creation_tokens(usage).unwrap_or(0)),
         output_tokens: number("output_tokens"),
         cached_tokens: cached,
         cached_tokens_known: usage
@@ -2171,10 +2253,7 @@ fn anthropic_usage(body: &[u8]) -> Option<crate::request_log::RequestUsage> {
             .and_then(Value::as_u64)
             .is_some(),
         reasoning_tokens: 0,
-        service_tier: value
-            .get("service_tier")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        service_tier: crate::request_log::response_service_tier(value).map(str::to_string),
     })
 }
 
@@ -2221,7 +2300,7 @@ fn restore_stream_chunk(
     out
 }
 
-/// 旁路观察原样转发的 Anthropic 事件流：只取 usage 和是否收到 message_stop。
+/// 旁路观察原样转发的 Anthropic 事件流，记录用量、错误与结束事件。
 const MAX_ANTHROPIC_OBSERVER_BUFFER_BYTES: usize = 512 * 1024;
 
 #[derive(Default)]
@@ -2229,8 +2308,11 @@ struct AnthropicSseObserver {
     buffer: String,
     started: bool,
     stopped: bool,
+    failure: Option<String>,
+    service_tier: Option<String>,
     input_tokens: u64,
     cached_tokens: u64,
+    cache_creation_tokens: u64,
     cached_tokens_known: bool,
     output_tokens: u64,
 }
@@ -2243,21 +2325,29 @@ impl AnthropicSseObserver {
         let Ok(event) = serde_json::from_str::<Value>(data.trim()) else {
             return;
         };
-        let usage = match event.get("type").and_then(Value::as_str) {
-            Some("message_start") => event.pointer("/message/usage"),
-            Some("message_delta") => event.get("usage"),
+        let message = match event.get("type").and_then(Value::as_str) {
+            Some("message_start") => &event["message"],
+            Some("message_delta") => &event,
             Some("message_stop") => {
                 self.stopped = true;
-                None
+                return;
             }
-            _ => None,
+            Some("error") => {
+                self.failure = super::chat_outbound::response_failure(&event);
+                return;
+            }
+            _ => return,
         };
-        if let Some(usage) = usage {
+        if let Some(tier) = crate::request_log::response_service_tier(message) {
+            self.service_tier = Some(tier.to_string());
+        }
+        if let Some(usage) = message.get("usage") {
             let number = |key: &str| usage.get(key).and_then(Value::as_u64);
             if let Some(input) = number("input_tokens") {
-                self.input_tokens = input
-                    + number("cache_read_input_tokens").unwrap_or(0)
-                    + number("cache_creation_input_tokens").unwrap_or(0);
+                self.input_tokens = input;
+            }
+            if let Some(created) = crate::request_log::cache_creation_tokens(usage) {
+                self.cache_creation_tokens = created;
             }
             if let Some(cached) = number("cache_read_input_tokens") {
                 self.cached_tokens = cached;
@@ -2324,14 +2414,19 @@ impl AnthropicSseObserver {
     }
 
     fn usage(&self) -> Option<crate::request_log::RequestUsage> {
-        (self.input_tokens > 0 || self.output_tokens > 0).then(|| {
+        // message_delta 可能只重报部分字段，先各自合并再加总一次。
+        let input_tokens = self
+            .input_tokens
+            .saturating_add(self.cached_tokens)
+            .saturating_add(self.cache_creation_tokens);
+        (input_tokens > 0 || self.output_tokens > 0).then(|| {
             crate::request_log::RequestUsage {
-                input_tokens: self.input_tokens,
+                input_tokens,
                 output_tokens: self.output_tokens,
                 cached_tokens: self.cached_tokens,
                 cached_tokens_known: self.cached_tokens_known,
                 reasoning_tokens: 0,
-                service_tier: None,
+                service_tier: self.service_tier.clone(),
             }
         })
     }
@@ -2735,9 +2830,9 @@ mod tests {
         (gateway, upstream)
     }
 
-    async fn send_dsh_chat(gateway: &GatewaySettings, header: &str, body: &Value) {
+    async fn send_dsh_chat(gateway: &GatewaySettings, header: &str, body: &Value) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let _client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
         let (mut server, _) = listener.accept().await.unwrap();
@@ -2756,6 +2851,290 @@ mod tests {
         )
         .await
         .unwrap();
+        drop(server);
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        response
+    }
+
+    #[tokio::test]
+    async fn image_edit_retry_preserves_source_and_mask_on_the_wire() {
+        use wiremock::{Mock, ResponseTemplate, matchers::path};
+
+        let (mut gateway, upstream) = dsh_responses_gateway().await;
+        let relay = &mut gateway.providers[0].relay;
+        relay.id = "edit-retry-fixture".into();
+        relay.model_list = "gpt-image-2".into();
+        Mock::given(path("/v1/images/edits"))
+            .respond_with(ResponseTemplate::new(422).set_body_json(json!({
+                "error":{"message":"Unknown parameter: quality","param":"quality"}
+            })))
+            .up_to_n_times(1)
+            .mount(&upstream)
+            .await;
+        Mock::given(path("/v1/images/edits"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "created":1,"data":[{"b64_json":"AA=="}]
+            })))
+            .mount(&upstream)
+            .await;
+        let mut edit = json!({
+            "model":"gpt-image-2", "prompt":"edit fixture", "quality":"high", "background":"auto",
+            "images":[{"file_id":"fixture-source"}], "mask":{"file_id":"fixture-mask"}
+        });
+        let body = serde_json::to_vec(&edit).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        handle_images(
+            &mut server,
+            &gateway,
+            &ToolId::Codex,
+            ImageRequest {
+                edits: true,
+                body: &body,
+                content_type: "application/json",
+                user_agent: None,
+            },
+            "POST",
+            "/gw/codex/v1/images/edits",
+            None,
+        )
+        .await
+        .unwrap();
+        let mut received = String::new();
+        client.read_to_string(&mut received).await.unwrap();
+        assert!(received.starts_with("HTTP/1.1 200"));
+        let requests = upstream.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].body_json::<Value>().unwrap(), edit);
+        edit.as_object_mut().unwrap().remove("quality");
+        assert_eq!(requests[1].body_json::<Value>().unwrap(), edit);
+    }
+
+    #[tokio::test]
+    async fn chat_http_rejects_failed_json_and_reads_crlf_responses_streams() {
+        use wiremock::{Mock, ResponseTemplate, matchers::path};
+
+        struct ResetLogPath;
+        impl Drop for ResetLogPath {
+            fn drop(&mut self) {
+                crate::request_log::set_request_log_path_for_tests(None);
+            }
+        }
+        let _guard = crate::request_log::request_log_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let path_override = temp.path().join("requests.jsonl");
+        crate::request_log::set_request_log_path_for_tests(Some(path_override.clone()));
+        let _reset = ResetLogPath;
+        let (mut gateway, upstream) = dsh_responses_gateway().await;
+        let relay_id = "chat-http-replies-fixture";
+        gateway.providers[0].relay.id = relay_id.into();
+        gateway.providers[0].price = Some(crate::gateway::store::ProviderPrice {
+            currency: "USD".into(),
+            input: 10.0,
+            output: 30.0,
+            fast_multiplier: Some(2.0),
+            ..Default::default()
+        });
+        upstream.reset().await;
+        Mock::given(path("/v1/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status":"failed","error":{"code":"invalid_prompt","message":"fixture denial"}
+            })))
+            .mount(&upstream)
+            .await;
+        for stream in [false, true] {
+            let request =
+                json!({"model":"m","stream":stream,"messages":[{"role":"user","content":"hi"}]});
+            let response = send_dsh_chat(&gateway, "", &request).await;
+            let (head, body) = response.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("HTTP/1.1 502"), "{head}");
+            let json: Value = serde_json::from_str(body).unwrap();
+            assert!(
+                json["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("fixture denial")
+            );
+            assert!(json.get("choices").is_none());
+        }
+
+        upstream.reset().await;
+        let event = json!({"type":"response.completed","response":{
+            "id":"r","status":"completed","service_tier":"priority",
+            "output":[{"id":"m","type":"message","role":"assistant","content":[{"type":"output_text","text":"crlf-ok"}]}],
+            "usage":{"input_tokens":1_000_000,"output_tokens":1_000_000}
+        }});
+        let stream =
+            format!("data: {{\"type\":\"response.created\"}}\r\n\r\ndata: {event}\r\n\r\n");
+        Mock::given(path("/v1/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(stream, "text/event-stream"))
+            .mount(&upstream)
+            .await;
+        let request = json!({"model":"m","messages":[{"role":"user","content":"hi"}]});
+        let response = send_dsh_chat(&gateway, "", &request).await;
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let json: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(json["choices"][0]["message"]["content"], "crlf-ok");
+        let mut streaming = request.clone();
+        streaming["stream"] = json!(true);
+        let response = send_dsh_chat(&gateway, "", &streaming).await;
+        assert!(response.starts_with("HTTP/1.1 200") && response.contains("crlf-ok"));
+        upstream.reset().await;
+        Mock::given(path("/v1/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&event["response"]))
+            .mount(&upstream)
+            .await;
+        assert!(
+            send_dsh_chat(&gateway, "", &request)
+                .await
+                .contains("crlf-ok")
+        );
+
+        let entries = crate::request_log::read_request_logs_at(&path_override, 100).unwrap();
+        let entries: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.relay_id == relay_id)
+            .collect();
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries.iter().filter(|entry| entry.success).count(), 3);
+        for entry in entries {
+            if entry.success {
+                let usage = entry.usage.as_ref().unwrap();
+                assert_eq!(usage.service_tier.as_deref(), Some("priority"));
+                let cost = crate::gateway::usage::entry_cost(entry, &gateway).unwrap();
+                assert!((cost.amount - 80.0).abs() < 1e-9);
+            } else {
+                assert_eq!(entry.status_code, 502);
+                assert!(entry.error.as_deref().unwrap().contains("fixture denial"));
+            }
+        }
+    }
+
+    fn reply_dialects() -> [Dialect; 3] {
+        [
+            Dialect::Anthropic,
+            Dialect::Chat {
+                include_usage: true,
+            },
+            Dialect::Gemini {
+                model: "m".into(),
+                stream: false,
+                include_thoughts: true,
+            },
+        ]
+    }
+
+    #[test]
+    fn all_dialects_preserve_failure_reasons_in_json_and_terminal_events() {
+        let chat = json!({"choices":[{"message":{"role":"assistant","refusal":"fixture denial"},
+            "finish_reason":"content_filter"}]});
+        let (filtered, _) = non_stream_body_to_responses(
+            UpstreamWireApi::ChatCompletions,
+            chat.to_string().as_bytes(),
+            None,
+        )
+        .unwrap();
+        for response in [
+            filtered,
+            json!({"status":"failed","error":{"code":"invalid_prompt","message":"fixture denial"}}),
+        ] {
+            for dialect in reply_dialects() {
+                let reply = dialect.json_reply(&response, "m");
+                assert!(
+                    reply["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("fixture denial")
+                );
+                let event = json!({"type":"response.completed","response":response});
+                let mut converter = dialect.converter("m", 0);
+                let output = converter.push_bytes(format!("data: {event}\n\n").as_bytes());
+                assert!(converter.failure().unwrap().contains("fixture denial"));
+                assert!(
+                    String::from_utf8(output)
+                        .unwrap()
+                        .contains("fixture denial")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn converted_cache_reads_writes_and_priority_agree_across_dialects() {
+        let source = json!({
+            "id":"msg1", "model":"m","role":"assistant","type":"message","stop_reason":"end_turn",
+            "content":[{"type":"text","text":"ok"}],
+            "usage":{"input_tokens":10,"cache_read_input_tokens":80,"output_tokens":5,"service_tier":"priority",
+                "cache_creation":{"ephemeral_5m_input_tokens":7,"ephemeral_1h_input_tokens":3}}
+        });
+        let (mut response, usage) = non_stream_body_to_responses(
+            UpstreamWireApi::AnthropicMessages,
+            source.to_string().as_bytes(),
+            None,
+        )
+        .unwrap();
+        let logged = usage.unwrap();
+        assert_eq!(
+            (
+                logged.input_tokens,
+                logged.cached_tokens,
+                logged.output_tokens
+            ),
+            (100, 80, 5)
+        );
+        assert_eq!(logged.service_tier.as_deref(), Some("priority"));
+        assert_eq!(response["service_tier"], "priority");
+        response["usage"]["cache_creation_input_tokens"] = json!(10);
+        let event = json!({"type":"response.completed","response":response});
+        let sse = format!("data: {{\"type\":\"response.created\"}}\n\r\ndata: {event}\r\n\r\n");
+        for body in [response.to_string(), sse.clone()] {
+            let (_, usage) =
+                non_stream_body_to_responses(UpstreamWireApi::Responses, body.as_bytes(), None)
+                    .unwrap();
+            let usage = usage.unwrap();
+            assert_eq!(usage.service_tier.as_deref(), Some("priority"));
+            assert_eq!(
+                (usage.input_tokens, usage.cached_tokens, usage.output_tokens),
+                (100, 80, 5)
+            );
+        }
+        for dialect in reply_dialects() {
+            let reply = dialect.json_reply(&response, "m");
+            match dialect {
+                Dialect::Chat { .. } => {
+                    assert_eq!(reply["usage"]["prompt_tokens"], 100);
+                    assert_eq!(reply["usage"]["prompt_tokens_details"]["cached_tokens"], 80);
+                    assert_eq!(reply["usage"]["total_tokens"], 105);
+                }
+                Dialect::Gemini { .. } => {
+                    assert_eq!(reply["usageMetadata"]["promptTokenCount"], 100);
+                    assert_eq!(reply["usageMetadata"]["cachedContentTokenCount"], 80);
+                    assert_eq!(reply["usageMetadata"]["totalTokenCount"], 105);
+                }
+                Dialect::Anthropic => {
+                    assert_eq!(reply["usage"]["input_tokens"], 10);
+                    assert_eq!(reply["usage"]["cache_read_input_tokens"], 80);
+                    assert_eq!(reply["usage"]["cache_creation_input_tokens"], 10);
+                }
+            }
+            let mut converter = dialect.converter("m", 0);
+            for chunk in sse.as_bytes().chunks(3) {
+                converter.push_bytes(chunk);
+            }
+            converter.finish();
+            assert_eq!(converter.failure(), None);
+            let usage = converter.usage().unwrap();
+            assert_eq!(usage.service_tier.as_deref(), Some("priority"));
+            assert_eq!(
+                (usage.input_tokens, usage.cached_tokens, usage.output_tokens),
+                (100, 80, 5)
+            );
+        }
     }
 
     #[tokio::test]
@@ -3173,6 +3552,29 @@ mod tests {
     }
 
     #[test]
+    fn native_observer_merges_partial_usage_and_keeps_errors_after_stop() {
+        let mut observer = AnthropicSseObserver::default();
+        let start = json!({"type":"message_start","message":{"usage":{
+            "input_tokens":10,"output_tokens":1,"service_tier":"priority",
+            "cache_read_input_tokens":80,"cache_creation_input_tokens":10,
+            "cache_creation":{"ephemeral_5m_input_tokens":7,"ephemeral_1h_input_tokens":3}
+        }}});
+        let delta = json!({"type":"message_delta","usage":{"input_tokens":10,"output_tokens":5}});
+        let denied = json!({"type":"error","error":{"message":"denied"}});
+        for event in [start, delta, denied, json!({"type":"message_stop"})] {
+            observer.push(format!("data: {event}\r\n\r\n").as_bytes());
+        }
+        let usage = observer.usage().unwrap();
+        assert_eq!(
+            (usage.input_tokens, usage.cached_tokens, usage.output_tokens),
+            (100, 80, 5)
+        );
+        assert_eq!(usage.service_tier.as_deref(), Some("priority"));
+        assert!(observer.stopped);
+        assert_eq!(observer.failure.as_deref(), Some("denied"));
+    }
+
+    #[test]
     fn anthropic_request_usage_preserves_cache_presence() {
         for (cached, known) in [
             (None, false),
@@ -3182,13 +3584,52 @@ mod tests {
             if let Some(cached) = cached {
                 usage["cache_read_input_tokens"] = json!(cached);
             }
-            let body = serde_json::to_vec(&json!({"usage":usage})).unwrap();
+            let body = json!({"usage":usage});
             assert_eq!(anthropic_usage(&body).unwrap().cached_tokens_known, known);
             let mut observer = AnthropicSseObserver::default();
             let event = json!({"type":"message_start","message":{"usage":usage}});
             observer.push(format!("data: {event}\n\n").as_bytes());
             assert_eq!(observer.usage().unwrap().cached_tokens_known, known);
         }
+    }
+
+    #[tokio::test]
+    async fn anthropic_request_usage_records_native_http_200_errors_as_failures() {
+        let denied =
+            json!({"type":"error","error":{"type":"invalid_request_error","message":"denied"}});
+        let response = NativeAnthropicResponse {
+            status_code: 200,
+            content_type: JSON.into(),
+            retry_after: None,
+            is_stream: false,
+            buffered_body: None,
+            response: Some(reqwest::Response::from(http::Response::new(
+                denied.to_string(),
+            ))),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let mut log = ProxyRequestLog::begin_with("POST", "/v1/messages", None, None, true);
+        write_native(
+            &mut server,
+            &mut log,
+            &Default::default(),
+            response,
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).await.unwrap();
+        let (_, body) = reply.split_once("\r\n\r\n").unwrap();
+        assert_eq!(serde_json::from_str::<Value>(body).unwrap(), denied);
+        assert!(!log.entry.success);
+        assert!(log.entry.error.as_deref().unwrap().contains("denied"));
     }
 
     #[tokio::test]

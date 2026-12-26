@@ -191,7 +191,7 @@ fn stepwise_script_uses_the_floating_panel_entrypoint() {
 fn stepwise_runtime_bumps_version_when_reinjection_contract_changes() {
     let script = assets::stepwise_script();
 
-    assert!(script.contains("const SCRIPT_VERSION = \"2.0.8\";"));
+    assert!(script.contains("const SCRIPT_VERSION = \"2.0.9\";"));
 }
 
 #[test]
@@ -2384,7 +2384,7 @@ fn injection_script_ignores_stale_backend_settings_responses() {
     assert!(script.contains("const seq = codexPlusBackendSettingsSeq"));
     assert!(script.contains("if (seq !== codexPlusBackendSettingsSeq)"));
     assert!(script.contains("const seq = ++codexPlusBackendSettingsSeq"));
-    assert!(script.contains("if (seq === codexPlusBackendSettingsSeq)"));
+    assert!(script.contains("if (isolated && seq === codexPlusBackendSettingsSeq)"));
 }
 
 #[test]

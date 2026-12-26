@@ -9,6 +9,9 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::script_market::MarketScript;
+use package::PackageTransaction;
+
+pub(crate) mod package;
 
 pub const BOOTSTRAP_SCRIPT: &str = include_str!("../../../assets/inject/user-scripts-bootstrap.js");
 const RUNTIME_SCRIPT: &str = include_str!("../../../assets/inject/user-scripts-runtime.js");
@@ -92,10 +95,11 @@ pub async fn reload_scripts_at(
     let bundle = manager.build_reload_bundle()?;
     // 拓展重载后旧后台的方法表、配置都过期了：先全部停掉，下次调用按新代码重起。
     crate::extension_backend::stop_all(manager).await;
-    let inventory = apply_scripts_at(websocket, manager, bundle, Some(Duration::from_secs(15)), |broken| {
+    let status = apply_scripts_at(websocket, manager, bundle, Some(Duration::from_secs(15)), |broken| {
         manager.reload_bundle(broken)
     })
     .await?;
+    let inventory = manager.inventory_after_evaluation(&status, None)?;
     // 页内重载成功：拓展又在跑了。退回整页刷新（mode 为 page）的由新页面的初始化去记。
     if inventory["reload_mode"] != "page" {
         manager.end_skipped_session()?;
@@ -109,14 +113,11 @@ pub async fn load_scripts_at(
 ) -> anyhow::Result<Value> {
     // 页面重新加载：上一个页面的后台不再有人用。
     crate::extension_backend::stop_all(manager).await;
-    // 跳过标记只消费一次：注入包因语法错误重拼时沿用这次的结果。
-    let skip = manager.consume_skip_next_start()?;
+    // 只在页面确认初始化成功后消费。组包、联机、求值异常或任务取消都保留标记。
+    let skip = manager.try_load_config()?.skip_next_start;
     let bundle = manager.initial_bundle(skip, &BrokenScripts::new())?;
-    let inventory = apply_scripts_at(websocket, manager, bundle, None, |broken| manager.initial_bundle(skip, broken)).await?;
-    if let Some(ran) = inventory.get("initial_ran").and_then(Value::as_bool) {
-        manager.settle_initial_load(inventory["reload_mode"] == "skipped", ran)?;
-    }
-    Ok(inventory)
+    let status = apply_scripts_at(websocket, manager, bundle, None, |broken| manager.initial_bundle(skip, broken)).await?;
+    manager.inventory_after_evaluation(&status, Some(skip))
 }
 
 /// 把注入包交给页面执行。`rebuild`：注入包整体解析失败时，按「语法有错的脚本」表重拼一份。
@@ -144,14 +145,7 @@ async fn apply_scripts_at(
         }
         outcome => outcome?,
     };
-    let result = parse_live_runtime_status_response(&response)?;
-    let mut inventory = manager.inventory_with_runtime_status(result.get("scripts"))?;
-    inventory["reload_mode"] = result["mode"].clone();
-    // 首个页面的注入包会报告这次有没有真的初始化页面（见 build_initial_bundle）。
-    if let Some(ran) = result.get("ran") {
-        inventory["initial_ran"] = ran.clone();
-    }
-    Ok(inventory)
+    parse_live_runtime_status_response(&response)
 }
 
 async fn evaluate_bundle(websocket: &str, bundle: &str, reload_timeout: Option<Duration>) -> anyhow::Result<Value> {
@@ -223,8 +217,16 @@ fn parse_live_runtime_status_response(response: &Value) -> anyhow::Result<Value>
     Ok(status)
 }
 
+/// 只有用户主动编辑开关时才允许从损坏的配置恢复；启动迁移、同步和运行时都必须保留原件。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConfigRead {
+    Strict,
+    Inspect,
+    RepairSwitch,
+}
+
 /// 见 [`UserScriptManager::lock_for_update`]。文件关闭时文件锁随之释放。
-struct ConfigUpdateGuard<'a> {
+pub(crate) struct ConfigUpdateGuard<'a> {
     _process: std::sync::MutexGuard<'a, ()>,
     _file: fs::File,
 }
@@ -375,81 +377,85 @@ impl UserScriptManager {
         serde_json::to_value(settings).unwrap_or_default()
     }
 
+    /// 保留只读接口。读取失败时暂停执行，不能把丢失的停用记录当成首次安装。
     pub fn load_config(&self) -> UserScriptConfig {
         let _guard = self.config_lock.lock().unwrap();
-        self.load_config_unlocked()
+        self.read_config_unlocked(ConfigRead::Inspect).unwrap_or_else(|error| {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "user_scripts.config_read_failed",
+                json!({ "error": format!("{error:#}") }),
+            );
+            UserScriptConfig { enabled: false, ..Default::default() }
+        })
     }
 
-    fn load_config_unlocked(&self) -> UserScriptConfig {
-        let Ok(text) = fs::read_to_string(&self.config_path) else {
-            return UserScriptConfig::default();
-        };
-        let Ok(Value::Object(raw)) = serde_json::from_str::<Value>(&text) else {
-            return UserScriptConfig::default();
-        };
-        self.config_from_raw(&raw)
+    fn try_load_config(&self) -> anyhow::Result<UserScriptConfig> {
+        let _guard = self.config_lock.lock().unwrap();
+        self.read_config_unlocked(ConfigRead::Strict)
     }
 
     /// 所有写入都持有同一把文件锁，避免独立管理器改写同一个临时文件。
-    fn lock_for_update(&self) -> anyhow::Result<ConfigUpdateGuard<'_>> {
+    pub(crate) fn lock_for_update(&self) -> anyhow::Result<ConfigUpdateGuard<'_>> {
         let process = self.config_lock.lock().unwrap();
         let mut path = self.config_path.clone().into_os_string();
         path.push(".lock");
-        if let Some(parent) = self.config_path.parent() {
-            fs::create_dir_all(parent).with_context(|| {
-                format!("failed to create user script config directory {}", parent.display())
-            })?;
-        }
-        let path = PathBuf::from(path);
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&path)
-            .with_context(|| format!("failed to open user script config lock {}", path.display()))?;
-        fs2::FileExt::lock_exclusive(&file)
-            .with_context(|| format!("failed to acquire user script config lock {}", path.display()))?;
+        let file = package::lock_file(&PathBuf::from(path))?;
         Ok(ConfigUpdateGuard { _process: process, _file: file })
     }
 
-    /// 读改写用的加载。只读的地方读不出来可以先按默认值看（[`Self::load_config_unlocked`]），
-    /// 但读改写不行：按默认值改完写回去，停用标记、拓展配置（含密钥）、市场安装记录就全没了。
-    ///
-    /// - 文件不存在（第一次用）：从默认值开始；
-    /// - 读不出来（文件正被占用、权限问题）：报错，这次改动不保存，文件原样留着；
-    /// - 内容不是合法的配置（写坏了、被手改坏了）：先把原文件另存为 `<文件名>.corrupt-<时间戳>` 再从默认值开始，
-    ///   这样既不卡死后续的启停操作，原来的内容也还找得回来。
-    fn load_config_for_update(&self) -> anyhow::Result<UserScriptConfig> {
+    pub(crate) fn load_config_for_update(&self) -> anyhow::Result<UserScriptConfig> {
+        self.read_config_unlocked(ConfigRead::Strict)
+    }
+
+    fn read_config_unlocked(&self, mode: ConfigRead) -> anyhow::Result<UserScriptConfig> {
         let text = match fs::read_to_string(&self.config_path) {
             Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(UserScriptConfig::default()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                && fs::symlink_metadata(&self.config_path).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(UserScriptConfig::default());
+            }
             Err(error) => {
                 return Err(error).with_context(|| {
-                    format!("读取拓展配置 {} 失败，这次改动没有保存，请稍后重试", self.config_path.display())
+                    format!("读取拓展配置 {} 失败，已暂停拓展，这次改动没有保存，请稍后重试", self.config_path.display())
                 });
             }
         };
-        if let Ok(Value::Object(raw)) = serde_json::from_str::<Value>(&text) {
-            return Ok(self.config_from_raw(&raw));
+        let raw = serde_json::from_str::<Map<String, Value>>(&text).ok();
+        if let Some(raw) = &raw {
+            let flags_valid = ["enabled", "skip_next_start", "skipped_session"]
+                .iter().all(|key| raw.get(*key).is_none_or(Value::is_boolean));
+            let scripts_valid = ["scripts", "claude_scripts"].iter().all(|key| {
+                raw.get(*key).is_none_or(|value| value.as_object().is_some_and(|map| map.values().all(Value::is_boolean)))
+            });
+            if flags_valid && scripts_valid {
+                return Ok(self.config_from_raw(raw));
+            }
         }
-        if !text.trim().is_empty() {
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_secs())
-                .unwrap_or_default();
+        if mode == ConfigRead::Strict {
+            anyhow::bail!("拓展配置 {} 损坏，已暂停拓展，这次改动没有保存", self.config_path.display());
+        }
+        if mode == ConfigRead::RepairSwitch && !text.is_empty() {
             let mut backup = self.config_path.clone().into_os_string();
-            backup.push(format!(".corrupt-{stamp}"));
-            let backup = PathBuf::from(backup);
-            fs::copy(&self.config_path, &backup).with_context(|| {
+            backup.push(format!(".corrupt-{}", uuid::Uuid::new_v4()));
+            crate::settings::atomic_write_secret(&PathBuf::from(backup), text.as_bytes()).with_context(|| {
                 format!("拓展配置 {} 已损坏，另存备份失败，这次改动没有保存", self.config_path.display())
             })?;
-            let _ = crate::diagnostic_log::append_diagnostic_log(
-                "user_scripts.config_corrupt",
-                json!({ "path": self.config_path.display().to_string(), "backup": backup.display().to_string() }),
-            );
         }
-        Ok(UserScriptConfig::default())
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "user_scripts.config_corrupt",
+            json!({ "path": self.config_path.display().to_string(), "paused": true }),
+        );
+        let mut config = raw.as_ref().map(|raw| self.config_from_raw(raw)).unwrap_or_default();
+        config.enabled = false;
+        if mode == ConfigRead::RepairSwitch {
+            // 两个宿主的单项开关都可能丢失。修复一个开关不能顺便重新启用其余脚本。
+            for script in self.scan_script_files(&config)? {
+                config.scripts.entry(script.key.clone()).or_insert(false);
+                config.claude_scripts.entry(script.key).or_insert(false);
+            }
+        }
+        Ok(config)
     }
 
     fn config_from_raw(&self, raw: &Map<String, Value>) -> UserScriptConfig {
@@ -476,16 +482,18 @@ impl UserScriptManager {
     }
 
     fn save_config_unlocked(&self, config: &UserScriptConfig) -> anyhow::Result<()> {
-        crate::extension_backend::invalidate_scan_cache();
-        crate::settings::atomic_write(
+        crate::settings::atomic_write_secret(
             &self.config_path,
             serde_json::to_string_pretty(config)?.as_bytes(),
-        )
+        )?;
+        crate::extension_backend::invalidate_scan_cache();
+        crate::extension_backend::stop_disabled(self, config);
+        Ok(())
     }
 
     pub fn set_global_enabled(&self, enabled: bool) -> anyhow::Result<UserScriptConfig> {
         let _guard = self.lock_for_update()?;
-        let mut config = self.load_config_for_update()?;
+        let mut config = self.read_config_unlocked(ConfigRead::RepairSwitch)?;
         config.enabled = enabled;
         self.save_config_unlocked(&config)?;
         Ok(config)
@@ -499,8 +507,7 @@ impl UserScriptManager {
         Ok(config)
     }
 
-    /// Consume the one-shot safe-start marker before building the first-page bundle.
-    /// The marker is cleared only after the updated configuration is persisted.
+    /// 显式消费一次跳过标记。正常页面注入由 settle_initial_load 在成功后消费。
     pub fn consume_skip_next_start(&self) -> anyhow::Result<bool> {
         let _guard = self.lock_for_update()?;
         let mut config = self.load_config_for_update()?;
@@ -516,12 +523,16 @@ impl UserScriptManager {
     ///
     /// - 初始化了、且是跳过拓展的空包：这一场会话没有拓展，记下 `skipped_session`；
     /// - 初始化了、加载的是正常的拓展包：拓展在跑了，清掉 `skipped_session`；
-    /// - 没初始化（页面早就初始化过）却消费了跳过标记：这次什么也没跳过，把标记还回去，留给真正的下一次启动。
+    /// - 页面已经初始化过：保留待消费标记以及用户在等待期间做的改动。
     pub fn settle_initial_load(&self, skipped: bool, ran: bool) -> anyhow::Result<()> {
-        self.update_skip_state(|config| match (ran, skipped) {
-            (true, skipped) => config.skipped_session = skipped,
-            (false, true) => config.skip_next_start = true,
-            (false, false) => {}
+        if !ran {
+            return Ok(());
+        }
+        self.update_skip_state(|config| {
+            if skipped {
+                config.skip_next_start = false;
+            }
+            config.skipped_session = skipped;
         })
     }
 
@@ -551,7 +562,7 @@ impl UserScriptManager {
 
     pub fn set_script_enabled(&self, key: &str, enabled: bool) -> anyhow::Result<UserScriptConfig> {
         let _guard = self.lock_for_update()?;
-        let mut config = self.load_config_for_update()?;
+        let mut config = self.read_config_unlocked(ConfigRead::RepairSwitch)?;
         // 有设置字段的内置拓展：开关就是那个设置项，写设置，不在用户脚本配置里另记一份
         // （顺手清掉旧版本记下的停用标记，免得它在没有入口的地方一直压着功能）。
         let setting = key
@@ -612,9 +623,12 @@ impl UserScriptManager {
         let Some(file_name) = key.strip_prefix("user:").filter(|value| !value.is_empty()) else {
             anyhow::bail!("only user scripts can be deleted");
         };
-        if file_name.contains(['/', '\\']) || file_name == "." || file_name == ".." {
+        if file_name.contains(['/', '\\'])
+            || std::path::Path::new(file_name).file_name() != Some(std::ffi::OsStr::new(file_name))
+        {
             anyhow::bail!("invalid user script key");
         }
+        let _guard = self.lock_for_update()?;
         let path = self.user_dir.join(file_name);
         let canonical_user_dir = self
             .user_dir
@@ -629,27 +643,33 @@ impl UserScriptManager {
                     self.user_dir.display()
                 )
             })?;
-        if path.exists() {
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => Some(metadata),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).context("无法检查用户脚本"),
+        };
+        if metadata.as_ref().is_some_and(|metadata| metadata.file_type().is_symlink()) {
+            // 只移除目录项本身，不能把解开链接后的真实脚本或拓展包送进废纸篓。
+            fs::remove_file(&path).context("无法移除脚本符号链接")?;
+        } else if let Some(metadata) = metadata {
             let canonical_path = path
                 .canonicalize()
                 .with_context(|| format!("failed to resolve user script {}", path.display()))?;
-            if !canonical_path.starts_with(&canonical_user_dir) {
+            if canonical_path.parent() != Some(canonical_user_dir.as_path()) {
                 anyhow::bail!("refusing to delete script outside user script directory");
             }
-            if canonical_path.is_dir() {
+            if metadata.is_dir() {
                 // 拓展包是文件夹（#2919）：不做递归删除，整个移进废纸篓，可以找回。
-                // 符号链接指向目录时 canonicalize 已解开，上面的目录归属检查同样适用。
-                crate::gateway::sessions::move_to_trash(&canonical_path, trash_dir).with_context(|| {
+                crate::gateway::sessions::move_to_trash(&path, trash_dir).with_context(|| {
                     format!("拓展包移进废纸篓失败：{}", canonical_path.display())
                 })?;
             } else {
-                fs::remove_file(&canonical_path).with_context(|| {
+                fs::remove_file(&path).with_context(|| {
                     format!("failed to delete user script {}", canonical_path.display())
                 })?;
             }
         }
 
-        let _guard = self.lock_for_update()?;
         let mut config = self.load_config_for_update()?;
         config.scripts.remove(key);
         config.claude_scripts.remove(key);
@@ -931,7 +951,7 @@ impl UserScriptManager {
 
     /// 启用中、清单无误的拓展包的常驻后台：(拓展 id, 后台脚本, 生效配置)。
     pub fn enabled_extension_backend(&self, key: &str) -> anyhow::Result<(String, PathBuf, Value)> {
-        let config = self.load_config();
+        let config = self.try_load_config()?;
         if !config.enabled {
             anyhow::bail!("本地拓展整体已关闭");
         }
@@ -964,7 +984,7 @@ impl UserScriptManager {
 
     /// 只下发 Claude Mods 的声明；不包含配置值、后台脚本或其它本机路径。
     pub fn enabled_claude_extensions(&self) -> anyhow::Result<Vec<crate::extension_claude::EnabledClaudeExtension>> {
-        let config = self.load_config();
+        let config = self.try_load_config()?;
         if !self.claude_extensions_enabled() {
             return Ok(Vec::new());
         }
@@ -992,7 +1012,9 @@ impl UserScriptManager {
         if !self.claude_extensions_enabled() {
             return Vec::new();
         }
-        let config = self.load_config();
+        let Ok(config) = self.try_load_config() else {
+            return Vec::new();
+        };
         let Ok(scripts) = self.scan_script_files(&config) else {
             return Vec::new();
         };
@@ -1033,7 +1055,7 @@ impl UserScriptManager {
         if !self.claude_extensions_enabled() {
             anyhow::bail!("Claude Desktop 拓展已关闭");
         }
-        let config = self.load_config();
+        let config = self.try_load_config()?;
         let script = self.scan_script_files(&config)?
             .into_iter()
             .find(|script| script.key == key)
@@ -1127,7 +1149,7 @@ impl UserScriptManager {
 
     /// 启用中、清单无误、声明了技能 / 子 agent / MCP 服务器 / 全局指令的拓展包。
     pub fn enabled_codex_assets(&self) -> anyhow::Result<Vec<crate::extension_codex::EnabledCodexAssets>> {
-        let config = self.load_config();
+        let config = self.try_load_config()?;
         if !config.enabled {
             return Ok(Vec::new());
         }
@@ -1283,15 +1305,25 @@ impl UserScriptManager {
     ///
     /// 供「对话造拓展」使用，所以校验从严：只能写 user 目录、只能写包内相对路径、
     /// 同名目录必须是同 id 的拓展包（不会接管别的目录）、单文件与总量有上限。
-    /// 清单最后写，写入中途失败时旧清单仍在。不删除包里已有的其他文件。
-    /// 返回脚本 key 与清单校验结果（`error` 非空表示包写好了但不会被加载）。
+    /// 在同卷暂存完整候选包再切换，增量编辑保留未涉及的文件。
+    /// 首次创建的无效草稿仍返回 manifestError 供下一轮修复，不能用它替换有效包。
     pub fn write_extension_package(&self, write: &ExtensionWrite) -> anyhow::Result<Value> {
         self.write_extension_fields(write, None)
     }
 
     pub(crate) fn write_extension_fields(&self, write: &ExtensionWrite, supplied: Option<&Map<String, Value>>) -> anyhow::Result<Value> {
+        let _guard = self.lock_for_update()?;
+        self.write_extension_unlocked(write, supplied, |_| Ok(()))
+    }
+
+    /// 调用方持有 lock_for_update。配套包在发布前可将开关和旧版迁移纳入同一事务。
+    pub(crate) fn write_extension_unlocked(
+        &self,
+        write: &ExtensionWrite,
+        supplied: Option<&Map<String, Value>>,
+        before_publish: impl FnOnce(&mut PackageTransaction) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Value> {
         validate_extension_id(&write.id)?;
-        crate::extension_backend::invalidate_scan_cache();
         let file_count = write.files.len() + write.assets.len();
         if file_count == 0 || file_count > EXTENSION_WRITE_MAX_FILES {
             anyhow::bail!("files 需要 1~{EXTENSION_WRITE_MAX_FILES} 个文件");
@@ -1387,41 +1419,42 @@ impl UserScriptManager {
             .user_dir
             .canonicalize()
             .context("无法解析用户脚本目录")?;
-        let directory = root.join(&write.id);
+        let target = root.join(&write.id);
         let fresh_manifest = || json!({"id": write.id, "engines": {"codexpp": EXTENSION_API_VERSION}});
-        let (mut manifest, supplied) = match fs::symlink_metadata(&directory) {
+        let (mut manifest, supplied, replacing) = match fs::symlink_metadata(&target) {
             Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-                anyhow::bail!("{} 已存在且不是普通目录，未写入", directory.display());
+                anyhow::bail!("{} 已存在且不是普通目录，未写入", target.display());
             }
             Ok(_) => {
-                let manifest = directory.join(EXTENSION_MANIFEST_FILE);
+                let manifest = target.join(EXTENSION_MANIFEST_FILE);
+                if fs::symlink_metadata(&manifest).is_ok_and(|metadata| !metadata.is_file()) {
+                    anyhow::bail!("已有拓展清单不是普通文件，未覆盖");
+                }
                 let bytes = fs::read(&manifest).with_context(|| format!(
-                    "{} 已存在但不是 id 为 {} 的拓展包，未覆盖", directory.display(), write.id
+                    "{} 已存在但不是 id 为 {} 的拓展包，未覆盖", target.display(), write.id
                 ))?;
                 let existing: Value = serde_json::from_slice(&bytes).context("已有拓展清单不是合法 JSON，未覆盖")?;
                 if existing["id"].as_str() != Some(write.id.as_str()) {
                     anyhow::bail!(
                         "{} 已存在但不是 id 为 {} 的拓展包，未覆盖",
-                        directory.display(),
+                        target.display(),
                         write.id
                     );
                 }
                 // 只有对话增量编辑才继承省略的声明；整包替换不能复活已经撤销的钩子和任务。
-                if supplied.is_some() { (existing, supplied) } else { (fresh_manifest(), None) }
+                if supplied.is_some() { (existing, supplied, true) } else { (fresh_manifest(), None, true) }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir(&directory)
-                    .with_context(|| format!("无法创建拓展目录 {}", directory.display()))?;
-                (fresh_manifest(), None)
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (fresh_manifest(), None, false),
             Err(error) => return Err(error).context("无法检查拓展目录"),
         };
         let provided = |key: &str| supplied.is_none_or(|fields| fields.contains_key(key));
         if provided("routes") && !manifest["permissions"].is_null() && !manifest["permissions"].is_object() {
             anyhow::bail!("已有清单的 permissions 不是对象，未覆盖");
         }
+        let staging = package::WriteStaging::new(&root, replacing.then_some(target.as_path()))?;
+        let directory = &staging.candidate;
         for (path, content) in &write.files {
-            ensure_safe_package_parent(&directory, path)?;
+            ensure_safe_package_parent(directory, path)?;
             let target = directory.join(path);
             if fs::symlink_metadata(&target).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
                 anyhow::bail!("{path} 是符号链接，未写入");
@@ -1430,7 +1463,7 @@ impl UserScriptManager {
                 .with_context(|| format!("无法写入 {path}"))?;
         }
         for (path, bytes) in &asset_bytes {
-            ensure_safe_package_parent(&directory, path)?;
+            ensure_safe_package_parent(directory, path)?;
             let target = directory.join(path);
             if fs::symlink_metadata(&target).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
                 anyhow::bail!("{path} 是符号链接，未写入");
@@ -1484,10 +1517,17 @@ impl UserScriptManager {
             serde_json::to_string_pretty(&manifest)?.as_bytes(),
         )
         .context("无法写入拓展清单")?;
-        let package = load_extension_package(&directory);
+        let package = load_extension_package(directory);
+        if let Some(error) = &package.error
+            && replacing && load_extension_package(&target).error.is_none()
+        {
+            anyhow::bail!("新拓展清单校验失败，已保留原版本：{error}");
+        }
+        staging.publish(&target, replacing, before_publish)?;
+        crate::extension_backend::invalidate_scan_cache();
         Ok(json!({
             "key": extension_package_key(&write.id),
-            "directory": directory.to_string_lossy(),
+            "directory": target.to_string_lossy(),
             "manifestError": package.error,
         }))
     }
@@ -1533,7 +1573,7 @@ impl UserScriptManager {
         &self,
         runtime_status: Option<&Value>,
     ) -> anyhow::Result<Value> {
-        let config = self.load_config();
+        let config = self.try_load_config()?;
         let scripts = self.scan_scripts(&config, runtime_status)?;
         Ok(json!({
             "builtins": self.builtin_extensions()?,
@@ -1599,7 +1639,7 @@ impl UserScriptManager {
 
     /// 声明了 `dsh` 的拓展包：(脚本 key, 拓展 id, dsh 插件目录, 是否启用, 版本)。不合法的包跳过。
     pub fn extension_dsh_plugins(&self) -> anyhow::Result<Vec<(String, String, PathBuf, bool, String)>> {
-        let config = self.load_config();
+        let config = self.try_load_config()?;
         Ok(self
             .scan_script_files(&config)?
             .into_iter()
@@ -1712,7 +1752,7 @@ impl UserScriptManager {
     /// `broken`：语法有错的脚本（key → 报错）。它们的源码不进注入包，换成一句抛出该报错的占位，
     /// 于是只有这一个脚本显示为加载失败，其余照常加载。
     fn build_enabled_bundle_with(&self, broken: &BrokenScripts) -> anyhow::Result<String> {
-        let config = self.load_config();
+        let config = self.try_load_config()?;
         // 内置拓展的停用 / 顶替状态总要下发（用户脚本总开关关着也一样），页面据此装上 / 卸下内置功能。
         let builtin_state = format!(
             "window.__codexPlusBuiltinExtensionState = {}; try {{ window.__codexPlusSyncBuiltinExtensions?.(); }} catch {{}}",
@@ -1752,8 +1792,31 @@ impl UserScriptManager {
 
     /// 页面启动与桥接恢复只能初始化一次，不能清理旧脚本或触发刷新。
     pub fn build_initial_bundle(&self) -> anyhow::Result<String> {
-        let skip_next_start = self.consume_skip_next_start()?;
+        let skip_next_start = self.try_load_config()?.skip_next_start;
         self.initial_bundle(skip_next_start, &BrokenScripts::new())
+    }
+
+    pub(crate) fn load_initial_with(&self, evaluate: impl FnOnce(&str) -> anyhow::Result<Value>) -> anyhow::Result<Value> {
+        let skip = self.try_load_config()?.skip_next_start;
+        let response = evaluate(&self.initial_bundle(skip, &BrokenScripts::new())?)?;
+        let status = parse_live_runtime_status_response(&response).unwrap_or(response);
+        self.inventory_after_evaluation(&status, Some(skip))
+    }
+
+    fn inventory_after_evaluation(&self, status: &Value, initial_skip: Option<bool>) -> anyhow::Result<Value> {
+        // 先完成可能失败的清单读取，最后才消费标记。重复请求、缺失或不匹配的回执都不能消费。
+        let mut inventory = self.inventory_with_runtime_status(status.get("scripts"))?;
+        inventory["reload_mode"] = status["mode"].clone();
+        if let Some(skip) = initial_skip {
+            let expected_mode = if skip { "skipped" } else { "scripts" };
+            let ran = status["ran"] == true && status["mode"] == expected_mode;
+            inventory["initial_ran"] = json!(ran);
+            self.settle_initial_load(skip, ran)?;
+            if ran && skip {
+                inventory["skip_next_start"] = json!(false);
+            }
+        }
+        Ok(inventory)
     }
 
     /// 首个页面的注入包。`skip`：这次跳过拓展（跳过标记由调用方消费，重拼时不再消费第二次）。

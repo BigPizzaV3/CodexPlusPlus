@@ -72,11 +72,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "macOS 分支：用 open 启动 Codex.app",
     ),
     (
-        "crates/codex-plus-core/src/launcher.rs",
-        "let _ = Command::new(executable)",
-        "macOS 退出清理命令，非 macOS 时命令为空直接返回",
-    ),
-    (
         "apps/codex-plus-manager/src-tauri/src/computer_use_commands.rs",
         "Command::new(\"open\").arg(&app_path)",
         "Computer Use 只支持 macOS，打开 ChatGPT.app",

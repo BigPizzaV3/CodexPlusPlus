@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::user_scripts::package::{PackageTransaction, lock_file};
 use crate::user_scripts::{
     EXTENSION_API_VERSION, EXTENSION_MANIFEST_FILE, EXTENSION_README_MAX_BYTES, UserScriptManager, extension_package_key,
     validate_extension_id,
@@ -816,10 +817,20 @@ impl CommunityStore {
     }
 
     pub fn load_state(&self) -> CommunityState {
-        std::fs::read(self.config_dir.join(STATE_FILE))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+        self.read_state().unwrap_or_default()
+    }
+
+    fn lock_state(&self) -> anyhow::Result<std::fs::File> {
+        lock_file(&self.config_dir.join("extension_community.lock"))
+    }
+
+    fn read_state(&self) -> anyhow::Result<CommunityState> {
+        let path = self.config_dir.join(STATE_FILE);
+        match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).context("社区拓展安装记录损坏，未覆盖"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(CommunityState::default()),
+            Err(error) => Err(error).context("无法读取社区拓展安装记录"),
+        }
     }
 
     pub(crate) fn source_repo(&self, id: &str, manifest: &Value) -> Option<String> {
@@ -850,13 +861,15 @@ impl CommunityStore {
     }
 
     pub fn set_enabled(&self, enabled: bool) -> anyhow::Result<()> {
-        let mut state = self.load_state();
+        let _guard = self.lock_state()?;
+        let mut state = self.read_state()?;
         state.enabled = enabled;
         self.save_state(&state)
     }
 
     pub(crate) fn forget_install(&self, id: &str) -> anyhow::Result<()> {
-        let mut state = self.load_state();
+        let _guard = self.lock_state()?;
+        let mut state = self.read_state()?;
         if state.installs.remove(id).is_some() {
             self.save_state(&state)?;
         }
@@ -1058,7 +1071,7 @@ impl CommunityStore {
         channel: &str,
     ) -> anyhow::Result<Value> {
         self.prune_staging();
-        let token = format!("{id}-{}", now_millis());
+        let token = format!("{id}-{}", uuid::Uuid::new_v4());
         let staging = self.staging_dir().join(&token);
         let package_dir = staging.join("user").join(id);
         let result = (|| -> anyhow::Result<Value> {
@@ -1115,6 +1128,9 @@ impl CommunityStore {
         if token.is_empty() || !token.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
             bail!("暂存令牌无效");
         }
+        // 删除、安装都按开关 → 社区记录的顺序加锁，检查本地摘要到提交之间不会有另一次写入。
+        let _scripts = manager.lock_for_update()?;
+        let _state = self.lock_state()?;
         let staging = self.staging_dir().join(token);
         let meta: Value = serde_json::from_slice(
             &std::fs::read(staging.join(STAGING_META)).context("暂存的安装包已失效，请重新安装")?,
@@ -1122,7 +1138,7 @@ impl CommunityStore {
         let text = |key: &str| meta.get(key).and_then(Value::as_str).unwrap_or("").to_string();
         let (repo, id) = (text("repo"), text("id"));
         validate_extension_id(&id)?;
-        let mut state = self.load_state();
+        let mut state = self.read_state()?;
         let channel = meta.get("channel").and_then(Value::as_str).unwrap_or(CHANNEL_COMMUNITY).to_string();
         // 已装的官方 / 精选版本不能被社区版本替换（防止同 id 的仿冒包顶掉审核过的版本）。
         if channel == CHANNEL_COMMUNITY {
@@ -1141,27 +1157,14 @@ impl CommunityStore {
         }
         let key = extension_package_key(&id);
         let target = manager.user_dir().join(&id);
-        let digest = package_digest(&staging.join("user").join(&id), false)?;
-        // 先写开关再放文件：没有开关记录的拓展默认是启用的。
-        manager.set_script_enabled(&key, enable)?;
-        std::fs::create_dir_all(manager.user_dir())?;
-        let mut backup = None;
-        if std::fs::symlink_metadata(&target).is_ok() {
-            let backups = self.config_dir.join(BACKUP_DIR);
-            std::fs::create_dir_all(&backups)?;
-            let destination = backups.join(format!("{id}-{}", now_millis()));
-            std::fs::rename(&target, &destination)
-                .with_context(|| format!("无法把旧版本移到备份目录 {}", destination.display()))?;
-            backup = Some(destination);
-        }
-        if let Err(error) = std::fs::rename(staging.join("user").join(&id), &target) {
-            // 新包放不进去时把旧版本放回原处。
-            if let Some(backup) = &backup {
-                let _ = std::fs::rename(backup, &target);
-            }
-            return Err(error).with_context(|| format!("无法写入拓展目录 {}", target.display()));
-        }
-        let _ = std::fs::remove_dir_all(&staging);
+        let candidate = staging.join("user").join(&id);
+        let digest = package_digest(&candidate, false)?;
+        let manifest = validate_staged(&staging, &id)?;
+        let mut config = manager.load_config_for_update()?;
+        config.scripts.insert(key.clone(), enable);
+        let backup = local.as_ref().map(|_| {
+            self.config_dir.join(BACKUP_DIR).join(format!("{id}-{}", uuid::Uuid::new_v4()))
+        });
         let record = InstallRecord {
             repo: repo.clone(),
             version: text("version"),
@@ -1174,11 +1177,18 @@ impl CommunityStore {
             package_digest: Some(digest),
         };
         state.installs.insert(id.clone(), record.clone());
-        self.save_state(&state)?;
-        let manifest: Value = std::fs::read(target.join(EXTENSION_MANIFEST_FILE))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or(Value::Null);
+        // 新目录最后出现，避免开关缺失时被当作默认启用。任何一步失败都按原字节恢复，暂存可重试。
+        PackageTransaction::run(|transaction| {
+            if let Some(destination) = &backup {
+                transaction.rename(&target, destination)?;
+            }
+            transaction.write_json(manager.config_path(), &config)?;
+            transaction.write_json(&self.config_dir.join(STATE_FILE), &state)?;
+            transaction.rename(&candidate, &target)
+        })?;
+        crate::extension_backend::invalidate_scan_cache();
+        crate::extension_backend::stop_disabled(manager, &config);
+        let _ = std::fs::remove_dir_all(&staging);
         // 装上后要不要同步 Codex 配置（调用方看 `hooks` 这一项决定）。不只是清单里的 hooks：工具管线的
         // preExecute / execute 也是经钩子分发的，MCP 服务器、Skills、子 Agent、全局指令、提示词、dsh 插件
         // 同样要写进 Codex 配置才生效。以前只看 hooks，只带这些的包要等下次启停拓展才同步。
@@ -1221,6 +1231,7 @@ impl CommunityStore {
     }
 
     pub fn discard(&self, token: &str) {
+        let Ok(_guard) = self.lock_state() else { return };
         if !token.is_empty() && token.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
             let _ = std::fs::remove_dir_all(self.staging_dir().join(token));
         }
@@ -1295,6 +1306,7 @@ impl CommunityStore {
 
     /// 用户没确认就关掉管理器时，暂存会留下来；超过一天的清掉。
     fn prune_staging(&self) {
+        let Ok(_guard) = self.lock_state() else { return };
         let Ok(entries) = std::fs::read_dir(self.staging_dir()) else {
             return;
         };

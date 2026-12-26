@@ -171,27 +171,40 @@ async function run() {
 
     const styles = asset("renderer-inject/10-style.js");
     const pages = asset("renderer-inject/40-backend-settings.js");
-    await page.setContent('<div id="outside"><div role="menu"></div></div><div class="codex-plus-page-overlay"><div id="inside"><div role="menu"></div></div></div>');
+    const stacking = styles.match(/html\[data-codex-plus-legacy-page-open\][^{]+\{[^}]+\}/g)?.join("\n");
+    assert.ok(stacking);
+    await page.setContent(`<style>aside {position:relative;z-index:10} ${stacking}</style>
+      <style id="codex-delete-style-page-popups">#outside {z-index:2147483645}</style>
+      <aside class="app-shell-left-panel"><div data-sidebar-navigation-root class="sidebar-popover-background"></div></aside>
+      <header data-app-shell-titlebar></header>
+      <div id="outside"><div role="menu"></div></div>
+      <div class="codex-plus-page-overlay"><div id="inside"><div role="menu"></div></div></div>`);
+    assert.equal(await page.$eval("#outside", n => getComputedStyle(n).zIndex), "2147483645");
     await page.evaluate(`(() => {
       const styleId = "codex-delete-style";
-      const codexPlusIsWindowsPlatform = true;
       const codexPlusPageClass = "codex-plus-page-overlay";
       const codexPlusRailSelector = "nav[data-app-navigation-rail]";
       const codexPlusRailDestinationSelector = "[data-sidebar-destination]";
-      ${extract(styles, "syncCodexPlusPagePopupStyle")}
+      ${extract(pages, "syncCodexPlusLegacyPageStacking")}
       ${extract(pages, "syncCodexPlusRailNativeSelection")}
       window.syncPage = syncCodexPlusRailNativeSelection;
       window.syncPage();
     })()`);
-    assert.equal(await page.$eval("#outside", n => getComputedStyle(n).zIndex), "2147483645");
-    assert.equal(await page.$eval("#inside", n => getComputedStyle(n).zIndex), "auto");
-    await page.evaluate(() => { window.syncPage(); window.syncPage(); });
-    assert.equal(await page.locator("#codex-delete-style-page-popups").count(), 1);
-    await page.locator(".codex-plus-page-overlay").evaluate(n => n.remove());
-    await page.evaluate(() => window.syncPage());
     assert.equal(await page.locator("#codex-delete-style-page-popups").count(), 0);
     assert.equal(await page.$eval("#outside", n => getComputedStyle(n).zIndex), "auto");
-    console.log("Manager popups: parent stacking, internal exclusion and close cleanup passed");
+    assert.equal(await page.$eval("#inside", n => getComputedStyle(n).zIndex), "auto");
+    assert.equal(await page.locator("html[data-codex-plus-page-open][data-codex-plus-legacy-page-open]").count(), 1);
+    assert.equal(await page.$eval("aside", n => getComputedStyle(n).zIndex), "2147482002");
+    assert.equal(await page.$eval("header", n => getComputedStyle(n).zIndex), "2147482001");
+    await page.evaluate(() => { window.syncPage(); window.syncPage(); });
+    assert.equal(await page.locator("#codex-delete-style-page-popups").count(), 0);
+    await page.locator(".codex-plus-page-overlay").evaluate(n => n.remove());
+    await page.evaluate(() => window.syncPage());
+    assert.equal(await page.locator("[data-codex-plus-page-open], [data-codex-plus-legacy-page-open], [data-codex-plus-native-peek-open]").count(), 0);
+    assert.equal(await page.$eval("aside", n => getComputedStyle(n).zIndex), "10");
+    assert.equal(await page.$eval("header", n => getComputedStyle(n).zIndex), "auto");
+    assert.equal(await page.evaluate(() => window.__codexPlusLegacyPageStacking), null);
+    console.log("Manager pages: legacy stacking, obsolete popup style removal and close cleanup passed");
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

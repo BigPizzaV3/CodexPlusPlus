@@ -79,13 +79,8 @@ pub fn save_stash<T: Serialize>(path: &Path, stash: &T) -> anyhow::Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("无法创建目录 {}", parent.display()))?;
     }
-    crate::settings::atomic_write(path, serde_json::to_string_pretty(stash)?.as_bytes())
+    crate::settings::atomic_write_secret(path, serde_json::to_string_pretty(stash)?.as_bytes())
         .with_context(|| format!("无法写入接入前的存档 {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
     Ok(())
 }
 
@@ -106,7 +101,7 @@ pub fn read_optional(path: &Path) -> anyhow::Result<Option<String>> {
 /// 写入内容；`None` 表示文件本来就不存在，删掉它。
 pub fn write_or_remove(path: &Path, contents: Option<&str>) -> anyhow::Result<()> {
     match contents {
-        Some(contents) => crate::settings::atomic_write(path, contents.as_bytes())
+        Some(contents) => crate::settings::atomic_write_secret(path, contents.as_bytes())
             .with_context(|| format!("无法写入 {}", path.display())),
         None => match std::fs::remove_file(path) {
             Ok(()) => Ok(()),

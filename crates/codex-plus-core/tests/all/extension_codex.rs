@@ -89,6 +89,90 @@ fn skills_agents_mcp_servers_and_instructions_sync_into_codex_home() {
 }
 
 #[test]
+fn sync_scopes_ownership_to_home_and_keeps_manual_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = manager(&temp);
+    write_package(&temp, "kit", json!({
+        "mcpServers": { "docs": { "command": "tool" } },
+        "agents": [{ "name": "checker", "description": "review" }]
+    }), &[]);
+    let enabled = manager.enabled_codex_assets().unwrap();
+    let a = temp.path().join("a");
+    let b = temp.path().join("b");
+    sync(&a, &manager, &enabled).unwrap();
+    let config_file = a.join("config.toml");
+    let original = fs::read_to_string(&config_file).unwrap();
+    let config = original.parse::<toml_edit::DocumentMut>().unwrap();
+    let role_path = config["agents"]["kit-checker"]["config_file"].as_str().unwrap();
+    assert!(std::path::Path::new(role_path).is_file());
+    fs::create_dir_all(&b).unwrap();
+    let manual = "[agents.kit-checker]\ndescription = 'my role'\n[mcp_servers.kit-docs]\ncommand = 'custom'\n";
+    fs::write(b.join("config.toml"), manual).unwrap();
+    sync(&b, &manager, &[]).unwrap();
+    let report = sync(&b, &manager, &enabled).unwrap();
+    assert_eq!(report["conflicts"], json!(["agents.kit-checker", "mcp_servers.kit-docs"]));
+    assert_eq!(fs::read_to_string(b.join("config.toml")).unwrap(), manual);
+    assert!(std::path::Path::new(role_path).is_file());
+    let edited = original.replace("review", "my role") + "\n[mcp_servers.kit-docs.env]\nCUSTOM = 'user'\n";
+    fs::write(&config_file, &edited).unwrap();
+    let report = sync(&a, &manager, &enabled).unwrap();
+    assert_eq!(report["conflicts"], json!(["agents.kit-checker", "mcp_servers.kit-docs"]));
+    sync(&a, &manager, &[]).unwrap();
+    assert_eq!(fs::read_to_string(config_file).unwrap(), edited);
+    assert!(std::path::Path::new(role_path).is_file());
+
+    let c = temp.path().join("c");
+    sync(&c, &manager, &enabled).unwrap();
+    let config = fs::read_to_string(c.join("config.toml")).unwrap().parse::<toml_edit::DocumentMut>().unwrap();
+    let other_role = config["agents"]["kit-checker"]["config_file"].as_str().unwrap();
+    assert_ne!(other_role, role_path);
+    fs::write(other_role, "model = 'manual'\n").unwrap();
+    let report = sync(&c, &manager, &[]).unwrap();
+    assert_eq!(report["conflicts"], json!(["agents.kit-checker"]));
+    assert_eq!(fs::read_to_string(other_role).unwrap(), "model = 'manual'\n");
+    let config = fs::read_to_string(c.join("config.toml")).unwrap().parse::<toml_edit::DocumentMut>().unwrap();
+    assert_eq!(config["agents"]["kit-checker"]["config_file"].as_str(), Some(other_role));
+    assert!(config.get("mcp_servers").and_then(|servers| servers.get("kit-docs")).is_none());
+}
+
+#[test]
+fn sync_preserves_unreadable_instructions_and_expands_only_input_placeholders() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = manager(&temp);
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    write_package(&temp, "kit", json!({
+        "instructions": "${config.x} ${config.y} ${config.z} ${config.literal} ${config.normal}",
+        "agents": [{ "name": "helper", "description": "helper", "instructions": "${config.x}" }],
+        "mcpServers": { "docs": { "command": "node", "env": { "VALUE": "${config.x}" } } }
+    }), &[]);
+    let mut enabled = manager.enabled_codex_assets().unwrap();
+    enabled[0].config = json!({
+        "x": "${config.x}", "y": "${config.z}", "z": "${config.y}",
+        "literal": "${extensionDir}", "normal": 42
+    });
+    let path = home.join("AGENTS.md");
+    fs::write(&path, [0xff, 0xfe, 0x10]).unwrap();
+    assert!(sync(&home, &manager, &enabled).is_err());
+    assert_eq!(fs::read(&path).unwrap(), [0xff, 0xfe, 0x10]);
+    fs::write(&path, "Manual\n").unwrap();
+    sync(&home, &manager, &enabled).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with("Manual\n"));
+    assert!(text.contains("${config.x} ${config.z} ${config.y} ${extensionDir} 42"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let config = home.join("config.toml");
+        let document = fs::read_to_string(&config).unwrap().parse::<toml_edit::DocumentMut>().unwrap();
+        let role = document["agents"]["kit-helper"]["config_file"].as_str().unwrap();
+        for file in [config.as_path(), std::path::Path::new(role), &path] {
+            assert_eq!(fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+}
+
+#[test]
 fn invalid_declarations_are_reported_on_the_package() {
     let temp = tempfile::tempdir().unwrap();
     let manager = manager(&temp);

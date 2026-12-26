@@ -119,7 +119,7 @@ var codexPlusProviderEditing = (() => {
     tomlSectionName: () => tomlSectionName,
     tomlString: () => tomlString,
     tomlStringAssignmentValue: () => tomlStringAssignmentValue,
-    tomlStructureMask: () => tomlStructureMask,
+    tomlStructureMask: () => tomlSyntaxLines,
     unified: () => codex_unified_providers_exports,
     updateRelayProfile: () => updateRelayProfile,
     usableResetCardCount: () => usableResetCardCount,
@@ -129,6 +129,46 @@ var codexPlusProviderEditing = (() => {
   // apps/codex-plus-manager/src/compat-toggle-options.ts
   function imageCompressionForProtocol(mode, protocol) {
     return mode === "history" && protocol && protocol !== "responses" ? false : mode ?? false;
+  }
+
+  // apps/codex-plus-manager/src/context-config-text.ts
+  function tomlSyntaxLines(lines) {
+    let multiline = null;
+    let depth = 0;
+    return lines.map((line) => {
+      const structural = multiline === null && depth === 0;
+      let quoted = null;
+      for (let index = 0; index < line.length; index += 1) {
+        const char = line[index];
+        if (multiline !== null) {
+          if (multiline === '"' && char === "\\") {
+            index += 1;
+          } else if (char === multiline) {
+            let end = index;
+            while (line[end] === multiline) end += 1;
+            if (end - index >= 3) multiline = null;
+            index = end - 1;
+          }
+        } else if (quoted !== null) {
+          if (quoted === '"' && char === "\\") index += 1;
+          else if (char === quoted) quoted = null;
+        } else if (char === "#") {
+          break;
+        } else if (char === '"' || char === "'") {
+          if (line[index + 1] === char && line[index + 2] === char) {
+            multiline = char;
+            index += 2;
+          } else {
+            quoted = char;
+          }
+        } else if (char === "[" || char === "{") {
+          depth += 1;
+        } else if (char === "]" || char === "}") {
+          depth = Math.max(0, depth - 1);
+        }
+      }
+      return structural;
+    });
   }
 
   // scripts/provider-editing-i18n-shim.mjs
@@ -749,7 +789,7 @@ var codexPlusProviderEditing = (() => {
   }
   function codexModelFromConfig(contents) {
     const lines = contents.split(/\r?\n/);
-    const structural = tomlStructureMask(lines);
+    const structural = tomlSyntaxLines(lines);
     for (const [index, line] of lines.entries()) {
       if (!structural[index]) continue;
       const trimmed = line.trim();
@@ -776,7 +816,7 @@ var codexPlusProviderEditing = (() => {
     const targetSection = codexProviderSectionName(provider || "custom");
     const fallbackSection = provider === "openai" && rootTomlStringValue(contents, "openai_base_url") === PROTOCOL_PROXY_BASE_URL ? codexProviderSectionName("custom") : "";
     const lines = contents.split(/\r?\n/);
-    const structural = tomlStructureMask(lines);
+    const structural = tomlSyntaxLines(lines);
     let currentSection = "";
     let rootValue = "";
     let fallbackValue = "";
@@ -807,7 +847,7 @@ var codexPlusProviderEditing = (() => {
     const topLevel = splitTomlRootAndTables(contents).root;
     const pattern = new RegExp(`^\\s*${key}\\s*=\\s*(\\d+)\\s*(?:#.*)?$`);
     const lines = topLevel.split(/\r?\n/);
-    const structural = tomlStructureMask(lines);
+    const structural = tomlSyntaxLines(lines);
     for (const [index, line] of lines.entries()) {
       if (!structural[index]) continue;
       const match = pattern.exec(line);
@@ -818,43 +858,13 @@ var codexPlusProviderEditing = (() => {
   function rootTomlStringValue(contents, key) {
     const topLevel = splitTomlRootAndTables(contents).root;
     const lines = topLevel.split(/\r?\n/);
-    const structural = tomlStructureMask(lines);
+    const structural = tomlSyntaxLines(lines);
     for (const [index, line] of lines.entries()) {
       if (!structural[index]) continue;
       const value = tomlStringAssignmentValue(line, key);
       if (value !== null) return value;
     }
     return "";
-  }
-  function tomlStructureMask(lines) {
-    let multiline = null;
-    return lines.map((line) => {
-      const structural = multiline === null;
-      for (let index = 0; index < line.length; index += 1) {
-        if (multiline !== null) {
-          if (multiline === '"' && line[index] === "\\") {
-            index += 1;
-          } else if (line[index] === multiline) {
-            let end = index;
-            while (line[end] === multiline) end += 1;
-            if (end - index >= 3) multiline = null;
-            index = end - 1;
-          }
-        } else if (line[index] === "#") {
-          break;
-        } else if (line[index] === '"' || line[index] === "'") {
-          if (line[index + 1] === line[index] && line[index + 2] === line[index]) {
-            multiline = line[index];
-            index += 2;
-          } else {
-            const quoted = tomlQuotedValue(line, index);
-            if (!quoted) break;
-            index = quoted.end - 1;
-          }
-        }
-      }
-      return structural;
-    });
   }
   function tomlSectionName(line) {
     const text = line.trim();
@@ -998,7 +1008,7 @@ var codexPlusProviderEditing = (() => {
   }
   function setRootTomlLine(contents, key, lineText) {
     const lines = contents.split(/\r?\n/);
-    const structural = tomlStructureMask(lines);
+    const structural = tomlSyntaxLines(lines);
     const firstTable = lines.findIndex((line, index) => structural[index] && tomlSectionName(line) !== null);
     const rootEnd = firstTable >= 0 ? firstTable : lines.length;
     for (let index = 0; index < rootEnd; index += 1) {
@@ -1018,7 +1028,7 @@ var codexPlusProviderEditing = (() => {
     const provider = rootTomlStringValue(contents, "model_provider");
     const targetSection = provider ? codexProviderSectionName(provider) : "";
     const lines = contents.split(/\r?\n/);
-    const structural = tomlStructureMask(lines);
+    const structural = tomlSyntaxLines(lines);
     let currentSection = "";
     let sawProviderSection = false;
     let rootRequiresAuth = false;
@@ -1081,7 +1091,7 @@ var codexPlusProviderEditing = (() => {
   }
   function setTomlSectionRawKey(contents, sectionName, key, value) {
     const lines = contents.split(/\r?\n/);
-    const structural = tomlStructureMask(lines);
+    const structural = tomlSyntaxLines(lines);
     let sectionStart = -1;
     let sectionEnd = lines.length;
     for (let index = 0; index < lines.length; index += 1) {
@@ -1115,7 +1125,7 @@ ${key} = ${value}`]);
   }
   function removeTomlSectionKey(contents, sectionName, key) {
     const lines = contents.split(/\r?\n/);
-    const structural = tomlStructureMask(lines);
+    const structural = tomlSyntaxLines(lines);
     let sectionStart = -1;
     let sectionEnd = lines.length;
     for (let index = 0; index < lines.length; index += 1) {
@@ -1672,7 +1682,7 @@ ${key} = ${value}`]);
     const lines = [];
     let inRoot = true;
     const sourceLines = contents.split(/\r?\n/);
-    const structural = tomlStructureMask(sourceLines);
+    const structural = tomlSyntaxLines(sourceLines);
     for (const [index, line] of sourceLines.entries()) {
       if (structural[index] && tomlSectionName(line) !== null) inRoot = false;
       const assignment = tomlKeyAssignment(line);
@@ -1688,7 +1698,7 @@ ${key} = ${value}`]);
   }
   function splitTomlRootAndTables(section) {
     const lines = section.trim().split(/\r?\n/);
-    const structural = tomlStructureMask(lines);
+    const structural = tomlSyntaxLines(lines);
     const firstTable = lines.findIndex((line, index) => structural[index] && tomlSectionName(line) !== null);
     if (firstTable < 0) return { root: lines.join("\n"), tables: "" };
     return {
@@ -1751,9 +1761,9 @@ ${key} = ${value}`]);
     }
     return "";
   }
-  function normalizeAnthropicMaxTokens(value) {
+  function normalizeAnthropicMaxTokens(value, protocol = "anthropicMessages") {
     if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return 0;
-    return Math.min(2e5, Math.round(value));
+    return Math.min(protocol === "anthropicMessages" ? 2e5 : 2e6, Math.round(value));
   }
   function hydrateAggregateRelayProfile(profile, aggregate) {
     if (!aggregate) return profile;
@@ -1864,7 +1874,7 @@ ${key} = ${value}`]);
       disableToolSearch: profile.disableToolSearch === true,
       pureApiImageGeneration: profile.pureApiImageGeneration === true,
       anthropicAuthHeader: normalizeAnthropicAuthHeader(profile.anthropicAuthHeader),
-      anthropicMaxTokens: normalizeAnthropicMaxTokens(profile.anthropicMaxTokens),
+      anthropicMaxTokens: normalizeAnthropicMaxTokens(profile.anthropicMaxTokens, profile.protocol),
       anthropicPromptCache: profile.anthropicPromptCache !== false,
       anthropicImpersonateClaudeCode: profile.anthropicImpersonateClaudeCode === true,
       anthropicThinkingMode: normalizeAnthropicThinkingMode(profile.anthropicThinkingMode)
@@ -1985,6 +1995,7 @@ ${key} = ${value}`]);
     providerDraftFromPreset: () => providerDraftFromPreset,
     providerEnabled: () => providerEnabled,
     providerInput: () => providerInput,
+    providerRelayOptions: () => providerRelayOptions,
     proxyAddressError: () => proxyAddressError,
     qualifiedProvider: () => qualifiedProvider,
     queueWaitMs: () => queueWaitMs,
@@ -3498,8 +3509,15 @@ ${count + 1}`;
       price: priceFromDraft(draft),
       modelPrices: draft.modelPrices ?? null,
       proxy: draft.proxy.trim(),
-      stripImageGenerationTool: draft.stripImageGenerationTool === true,
       ...draft.subscriptionPolicy !== void 0 ? { subscriptionPolicy: draft.subscriptionPolicy } : {},
+      ...providerRelayOptions(draft),
+      ...draft.maxOutputTokens !== void 0 ? { maxOutputTokens: parsedMaxOutput && Number.isFinite(parsedMaxOutput) ? parsedMaxOutput : 0 } : {},
+      ...draft.customHeaders !== void 0 ? { customHeaders: providerHeaderInputs(draft.customHeaders) } : {}
+    };
+  }
+  function providerRelayOptions(draft) {
+    return {
+      stripImageGenerationTool: draft.stripImageGenerationTool === true,
       stripResponsesImageDetail: draft.stripResponsesImageDetail === true,
       stripResponsesOutputEncryptedContent: draft.stripResponsesOutputEncryptedContent === true,
       imageCompress: imageCompressionForProtocol(draft.imageCompress, draft.protocol),
@@ -3507,9 +3525,7 @@ ${count + 1}`;
       disableToolSearch: draft.disableToolSearch === true,
       localCompactionPromptAtEnd: draft.localCompactionPromptAtEnd === true,
       multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",
-      compactionModel: draft.compactionModel?.trim() ?? "",
-      ...draft.maxOutputTokens !== void 0 ? { maxOutputTokens: parsedMaxOutput && Number.isFinite(parsedMaxOutput) ? parsedMaxOutput : 0 } : {},
-      ...draft.customHeaders !== void 0 ? { customHeaders: providerHeaderInputs(draft.customHeaders) } : {}
+      compactionModel: draft.compactionModel?.trim() ?? ""
     };
   }
   function priceNumber(text) {

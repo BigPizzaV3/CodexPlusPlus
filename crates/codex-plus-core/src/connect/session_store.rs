@@ -14,6 +14,9 @@ pub struct ConnectState {
     pub get_updates_buf: String,
     #[serde(default)]
     pub thread_ids: BTreeMap<String, String>,
+    /// 工作目录随直连线程保存。旧记录只有联系人到线程的映射，续聊时从原线程补齐。
+    #[serde(default)]
+    pub thread_work_dirs: BTreeMap<String, PathBuf>,
     #[serde(default)]
     pub completed_resets: BTreeMap<String, String>,
     #[serde(default)]
@@ -23,6 +26,21 @@ pub struct ConnectState {
 }
 
 impl ConnectState {
+    pub(super) fn bind_thread(&mut self, peer: &str, thread_id: &str, work_dir: &std::path::Path) {
+        self.remove_thread(peer);
+        self.thread_ids.insert(peer.to_owned(), thread_id.to_owned());
+        self.thread_work_dirs
+            .insert(thread_id.to_owned(), work_dir.to_path_buf());
+    }
+
+    pub(super) fn remove_thread(&mut self, peer: &str) {
+        if let Some(id) = self.thread_ids.remove(peer)
+            && !self.thread_ids.values().any(|other| other == &id)
+        {
+            self.thread_work_dirs.remove(&id);
+        }
+    }
+
     pub fn is_processed(&self, message_key: &str) -> bool {
         !message_key.is_empty()
             && self
@@ -32,11 +50,27 @@ impl ConnectState {
     }
 
     pub fn mark_processed(&mut self, message_key: impl Into<String>) {
+        self.mark_batch_processed(message_key);
+        self.trim_processed_history();
+    }
+
+    // 游标仍指向本批开头时，要能去重整批，比历史窗口更大的批次也不能提前淘汰前面的消息。
+    pub(super) fn mark_batch_processed(&mut self, message_key: impl Into<String>) {
         let message_key = message_key.into();
         if message_key.is_empty() || self.is_processed(&message_key) {
             return;
         }
         self.processed_message_keys.push_back(message_key);
+    }
+
+    pub(super) fn complete_batch(&mut self, next_cursor: String) {
+        if !next_cursor.is_empty() {
+            self.get_updates_buf = next_cursor;
+        }
+        self.trim_processed_history();
+    }
+
+    fn trim_processed_history(&mut self) {
         while self.processed_message_keys.len() > MAX_PROCESSED_IDS {
             self.processed_message_keys.pop_front();
         }
@@ -243,6 +277,26 @@ mod tests {
             ConnectSessionStore::in_directory(temp.path(), "a/b").path,
             ConnectSessionStore::in_directory(temp.path(), "a_b").path
         );
+    }
+
+    #[test]
+    fn unfinished_batch_retains_its_entire_dedup_window_until_the_cursor_is_saved() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ConnectSessionStore::new(temp.path().join("state.json"));
+        let mut state = ConnectState::default();
+        for id in 0..=MAX_PROCESSED_IDS {
+            state.mark_batch_processed(format!("message-{id}"));
+        }
+        store.save(&state).unwrap();
+        let mut resumed = store.load().unwrap();
+        assert!(resumed.is_processed("message-0"));
+        assert!(resumed.get_updates_buf.is_empty());
+        resumed.complete_batch("next".into());
+        store.save(&resumed).unwrap();
+        let finished = store.load().unwrap();
+        assert_eq!(finished.get_updates_buf, "next");
+        assert!(!finished.is_processed("message-0"));
+        assert!(finished.is_processed("message-1"));
     }
 
     #[test]

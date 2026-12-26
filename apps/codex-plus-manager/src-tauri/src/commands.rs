@@ -16,6 +16,7 @@ use codex_plus_core::session_sources::{
 };
 use codex_plus_core::settings::{
     BackendSettings, RelayMode, RelayProfile, RelaySessionProvider, SettingsStore,
+    normalize_provider_sync_provider_list,
 };
 use codex_plus_core::status::{LaunchStatus, StatusStore};
 use codex_plus_core::user_scripts::UserScriptManager;
@@ -1286,6 +1287,10 @@ pub struct LogsPayload {
 pub struct DiagnosticsPayload {
     pub report: String,
 }
+
+const SETTINGS_BACKUP_SCHEMA: u8 = 1;
+// 导出文档多一层缩进和时间戳。内部设置仍须通过与落盘相同的大小检查。
+const MAX_SETTINGS_BACKUP_BYTES: usize = 2 * codex_plus_core::settings::MAX_SETTINGS_FILE_BYTES;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct SettingsExportDocument {
@@ -3132,25 +3137,8 @@ pub fn run_codex_multi_worker(options_path: &Path) -> anyhow::Result<()> {
         },
     );
     let was_ready = identity.is_some();
-    let lifetime = if written.is_ok() {
-        if let Some(identity) = identity.as_ref() {
-            #[cfg(windows)]
-            let result = codex_plus_core::multi_worker::wait_for_codex_instance_exit(identity);
-            #[cfg(not(windows))]
-            let result = {
-                while tauri::async_runtime::block_on(
-                    codex_plus_core::multi_worker::codex_instance_identity_matches(identity),
-                )
-                .unwrap_or(false)
-                {
-                    std::thread::sleep(std::time::Duration::from_secs(1));
-                }
-                Ok::<(), anyhow::Error>(())
-            };
-            result
-        } else {
-            Ok(())
-        }
+    let lifetime = if written.is_ok() && let Some(identity) = identity.as_ref() {
+        codex_plus_core::multi_worker::wait_for_codex_instance_exit(identity)
     } else {
         Ok(())
     };
@@ -3513,7 +3501,7 @@ fn absolutize_multi_instance_model_catalog(home: &Path) -> anyhow::Result<()> {
     }
     let absolute = home.join(path);
     doc["model_catalog_json"] = toml_edit::value(absolute.to_string_lossy().to_string());
-    codex_plus_core::settings::atomic_write(&config_path, doc.to_string().as_bytes())?;
+    codex_plus_core::settings::atomic_write_secret(&config_path, doc.to_string().as_bytes())?;
     Ok(())
 }
 
@@ -3540,7 +3528,7 @@ fn write_multi_instance_codex_home(
     {
         let default_auth = default_home.join("auth.json");
         if let Ok(contents) = std::fs::read(&default_auth) {
-            let _ = codex_plus_core::settings::atomic_write(&instance_auth, &contents);
+            codex_plus_core::settings::atomic_write_secret(&instance_auth, &contents)?;
         }
     }
     let profile = codex_plus_core::relay_config::pure_api_profile_for_isolated_instance(profile)?;
@@ -3569,7 +3557,7 @@ fn write_multi_instance_codex_home(
         let config_path = codex_home.join("config.toml");
         let mut doc = std::fs::read_to_string(&config_path)?.parse::<toml_edit::DocumentMut>()?;
         doc["model_catalog_json"] = toml_edit::value(catalog.to_string_lossy().to_string());
-        codex_plus_core::settings::atomic_write(&config_path, doc.to_string().as_bytes())?;
+        codex_plus_core::settings::atomic_write_secret(&config_path, doc.to_string().as_bytes())?;
     }
     Ok(profile)
 }
@@ -3736,7 +3724,7 @@ fn write_multi_instance_sandbox_features(codex_home: &Path, disable: bool) -> an
         }
     }
     if changed {
-        codex_plus_core::settings::atomic_write(&config_path, doc.to_string().as_bytes())?;
+        codex_plus_core::settings::atomic_write_secret(&config_path, doc.to_string().as_bytes())?;
     }
     Ok(())
 }
@@ -3834,7 +3822,7 @@ fn remove_invalid_multi_instance_mcp_servers(home: &Path) -> anyhow::Result<()> 
     if servers.is_empty() {
         doc.as_table_mut().remove("mcp_servers");
     }
-    codex_plus_core::settings::atomic_write(&config_path, doc.to_string().as_bytes())?;
+    codex_plus_core::settings::atomic_write_secret(&config_path, doc.to_string().as_bytes())?;
     Ok(())
 }
 
@@ -4098,7 +4086,7 @@ fn restart_codex_plus_blocking(request: LaunchRequest) -> CommandResult<Value> {
     let _ = store.save_latest(&stopping);
     let native_browser_shutdown = match stop_codex_plus_for_restart(
         || stop_main_codex_process(&request).map(|_| ()),
-        codex_plus_launcher::stop,
+        codex_plus_launcher::stop_after_codex_exit,
         wait_native_browser_shutdown,
     ) {
         Ok(shutdown) => shutdown,
@@ -4214,7 +4202,7 @@ fn restart_codex_plus_blocking(request: LaunchRequest) -> CommandResult<Value> {
 
 /// 结束主 Codex 进程并确认退出。重启和「停止 Codex」共用。
 fn stop_main_codex_process(request: &LaunchRequest) -> anyhow::Result<usize> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         let session = codex_plus_launcher::session_snapshot();
         let needs_settings = (session.launch_extra_args.is_none() && !session.owned)
@@ -4245,8 +4233,17 @@ fn stop_main_codex_process(request: &LaunchRequest) -> anyhow::Result<usize> {
             )
         });
         let app_dir = app_dir.ok_or_else(|| anyhow::anyhow!("无法核实 Codex 应用路径"))?;
+        #[cfg(target_os = "macos")]
+        return codex_plus_core::watcher::stop_main_codex_processes_and_wait(
+            &app_dir,
+            owned_debug_port.unwrap_or(request.debug_port),
+            launch_extra_args.unwrap_or_default(),
+            &multi_instance_user_data_roots(),
+        );
+        #[cfg(windows)]
         let executable = codex_plus_core::app_paths::build_codex_executable(&app_dir);
         // 多开窗口与主实例同一入口，按用户数据目录跳过它们（#3160）。
+        #[cfg(windows)]
         return codex_plus_core::watcher::stop_windows_main_codex_processes_excluding_and_wait(
             &executable,
             owned_debug_port,
@@ -4254,24 +4251,14 @@ fn stop_main_codex_process(request: &LaunchRequest) -> anyhow::Result<usize> {
             &multi_instance_user_data_roots(),
         );
     }
-    #[cfg(not(windows))]
-    let debug_port = running_debug_port(request.debug_port);
-    #[cfg(not(windows))]
-    let was_running = codex_plus_core::cdp::endpoint_available(debug_port)
-        || main_codex_running_without_debug_port();
-    #[cfg(target_os = "macos")]
-    codex_plus_core::watcher::stop_main_codex_processes_and_wait(debug_port);
     #[cfg(not(any(windows, target_os = "macos")))]
-    codex_plus_core::watcher::stop_codex_processes_for_debug_port_and_wait(debug_port);
-    #[cfg(not(windows))]
-    anyhow::ensure!(
-        !codex_plus_core::cdp::endpoint_available(debug_port),
-        "Codex 进程尚未退出"
-    );
-    #[cfg(not(windows))]
-    anyhow::ensure!(!main_codex_running_without_debug_port(), "Codex 进程尚未退出");
-    #[cfg(not(windows))]
-    Ok(usize::from(was_running))
+    {
+        let debug_port = running_debug_port(request.debug_port);
+        let was_running = codex_plus_core::cdp::endpoint_available(debug_port);
+        codex_plus_core::watcher::stop_codex_processes_for_debug_port_and_wait(debug_port);
+        anyhow::ensure!(!codex_plus_core::cdp::endpoint_available(debug_port), "Codex 进程尚未退出");
+        Ok(usize::from(was_running))
+    }
 }
 
 /// 主 Codex 实际在用的调试端口。
@@ -4370,7 +4357,7 @@ fn stop_codex_plus_blocking(request: LaunchRequest) -> CommandResult<Value> {
             stopped_count = Some(count);
             Ok(())
         },
-        codex_plus_launcher::stop,
+        codex_plus_launcher::stop_after_codex_exit,
         wait_native_browser_shutdown,
     ) {
         Ok(_) => {
@@ -4613,75 +4600,27 @@ where
     F: FnOnce(&LaunchRequest) -> anyhow::Result<()>,
 {
     let mut warnings = Vec::new();
-    let snapshot = if let Some(settings) = settings {
-        let snapshot = RelayLiveSnapshot::capture(home)?;
-        if let Err(error) = sync_active_relay_to_home(settings, home) {
-            if let Err(restore_error) = snapshot.restore(home) {
-                anyhow::bail!("同步当前供应商失败：{error}；回滚 live 配置也失败：{restore_error}");
-            }
-            return Err(error);
-        }
+    let applied = if let Some(settings) = settings {
+        let applied = sync_active_relay_to_home(settings, home)?;
         if let Some(warning) =
             codex_plus_core::aggregate_catalog::subagent_conflict_warning(home, settings)
         {
             warnings.push(warning);
         }
-        Some(snapshot)
+        Some(applied)
     } else {
         None
     };
 
     if let Err(error) = spawn(request) {
-        if let Some(snapshot) = snapshot {
-            if let Err(restore_error) = snapshot.restore(home) {
-                anyhow::bail!("启动 Codex 失败：{error}；回滚 live 配置也失败：{restore_error}");
-            }
+        if let Some(applied) = applied
+            && let Err(restore_error) = applied.rollback_live()
+        {
+            anyhow::bail!("启动 Codex 失败：{error}；回滚 live 配置也失败：{restore_error}");
         }
         return Err(error);
     }
     Ok(warnings)
-}
-
-#[derive(Debug)]
-struct RelayLiveSnapshot {
-    config: Option<Vec<u8>>,
-    auth: Option<Vec<u8>>,
-}
-
-impl RelayLiveSnapshot {
-    fn capture(home: &Path) -> anyhow::Result<Self> {
-        Ok(Self {
-            config: read_optional_file_bytes(&home.join("config.toml"))?,
-            auth: read_optional_file_bytes(&home.join("auth.json"))?,
-        })
-    }
-
-    fn restore(&self, home: &Path) -> anyhow::Result<()> {
-        std::fs::create_dir_all(home)?;
-        restore_optional_file_bytes(&home.join("config.toml"), self.config.as_deref())?;
-        restore_optional_file_bytes(&home.join("auth.json"), self.auth.as_deref())?;
-        Ok(())
-    }
-}
-
-fn read_optional_file_bytes(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
-    match std::fs::read(path) {
-        Ok(contents) => Ok(Some(contents)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn restore_optional_file_bytes(path: &Path, contents: Option<&[u8]>) -> anyhow::Result<()> {
-    match contents {
-        Some(contents) => codex_plus_core::settings::atomic_write(path, contents)?,
-        None => match std::fs::remove_file(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        },
-    }
-    Ok(())
 }
 
 /// 按完整文件写入供应商，并遵守「切换时保留」（`relayPreserveNonproviderSettings`）。
@@ -5727,7 +5666,15 @@ pub fn save_imported_settings(
 pub fn save_settings(
     settings: BackendSettings,
     expected_revision: Option<String>,
+    validate_app_path: Option<bool>,
 ) -> CommandResult<SettingsPayload> {
+    // 已保存路径临时离线时仍可修改其他设置；明确选择路径时即使与旧值相同也要检查。
+    if validate_app_path == Some(true)
+        && !settings.codex_app_path.trim().is_empty()
+        && normalized_codex_app_path_for_save(&settings.codex_app_path).is_empty()
+    {
+        return failed("无效的 Codex 应用路径，请选择已安装的 Codex 应用。", fallback_settings_payload());
+    }
     save_settings_inner(settings, expected_revision, false)
 }
 
@@ -5739,6 +5686,7 @@ fn save_settings_inner(
     if let Some(revision) = expected_revision {
         settings.settings_revision = revision;
     }
+    let requested_app_path = settings.codex_app_path.trim().to_owned();
     let mut settings = normalize_settings_before_save(settings);
     // 保存诊断：供应商模型列表被改小/改大时能直接看出「提交上来的到底是什么」。
     // 用户反馈过「删掉一行保存后又变回三行」，只有把每次保存的行数记下来才能区分
@@ -5784,6 +5732,13 @@ fn save_settings_inner(
             );
         }
     };
+    if !requested_app_path.is_empty() && settings.codex_app_path.is_empty() {
+        if requested_app_path != previous.codex_app_path && !importing {
+            return failed("无效的 Codex 应用路径，请选择已安装的 Codex 应用。", fallback_settings_payload());
+        }
+        // 升级后路径暂时失效或跨机器导入时，保留本机选择。只有显式清空才移除。
+        settings.codex_app_path.clone_from(&previous.codex_app_path);
+    }
     // 原生登录仅由独立选择命令更新，普通偏好表单不能覆盖刚发布的身份。
     settings.native_auth_selection = previous.native_auth_selection.clone();
     settings.chatgpt_compat_restore = previous.chatgpt_compat_restore;
@@ -7378,7 +7333,7 @@ fn undo_delete_local_sessions_blocking(token: &str) -> CommandResult<DeleteResul
         }
     };
     let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
-    let db_paths = codex_plus_core::codex_sqlite::codex_session_db_paths_from_home(&home);
+    let db_paths = codex_plus_core::codex_sqlite::writable_session_db_paths_from_home(&home);
     let Some(primary) = db_paths.first().cloned() else {
         return failed_delete_result(
             "找不到 Codex 会话数据库，无法撤销删除。".to_string(),
@@ -7445,7 +7400,7 @@ fn delete_local_session_under_guard(
         host_id: Some("local".into()),
     };
     let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
-    let allowed_paths = codex_plus_core::codex_sqlite::codex_session_db_paths_from_home(&home);
+    let allowed_paths = codex_plus_core::codex_sqlite::writable_session_db_paths_from_home(&home);
     let mut candidate_paths = Vec::new();
     if let Some(path) = request
         .db_path
@@ -7554,11 +7509,11 @@ fn archive_local_sessions_blocking(request: ArchiveLocalSessionsRequest) -> Comm
             );
         }
     };
-    let allowed_paths = codex_plus_core::codex_sqlite::codex_session_db_paths_from_home(&home)
-        .into_iter()
-        .filter_map(|path| std::fs::canonicalize(path).ok())
-        .collect::<std::collections::HashSet<_>>();
-    let mut succeeded = 0usize;
+    let allowed_paths = match managed_archive_paths(&home) {
+        Ok(paths) => paths,
+        Err(error) => return failed(&error.to_string(), json!({ "succeeded": 0, "failed": 0 })),
+    };
+    let mut succeeded_ids = Vec::new();
     let mut failures = Vec::new();
     for session in request.sessions {
         let path = PathBuf::from(&session.db_path);
@@ -7573,19 +7528,14 @@ fn archive_local_sessions_blocking(request: ArchiveLocalSessionsRequest) -> Comm
             failures.push(format!("{}：数据库不属于当前 Codex 会话库", session.id));
             continue;
         }
-        match archive_one_local_session(&canonical, &session.id, request.archived) {
-            Ok(()) => succeeded += 1,
+        match archive_one_local_session(&allowed_paths, &session.id, request.archived) {
+            Ok(()) => succeeded_ids.push(session.id),
             Err(error) => failures.push(format!("{}：{error}", session.id)),
         }
     }
+    let succeeded = succeeded_ids.len();
     let failed_count = failures.len();
-    let status = if failed_count == 0 {
-        "ok"
-    } else if succeeded > 0 {
-        "ok"
-    } else {
-        "failed"
-    };
+    let status = if failed_count == 0 || succeeded > 0 { "ok" } else { "failed" };
     let message = if failed_count == 0 {
         format!(
             "已{} {} 个会话。",
@@ -7617,42 +7567,77 @@ fn archive_local_sessions_blocking(request: ArchiveLocalSessionsRequest) -> Comm
     CommandResult {
         status: status.to_string(),
         message,
-        payload: json!({ "succeeded": succeeded, "failed": failed_count, "errors": failures }),
+        payload: json!({ "succeeded": succeeded, "succeededIds": succeeded_ids, "failed": failed_count, "errors": failures }),
     }
 }
 
-fn archive_one_local_session(path: &Path, session_id: &str, archived: bool) -> anyhow::Result<()> {
-    let mut connection = rusqlite::Connection::open(path)?;
-    let columns = connection
-        .prepare("PRAGMA table_info(threads)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
-    anyhow::ensure!(columns.contains("archived"), "当前数据库不支持归档字段");
-    let has_archived_at = columns.contains("archived_at");
-    let transaction = connection.transaction()?;
-    let changed = if has_archived_at {
-        transaction.execute(
-            "UPDATE threads SET archived = ?1, archived_at = ?2 WHERE id = ?3",
-            // Codex 的 threads.archived_at 与 created_at/updated_at 一样是秒（带 _ms 后缀的列才是毫秒）；
-            // 写毫秒会被解析成远未来的时间。
-            rusqlite::params![
-                archived as i64,
-                if archived {
-                    Some((current_timestamp_ms() / 1000) as i64)
-                } else {
-                    None
-                },
-                session_id
-            ],
-        )?
-    } else {
-        transaction.execute(
-            "UPDATE threads SET archived = ?1 WHERE id = ?2",
-            rusqlite::params![archived as i64, session_id],
-        )?
-    };
-    anyhow::ensure!(changed > 0, "未找到会话记录");
-    transaction.commit()?;
+fn managed_archive_paths(home: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    // 不能按只读列表探测结果排除暂时锁定的副本，归档时需在写入前逐库确认表结构。
+    let mut paths = Vec::new();
+    for path in codex_plus_core::codex_sqlite::retention_writable_db_paths(home)? {
+        if path.try_exists()? {
+            anyhow::ensure!(
+                !path.is_symlink() && !path.parent().is_some_and(Path::is_symlink),
+                "受管会话库路径不能是符号链接"
+            );
+            paths.push(path);
+        }
+    }
+    Ok(paths)
+}
+
+fn archive_one_local_session(paths: &[PathBuf], session_id: &str, archived: bool) -> anyhow::Result<()> {
+    use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+    let mut databases = paths.iter().map(|path| {
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW)
+    }).collect::<rusqlite::Result<Vec<_>>>()?;
+    // 分页列表合并了同 ID 的受管副本。先逐库确认可以写入，再一起提交。
+    let mut staged = Vec::new();
+    let archived_at = archived.then(|| (current_timestamp_ms() / 1000) as i64);
+    for db in &mut databases {
+        let columns = db.prepare("PRAGMA table_info(threads)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+        if !columns.contains("id") {
+            continue;
+        }
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let found: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM threads WHERE id = ?1)", [session_id], |row| row.get(0),
+        )?;
+        if !found {
+            continue;
+        }
+        anyhow::ensure!(columns.contains("archived"), "当前数据库不支持归档字段");
+        let changed = if columns.contains("archived_at") {
+            tx.execute(
+                "UPDATE threads SET archived = ?1, archived_at = ?2 WHERE id = ?3",
+                (archived, archived_at, session_id),
+            )?
+        } else {
+            tx.execute("UPDATE threads SET archived = ?1 WHERE id = ?2", (archived, session_id))?
+        };
+        anyhow::ensure!(changed == 1, "归档状态更新失败");
+        let verified: bool = if columns.contains("archived_at") {
+            tx.query_row(
+                "SELECT archived IS ?1 AND archived_at IS ?2 FROM threads WHERE id = ?3",
+                (archived, archived_at, session_id),
+                |row| row.get(0),
+            )?
+        } else {
+            tx.query_row(
+                "SELECT archived IS ?1 FROM threads WHERE id = ?2",
+                (archived, session_id),
+                |row| row.get(0),
+            )?
+        };
+        anyhow::ensure!(verified, "归档状态更新后校验失败");
+        staged.push(tx);
+    }
+    anyhow::ensure!(!staged.is_empty(), "未找到会话记录");
+    for tx in staged {
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -7769,7 +7754,7 @@ fn normalized_codex_app_path_for_save(raw: &str) -> String {
     if raw.trim().is_empty() {
         return String::new();
     }
-    codex_plus_core::app_paths::normalize_codex_app_path(Path::new(raw))
+    codex_plus_core::app_paths::normalize_codex_app_path(Path::new(raw.trim()))
         .map(|path| path.to_string_lossy().to_string())
         .unwrap_or_default()
 }
@@ -7786,7 +7771,7 @@ fn normalize_settings_before_save(mut settings: BackendSettings) -> BackendSetti
             &settings.relay_common_config_contents,
         );
     let (common_without_context, extracted_context) =
-        split_relay_context_config_sections(&settings.relay_common_config_contents);
+        codex_plus_core::relay_config::split_context_config_sections(&settings.relay_common_config_contents);
     settings.relay_common_config_contents = common_without_context;
     settings.relay_context_config_contents =
         relay_join_config_sections(&[&settings.relay_context_config_contents, &extracted_context]);
@@ -7823,18 +7808,11 @@ fn normalize_settings_before_save(mut settings: BackendSettings) -> BackendSetti
                 continue;
             }
             let goals_override = relay_config_goals_value(&profile.config_contents);
-            match codex_plus_core::relay_config::strip_common_config_from_config(
+            if let Ok(stripped) = codex_plus_core::relay_config::strip_common_config_from_config(
                 &profile.config_contents,
                 &common_config,
             ) {
-                Ok(stripped) => {
-                    profile.config_contents =
-                        strip_common_config_text_fallback(&stripped, &common_config);
-                }
-                Err(_) => {
-                    profile.config_contents =
-                        strip_common_config_text_fallback(&profile.config_contents, &common_config);
-                }
+                profile.config_contents = strip_legacy_feature_duplicate(stripped, &common_config);
             }
             if let Some(enabled) = goals_override {
                 profile.config_contents =
@@ -7877,22 +7855,6 @@ fn relay_config_set_goals_override(config: &str, enabled: bool) -> String {
     codex_plus_core::relay_config::normalize_config_text(&doc.to_string())
 }
 
-fn normalize_provider_sync_provider_list(values: Vec<String>) -> Vec<String> {
-    let mut seen = std::collections::HashSet::new();
-    let mut result = Vec::new();
-    for value in values {
-        let trimmed = value.trim();
-        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-            continue;
-        }
-        if seen.insert(trimmed.to_string()) {
-            result.push(trimmed.to_string());
-        }
-    }
-    result.sort();
-    result
-}
-
 fn relay_combined_common_config(settings: &BackendSettings) -> String {
     relay_join_config_sections(&[
         &settings.relay_common_config_contents,
@@ -7916,142 +7878,29 @@ fn relay_join_config_sections(sections: &[&str]) -> String {
     }
 }
 
-fn split_relay_context_config_sections(config: &str) -> (String, String) {
-    let mut common = Vec::new();
-    let mut context = Vec::new();
-    let mut in_context_table = false;
-
-    for line in config.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_context_table = trimmed.starts_with("[mcp_servers.")
-                || trimmed.starts_with("[skills.")
-                || trimmed.starts_with("[plugins.");
+/// 早期模板曾把根级推理等级重复写在 features 表里。只清除对应的重复值，
+/// 不能再按行删除同名表，否则会误删多行字符串里的示例和用户自己的子项。
+fn strip_legacy_feature_duplicate(config: String, common: &str) -> String {
+    let (Ok(mut doc), Ok(template)) = (
+        config.parse::<toml_edit::DocumentMut>(),
+        common.parse::<toml_edit::DocumentMut>(),
+    ) else {
+        return config;
+    };
+    let key = "model_reasoning_effort";
+    let Some(effort) = template.get(key).and_then(toml_edit::Item::as_str) else {
+        return config;
+    };
+    if let Some(features) = doc.get_mut("features").and_then(toml_edit::Item::as_table_like_mut)
+        && features.get(key).and_then(toml_edit::Item::as_str) == Some(effort)
+    {
+        features.remove(key);
+        if features.is_empty() {
+            doc.remove("features");
         }
-        if in_context_table {
-            context.push(line);
-        } else {
-            common.push(line);
-        }
+        return doc.to_string();
     }
-
-    (
-        relay_join_config_sections(&[&common.join("\n")]),
-        relay_join_config_sections(&[&context.join("\n")]),
-    )
-}
-
-fn strip_common_config_text_fallback(config_contents: &str, common_config: &str) -> String {
-    let common = common_config_anchors(common_config);
-    if common.root_keys.is_empty() && common.table_headers.is_empty() {
-        return ensure_text_newline(config_contents.trim_end());
-    }
-
-    let mut kept = Vec::new();
-    let mut skipping_table = false;
-    let mut in_root_section = true;
-    let mut removed_root_keys = std::collections::HashSet::new();
-    let source_root_keys = toml_root_keys_before_first_table(config_contents);
-
-    for line in config_contents.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_root_section = false;
-            let header = trimmed.to_string();
-            skipping_table = common.table_headers.contains(&header);
-            if skipping_table {
-                continue;
-            }
-        }
-
-        if skipping_table {
-            continue;
-        }
-
-        if in_root_section && let Some(key) = toml_key_from_line(trimmed) {
-            if common.root_keys.contains(key) {
-                let is_duplicate_common_key = removed_root_keys.contains(key)
-                    || source_root_keys.contains(key)
-                    || common.table_headers.contains("[features]")
-                    || common
-                        .table_headers
-                        .contains("[marketplaces.openai-bundled]")
-                    || common
-                        .table_headers
-                        .contains("[plugins.\"superpowers@openai-curated\"]");
-                if is_duplicate_common_key {
-                    removed_root_keys.insert(key.to_string());
-                    continue;
-                }
-            }
-        }
-
-        kept.push(line);
-    }
-
-    ensure_text_newline(kept.join("\n").trim_end())
-}
-
-fn toml_root_keys_before_first_table(config_contents: &str) -> std::collections::HashSet<String> {
-    let mut keys = std::collections::HashSet::new();
-    for line in config_contents.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            break;
-        }
-        if let Some(key) = toml_key_from_line(trimmed) {
-            keys.insert(key.to_string());
-        }
-    }
-    keys
-}
-
-struct CommonConfigAnchors {
-    root_keys: std::collections::HashSet<String>,
-    table_headers: std::collections::HashSet<String>,
-}
-
-fn common_config_anchors(common_config: &str) -> CommonConfigAnchors {
-    let mut root_keys = std::collections::HashSet::new();
-    let mut table_headers = std::collections::HashSet::new();
-    let mut in_table = false;
-
-    for line in common_config.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_table = true;
-            table_headers.insert(trimmed.to_string());
-            continue;
-        }
-        if !in_table {
-            if let Some(key) = toml_key_from_line(trimmed) {
-                root_keys.insert(key.to_string());
-            }
-        }
-    }
-
-    CommonConfigAnchors {
-        root_keys,
-        table_headers,
-    }
-}
-
-fn toml_key_from_line(line: &str) -> Option<&str> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
-        return None;
-    }
-    let (key, _) = trimmed.split_once('=')?;
-    let key = key.trim();
-    if key.is_empty() { None } else { Some(key) }
-}
-
-fn ensure_text_newline(value: &str) -> String {
-    if value.trim().is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", value.trim_end())
-    }
+    config
 }
 
 #[tauri::command]
@@ -8401,12 +8250,13 @@ pub async fn sync_providers_now(
     .map_err(|error| anyhow::anyhow!("provider sync task failed: {error}"));
     match result {
         Ok(sync) => {
+            let mut selection_error = None;
             if is_success_sync_status(&sync.status) {
-                persist_provider_sync_selection(
+                selection_error = SettingsStore::default().save_provider_sync_selection(
                     target_for_settings
                         .as_deref()
                         .unwrap_or(&sync.target_provider),
-                );
+                ).err();
                 finish_codex_app_state_after_provider_switch(
                     &home,
                     "manager.sync_providers_now.after",
@@ -8423,7 +8273,11 @@ pub async fn sync_providers_now(
                     "skippedLockedRolloutFiles": sync.skipped_locked_rollout_files.len(),
                 }),
             );
-            provider_sync_command_result(sync)
+            let mut response = provider_sync_command_result(sync);
+            if let Some(error) = selection_error {
+                response.message.push_str(&format!(" 未能保存本次同步目标：{error}"));
+            }
+            response
         }
         Err(error) => {
             let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
@@ -8514,28 +8368,6 @@ fn provider_sync_command_result(sync: codex_plus_data::ProviderSyncResult) -> Co
     } else {
         failed(&failure_message, payload)
     }
-}
-
-fn persist_provider_sync_selection(provider: &str) {
-    let trimmed = provider.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    let store = SettingsStore::default();
-    let mut settings = store.load().unwrap_or_default();
-    settings.provider_sync_last_selected_provider = trimmed.to_string();
-    if !settings
-        .provider_sync_saved_providers
-        .iter()
-        .any(|item| item == trimmed)
-    {
-        settings
-            .provider_sync_saved_providers
-            .push(trimmed.to_string());
-    }
-    settings.provider_sync_saved_providers =
-        normalize_provider_sync_provider_list(settings.provider_sync_saved_providers);
-    let _ = store.save(&settings);
 }
 
 #[tauri::command]
@@ -10880,12 +10712,16 @@ pub fn set_watcher_start_codex_on_open(enabled: bool) -> CommandResult<WatcherPa
 #[tauri::command]
 pub fn load_relay_proxy(profile_id: String) -> CommandResult<Value> {
     let profile_id = profile_id.trim().to_string();
+    let (proxy, configured) = match codex_plus_core::relay_proxy::read_profile_proxy(&profile_id) {
+        Ok(value) => value,
+        Err(error) => return failed(&format!("供应商代理读取失败：{error}"), json!({ "profileId": profile_id })),
+    };
     ok(
         "供应商代理已读取。",
         json!({
             "profileId": profile_id,
-            "proxyUrl": codex_plus_core::relay_proxy::proxy_for_profile(&profile_id).unwrap_or_default(),
-            "configured": codex_plus_core::relay_proxy::configured_proxy_for_profile(&profile_id).is_some()
+            "proxyUrl": proxy.unwrap_or_default(),
+            "configured": configured
         }),
     )
 }
@@ -11207,11 +11043,15 @@ pub fn set_relay_proxy(profile_id: String, proxy_url: String) -> CommandResult<V
 #[tauri::command]
 pub fn load_relay_feature(profile_id: String) -> CommandResult<Value> {
     let profile_id = profile_id.trim().to_string();
+    let enabled = match codex_plus_core::relay_features::read_stabilize_prompt_prefix(&profile_id) {
+        Ok(value) => value,
+        Err(error) => return failed(&format!("供应商功能开关读取失败：{error}"), json!({ "profileId": profile_id })),
+    };
     ok(
         "供应商功能开关已读取。",
         json!({
             "profileId": profile_id,
-            "stabilizePromptPrefix": codex_plus_core::relay_features::stabilize_prompt_prefix(&profile_id)
+            "stabilizePromptPrefix": enabled
         }),
     )
 }
@@ -11367,12 +11207,7 @@ pub fn export_settings(
     if path.as_os_str().is_empty() {
         return failed("导出路径为空。", json!({}));
     }
-    let document = SettingsExportDocument {
-        schema: 1,
-        exported_at_ms: current_timestamp_ms(),
-        settings,
-    };
-    let contents = match serde_json::to_vec_pretty(&document) {
+    let contents = match encode_settings_backup(settings) {
         Ok(contents) => contents,
         Err(error) => return failed(&format!("序列化配置失败：{error}"), json!({})),
     };
@@ -11383,6 +11218,56 @@ pub fn export_settings(
         ),
         Err(error) => failed(&format!("写入配置导出文件失败：{error}"), json!({})),
     }
+}
+
+fn encode_settings_backup(mut settings: BackendSettings) -> anyhow::Result<Vec<u8>> {
+    settings.settings_revision.clear();
+    settings.sync_tool_shards();
+    settings.validate_backup_size()?;
+    let bytes = serde_json::to_vec_pretty(&SettingsExportDocument {
+        schema: SETTINGS_BACKUP_SCHEMA,
+        exported_at_ms: current_timestamp_ms(),
+        settings,
+    })?;
+    anyhow::ensure!(bytes.len() <= MAX_SETTINGS_BACKUP_BYTES, "配置备份超过大小上限。");
+    Ok(bytes)
+}
+
+fn read_settings_backup(path: &Path) -> anyhow::Result<(BackendSettings, bool)> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_SETTINGS_BACKUP_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() <= MAX_SETTINGS_BACKUP_BYTES, "配置备份超过大小上限。");
+    let mut document: Value = serde_json::from_slice(&bytes)?;
+    if let Some(version) = document.get("schema") {
+        anyhow::ensure!(
+            version.as_u64() == Some(SETTINGS_BACKUP_SCHEMA.into()) && document.get("settings").is_some(),
+            "不支持此配置备份版本。"
+        );
+    }
+    // 旧版既有裸 settings.json，也有无 schema 的包装。必须先辨认字段组合，
+    // 否则 serde(default) 会把任意 JSON 对象（例如 MCP 清单）解成整套默认设置。
+    let value = match document.get_mut("settings") {
+        Some(inner) => inner.take(),
+        None => document,
+    };
+    let recognizable = value.get("relayProfiles").and_then(Value::as_array).is_some_and(|profiles| {
+        !profiles.is_empty() && profiles.iter().all(|profile| {
+            profile.get("id").and_then(Value::as_str).is_some_and(|id| !id.trim().is_empty())
+                && ["name", "baseUrl", "configContents", "authContents", "relayMode"]
+                    .iter().any(|key| profile.get(key).is_some_and(Value::is_string))
+        })
+    })
+        || (value.get("relayBaseUrl").is_some_and(Value::is_string)
+            && value.get("relayApiKey").is_some_and(Value::is_string))
+        || (value.get("enhancementsEnabled").is_some_and(Value::is_boolean)
+            && value.get("codexAppAutoTakeover").is_some_and(Value::is_boolean));
+    anyhow::ensure!(recognizable, "请选择 Codex++ 导出的配置备份或旧版 settings.json。");
+    let has_rules = value.get("sessionSourceRules").is_some();
+    let settings = serde_json::from_value(value)
+        .map_err(|_| anyhow::anyhow!("配置备份中的设置格式无效。"))?;
+    Ok((settings, has_rules))
 }
 
 #[tauri::command]
@@ -11397,46 +11282,13 @@ pub fn preview_import_settings(
 }
 
 fn preview_import_settings_inner(path: String) -> CommandResult<SettingsPayload> {
-    let path = PathBuf::from(path.trim());
-    let bytes = match fs::read(&path) {
-        Ok(bytes) if bytes.len() <= 8 * 1024 * 1024 => bytes,
-        Ok(_) => return failed("配置导入文件超过 8 MiB 上限。", fallback_settings_payload()),
+    let (mut settings, has_rules) = match read_settings_backup(Path::new(path.trim())) {
+        Ok(backup) => backup,
         Err(error) => {
             return failed(
                 &format!("读取配置导入文件失败：{error}"),
                 fallback_settings_payload(),
             );
-        }
-    };
-    let value: Value = match serde_json::from_slice(&bytes) {
-        Ok(value) => value,
-        Err(error) => {
-            return failed(
-                &format!("配置导入文件不是有效 JSON：{error}"),
-                fallback_settings_payload(),
-            );
-        }
-    };
-    let has_rules = value.get("settings").unwrap_or(&value).get("sessionSourceRules").is_some();
-    let mut settings: BackendSettings = if value.get("settings").is_some() {
-        match serde_json::from_value(value.get("settings").cloned().unwrap_or_default()) {
-            Ok(settings) => settings,
-            Err(error) => {
-                return failed(
-                    &format!("配置导入文件中的 settings 无效：{error}"),
-                    fallback_settings_payload(),
-                );
-            }
-        }
-    } else {
-        match serde_json::from_value(value) {
-            Ok(settings) => settings,
-            Err(error) => {
-                return failed(
-                    &format!("配置导入文件格式无效：{error}"),
-                    fallback_settings_payload(),
-                );
-            }
         }
     };
     let current = match SettingsStore::default().load() {
@@ -11455,8 +11307,11 @@ fn preview_import_settings_inner(path: String) -> CommandResult<SettingsPayload>
     }
     settings.settings_revision = current.settings_revision;
     settings.sync_tool_shards();
+    if let Err(error) = SettingsStore::default().validate_save(&settings) {
+        return failed(&format!("配置备份无法写入：{error}"), fallback_settings_payload());
+    }
     ok(
-        "配置已读入草稿，自动清理策略保留本机设置。请检查后点击“保存设置”写入本机。",
+        "配置预览已就绪，自动清理策略保留本机设置。",
         SettingsPayload {
             revision: settings.settings_revision.clone(),
             settings,
@@ -11566,26 +11421,9 @@ pub fn reset_settings_path() -> CommandResult<SettingsPayload> {
                 );
             }
         };
-        // 迁移路径时默认位置会留下一份旧副本；过去这里直接拒绝，迁移过一次就再也
-        // 恢复不了默认路径。现在把旧副本改名备份后再写入当前配置，不丢任何内容。
-        if target.exists() {
-            let backup = target.with_file_name(format!(
-                "settings.json.before-reset-{}.bak",
-                current_timestamp_ms()
-            ));
-            if let Err(error) = fs::rename(&target, &backup) {
-                return failed(
-                    &format!("备份默认位置的旧配置失败：{error}"),
-                    fallback_settings_payload(),
-                );
-            }
-        }
-        if let Err(error) = fs::create_dir_all(target.parent().unwrap_or(Path::new(".")))
-            .map_err(anyhow::Error::from)
-            .and_then(|_| codex_plus_core::settings::atomic_write(&target, &contents))
-        {
+        if let Err(error) = restore_default_settings_file(&target, &contents) {
             return failed(
-                &format!("恢复默认配置路径失败：{error}"),
+                &format!("恢复默认配置路径失败：{error:#}"),
                 fallback_settings_payload(),
             );
         }
@@ -11598,6 +11436,35 @@ pub fn reset_settings_path() -> CommandResult<SettingsPayload> {
     }
     codex_plus_launcher::sync_usage_history_capture();
     settings_payload("已恢复默认配置文件路径。", "恢复默认路径后重新读取失败")
+}
+
+fn restore_default_settings_file(target: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    // 旧副本移走后已没有权限可继承，新配置必须按敏感文件创建。
+    let backup = if target.try_exists()? {
+        anyhow::ensure!(target.is_file(), "默认配置路径不是文件");
+        let backup = target.with_file_name(format!(
+            "settings.json.before-reset-{}.bak",
+            current_timestamp_ms()
+        ));
+        anyhow::ensure!(!backup.try_exists()?, "默认配置的备份路径已存在，请重试");
+        fs::rename(target, &backup).context("备份默认位置的旧配置失败")?;
+        Some(backup)
+    } else {
+        None
+    };
+    if let Err(error) = codex_plus_core::settings::atomic_write_secret(target, contents) {
+        if let Some(backup) = backup
+            && !target.try_exists()?
+        {
+            fs::rename(&backup, target).with_context(|| {
+                format!("写入失败（{error}），恢复旧配置失败，请检查 {}", backup.display())
+            })?;
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -11934,7 +11801,7 @@ pub fn provider_page_host() -> codex_plus_core::provider_page::ProviderPageHost 
     use codex_plus_core::provider_page::{ProviderLiveConflict, ProviderPageHost, ProviderSwitchResult};
     ProviderPageHost {
         save: std::sync::Arc::new(|settings, revision| {
-            let result = save_settings(settings, revision);
+            let result = save_settings(settings, revision, None);
             if result.status == "failed" { Err(result.message) } else { Ok(result.message) }
         }),
         switch: std::sync::Arc::new(|settings, previous_active_relay_id, live_conflict_resolution| {
@@ -12389,6 +12256,9 @@ pub fn import_mcp_servers_json(request: McpImportRequest) -> CommandResult<Conte
 
     settings.relay_context_config_contents = common;
     let mut result = list_context_entries(ContextSettingsRequest { settings });
+    if result.status != "ok" {
+        return result;
+    }
     result.message = if import.warnings.is_empty() {
         format!("已导入 {total} 个 MCP 服务器。")
     } else {
@@ -12514,7 +12384,7 @@ fn sync_live_context_entries_blocking(
     // 必须原子替换：`fs::write` 先截断再写，Codex 若在这一瞬间读 config.toml
     // 会拿到空文件或半截内容，对话中报「无法加载 config.toml」（#2621）。
     if let Err(error) =
-        codex_plus_core::settings::atomic_write(&config_path, updated_config.as_bytes())
+        codex_plus_core::settings::atomic_write_secret(&config_path, updated_config.as_bytes())
     {
         return failed(
             &format!("写入 live config.toml 失败：{error}"),
@@ -12546,6 +12416,11 @@ pub struct ApplyContextEntryRequest {
     /// 新的表体；为 None 表示删除这一条。
     #[serde(default)]
     pub toml_body: Option<String>,
+    /// 仅 MCP 页按 Agent 指定启停，未指定时沿用原表体。
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub toggle_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -12577,50 +12452,77 @@ pub async fn apply_context_entry(
 }
 
 fn apply_context_entry_blocking(
-    request: ApplyContextEntryRequest,
+    mut request: ApplyContextEntryRequest,
 ) -> CommandResult<AppliedContextEntryPayload> {
+    let unsaved = |message: &str| {
+        failed(
+            message,
+            AppliedContextEntryPayload {
+                saved: None,
+                live_entries: None,
+            },
+        )
+    };
     if let Err(error) = check_codex_mcp_path() {
-        return failed(&format!("{error:#}"), AppliedContextEntryPayload { saved: None, live_entries: None });
+        return unsaved(&error.to_string());
     }
     let removed = request
         .toml_body
         .is_none()
         .then(|| (request.kind.clone(), request.id.clone()));
-    let changed = match request.toml_body {
-        Some(toml_body) => upsert_context_entry_blocking(ContextEntryRequest {
-            settings: request.settings,
-            kind: request.kind,
-            id: request.id,
-            toml_body,
-        }),
-        None => delete_context_entry(ContextDeleteRequest {
+    let changed = match (request.toggle_only, request.toml_body, request.enabled) {
+        (true, Some(body), Some(enabled)) if request.kind == "mcp" => {
+            match codex_plus_core::relay_config::set_mcp_enabled_in_common_config(
+                &request.settings.relay_context_config_contents,
+                &request.id,
+                &body,
+                enabled,
+            ) {
+                Ok(contents) => request.settings.relay_context_config_contents = contents,
+                Err(error) => return unsaved(&error.to_string()),
+            }
+            list_context_entries(ContextSettingsRequest {
+                settings: request.settings,
+            })
+        }
+        (true, _, _) => return unsaved("缺少 MCP 配置或启停状态"),
+        (false, Some(mut toml_body), enabled) => {
+            if request.kind == "mcp"
+                && let Some(enabled) = enabled
+            {
+                match codex_plus_core::mcp_config::set_mcp_body_enabled(&toml_body, enabled) {
+                    Ok(contents) => toml_body = contents,
+                    Err(error) => return unsaved(&error.to_string()),
+                }
+            }
+            upsert_context_entry_blocking(ContextEntryRequest {
+                settings: request.settings,
+                kind: request.kind,
+                id: request.id,
+                toml_body,
+            })
+        }
+        (false, None, _) => delete_context_entry(ContextDeleteRequest {
             settings: request.settings,
             kind: request.kind,
             id: request.id,
         }),
     };
     if changed.status != "ok" {
-        return failed(
-            &changed.message,
-            AppliedContextEntryPayload {
-                saved: None,
-                live_entries: None,
-            },
-        );
+        return unsaved(&changed.message);
     }
-    let saved = save_settings(changed.payload.settings, None);
+    let saved = save_settings(changed.payload.settings, None, None);
     if saved.status != "ok" {
-        return failed(
-            &saved.message,
-            AppliedContextEntryPayload {
-                saved: Some(saved.payload),
-                live_entries: None,
-            },
-        );
+        return unsaved(&saved.message);
     }
-    let synced = sync_live_context_entries_blocking(ContextSettingsRequest {
-        settings: saved.payload.settings.clone(),
-    }, removed.as_ref().map(|(kind, id)| (kind.as_str(), id.as_str())));
+    let synced = sync_live_context_entries_blocking(
+        ContextSettingsRequest {
+            settings: saved.payload.settings.clone(),
+        },
+        removed
+            .as_ref()
+            .map(|(kind, id)| (kind.as_str(), id.as_str())),
+    );
     let synced_ok = synced.status == "ok";
     CommandResult {
         status: synced.status,
@@ -13611,7 +13513,7 @@ fn save_relay_file_in_home(
         std::fs::create_dir_all(parent)?;
     }
     // 与供应商切换同一写法：原子替换，避免运行中的 Codex 读到半截文件（#2621）。
-    codex_plus_core::settings::atomic_write(&path, contents.as_bytes())?;
+    codex_plus_core::settings::atomic_write_secret(&path, contents.as_bytes())?;
     Ok(())
 }
 
@@ -14786,6 +14688,27 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn default_settings_reset_preserves_private_backup_and_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("settings.json");
+        let previous = br#"{"previous":true}"#;
+        let current = br#"{"current":true}"#;
+        restore_default_settings_file(&target, previous).unwrap();
+        restore_default_settings_file(&target, current).unwrap();
+        let backup = fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "bak"))
+            .unwrap();
+        for (file, expected) in [(&target, current.as_slice()), (&backup, previous.as_slice())] {
+            assert_eq!(fs::read(file).unwrap(), expected);
+            assert_eq!(fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
     #[test]
     fn native_browser_diagnostics_keeps_connection_independent_from_patch_status() {
         let result = NativeBrowserDiagnostics {
@@ -15133,6 +15056,93 @@ cwd = \"/tmp\"
     }
 
     #[test]
+    fn settings_backup_rejects_unrelated_or_unsupported_json_and_accepts_legacy_shapes() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("backup.json");
+        for document in [
+            json!({}), json!({"mcpServers":{}}), json!({"settings":{"theme":"dark"}}),
+            json!({"relayProfiles":[]}), json!({"relayProfiles":[{}]}),
+            json!({"schema":2, "settings":BackendSettings::default()}),
+            json!({"schema":"1", "settings":BackendSettings::default()}),
+            json!({"schema":1,"settings":{"mcpServers":{}}}),
+            json!({"schema":1, "relayBaseUrl":"", "relayApiKey":""}),
+        ] {
+            fs::write(&input, document.to_string()).unwrap();
+            assert!(read_settings_backup(&input).is_err());
+        }
+        for document in [
+            json!({"relayBaseUrl":"https://example.invalid", "relayApiKey":""}),
+            json!({"relayProfiles":[{"id":"demo","name":"Demo"}]}),
+            json!({"settings":{"enhancementsEnabled":false,"codexAppAutoTakeover":false}}),
+        ] {
+            fs::write(&input, document.to_string()).unwrap();
+            read_settings_backup(&input).unwrap();
+        }
+    }
+
+    #[test]
+    fn settings_backup_round_trips_above_eight_mib_and_checks_both_size_limits() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("backup.json");
+        let mut settings = BackendSettings::default();
+        settings.relay_common_config_contents = format!("# {}\n", "x".repeat(4 * 1024 * 1024));
+        let backup = encode_settings_backup(settings.clone()).unwrap();
+        assert!(backup.len() > 8 * 1024 * 1024);
+        fs::write(&input, backup).unwrap();
+        let (loaded, _) = read_settings_backup(&input).unwrap();
+        let store = SettingsStore::new(temp.path().join("local.json"));
+        store.save(&loaded).unwrap();
+        assert_eq!(store.load().unwrap().relay_common_config_contents.len(), settings.relay_common_config_contents.len());
+
+        let boundary_path = temp.path().join("boundary.json");
+        let boundary_store = SettingsStore::new(boundary_path.clone());
+        boundary_store.save(&BackendSettings::default()).unwrap();
+        let mut boundary = boundary_store.load().unwrap();
+        let base = fs::metadata(&boundary_path).unwrap().len() as usize;
+        boundary.ccs_db_path = "a".repeat(codex_plus_core::settings::MAX_SETTINGS_FILE_BYTES - base);
+        let bytes = encode_settings_backup(boundary.clone()).unwrap();
+        fs::write(&input, bytes).unwrap();
+        let (mut loaded, _) = read_settings_backup(&input).unwrap();
+        assert!(loaded.settings_revision.is_empty());
+        loaded.settings_revision = boundary_store.revision().unwrap();
+        boundary_store.validate_save(&loaded).unwrap();
+        boundary_store.save(&loaded).unwrap();
+        assert_eq!(fs::metadata(&boundary_path).unwrap().len() as usize, codex_plus_core::settings::MAX_SETTINGS_FILE_BYTES);
+        encode_settings_backup(boundary_store.load().unwrap()).unwrap();
+        boundary.ccs_db_path.push('b');
+        assert!(encode_settings_backup(boundary).is_err());
+        fs::File::create(&input).unwrap().set_len(MAX_SETTINGS_BACKUP_BYTES as u64 + 1).unwrap();
+        assert!(read_settings_backup(&input).unwrap_err().to_string().contains("上限"));
+    }
+
+    #[test]
+    fn manager_manual_app_path_rejects_invalid_input_without_clearing_previous_path() {
+        let _guard = lock_codex_home_for_test();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.json");
+        let previous = codex_plus_core::paths::set_settings_path_for_tests(Some(path.clone()));
+        let store = SettingsStore::default();
+        let app = temp.path().join("Codex.app");
+        fs::create_dir(&app).unwrap();
+        let initial = BackendSettings { codex_app_path: app.to_string_lossy().into_owned(), ..BackendSettings::default() };
+        store.save(&initial).unwrap();
+        let before = fs::read(&path).unwrap();
+        let mut request = store.load().unwrap();
+        request.codex_app_path = temp.path().join("missing.app").to_string_lossy().into_owned();
+        let failed = save_settings(request, None, Some(true));
+        let after = fs::read(&path).unwrap();
+        let mut clear = store.load().unwrap();
+        clear.codex_app_path.clear();
+        let cleared = save_settings(clear, None, Some(true));
+        let saved = store.load().unwrap();
+        codex_plus_core::paths::set_settings_path_for_tests(previous);
+        assert_eq!(failed.status, "failed");
+        assert_eq!(before, after);
+        assert_eq!(cleared.status, "ok", "{}", cleared.message);
+        assert!(saved.codex_app_path.is_empty());
+    }
+
+    #[test]
     fn manager_imports_session_source_rules_only_at_preview_revision() {
         let _guard = lock_codex_home_for_test();
         let temp = tempfile::tempdir().unwrap();
@@ -15180,12 +15190,120 @@ cwd = \"/tmp\"
         let revision = stale.settings_revision.clone();
         store.update(json!({"providerSyncEnabled":true})).unwrap();
         let current_revision = store.revision().unwrap();
-        let result = save_settings(stale, Some(revision));
+        let result = save_settings(stale, Some(revision), None);
         codex_plus_core::paths::set_settings_path_for_tests(previous);
         assert_eq!(result.status, "failed");
         assert!(result.message.contains("revision_conflict"));
         assert!(result.payload.settings.provider_sync_enabled);
         assert_eq!(result.payload.revision, current_revision);
+    }
+
+    #[test]
+    fn mcp_json_import_keeps_failed_batches_out_of_the_candidate_settings() {
+        let original = "[mcp_servers.kept]\ncommand = 'existing'\n";
+        let import = |json: &str| {
+            import_mcp_servers_json(McpImportRequest {
+                settings: BackendSettings {
+                    relay_context_config_contents: original.into(),
+                    ..BackendSettings::default()
+                },
+                json: json.into(),
+            })
+        };
+        for invalid in [
+            "{",
+            r#"{"bad":{"command":"invalid","disabled":"yes"}}"#,
+            r#"{"mcpServers":{"one":{"command":"valid"}," ":{"command":"invalid"}}}"#,
+        ] {
+            let result = import(invalid);
+            assert_eq!(result.status, "failed");
+            assert!(!result.message.contains("已导入"));
+            assert_eq!(
+                result.payload.settings.relay_context_config_contents,
+                original
+            );
+        }
+        let staged =
+            import(r#"{"mcpServers":{"one":{"command":"valid","disabled_tools":["write"]}}}"#);
+        assert_eq!(staged.status, "ok");
+        let contents = staged.payload.settings.relay_context_config_contents;
+        let doc = contents.parse::<toml_edit::DocumentMut>().unwrap();
+        assert_eq!(
+            doc["mcp_servers"]["kept"]["command"].as_str(),
+            Some("existing")
+        );
+        assert_eq!(
+            doc["mcp_servers"]["one"]["disabled_tools"][0].as_str(),
+            Some("write")
+        );
+    }
+
+    #[test]
+    fn toggling_an_mcp_server_preserves_tools_and_never_syncs_a_rejected_save() {
+        let _guard = lock_codex_home_for_test();
+        let temp = tempfile::tempdir().unwrap();
+        let codex_home = temp.path().join("codex-home");
+        fs::create_dir_all(&codex_home).unwrap();
+        let live = codex_home.join("config.toml");
+        let common = "[mcp_servers.one]\ncommand = 'kept'\n[mcp_servers.one.tools.search]\nenabled = false # keep\ndisabled = true\n";
+        fs::write(&live, common).unwrap();
+        struct RestorePaths(Option<std::ffi::OsString>, Option<std::path::PathBuf>);
+        impl Drop for RestorePaths {
+            fn drop(&mut self) {
+                codex_plus_core::paths::set_settings_path_for_tests(self.1.take());
+                match self.0.take() {
+                    Some(value) => unsafe { std::env::set_var("CODEX_HOME", value) },
+                    None => unsafe { std::env::remove_var("CODEX_HOME") },
+                }
+            }
+        }
+        let _restore = RestorePaths(
+            std::env::var_os("CODEX_HOME"),
+            codex_plus_core::paths::set_settings_path_for_tests(Some(
+                temp.path().join("settings.json"),
+            )),
+        );
+        unsafe { std::env::set_var("CODEX_HOME", &codex_home) };
+        let store = SettingsStore::default();
+        store
+            .save(&BackendSettings {
+                enhancements_enabled: false,
+                codex_app_auto_takeover: false,
+                relay_context_config_contents: common.into(),
+                ..BackendSettings::default()
+            })
+            .unwrap();
+        let toggle = |settings, enabled| {
+            apply_context_entry_blocking(ApplyContextEntryRequest {
+                settings,
+                kind: "mcp".into(),
+                id: "one".into(),
+                toml_body: Some("command = 'stale'".into()),
+                enabled: Some(enabled),
+                toggle_only: true,
+            })
+        };
+        let initial = store.load().unwrap();
+        assert_eq!(toggle(initial.clone(), false).status, "ok");
+        let off = fs::read_to_string(&live).unwrap();
+        assert!(!off.contains("command ="));
+        let conflict = toggle(initial, true);
+        assert_eq!(conflict.status, "failed");
+        assert!(conflict.payload.saved.is_none());
+        assert_eq!(fs::read_to_string(&live).unwrap(), off);
+        assert_eq!(toggle(store.load().unwrap(), true).status, "ok");
+        for text in [
+            store.load().unwrap().relay_context_config_contents,
+            fs::read_to_string(&live).unwrap(),
+        ] {
+            let doc = text.parse::<toml_edit::DocumentMut>().unwrap();
+            let server = &doc["mcp_servers"]["one"];
+            assert_eq!(server["command"].as_str(), Some("kept"));
+            assert_eq!(server["enabled"].as_bool(), Some(true));
+            assert_eq!(server["tools"]["search"]["enabled"].as_bool(), Some(false));
+            assert_eq!(server["tools"]["search"]["disabled"].as_bool(), Some(true));
+            assert!(text.contains("# keep"));
+        }
     }
 
     /// #3923：删掉的 MCP 要从 live config.toml 和各供应商配置里一起消失，用户自己写的其它条目不动。
@@ -15220,6 +15338,8 @@ cwd = \"/tmp\"
             kind: "mcp".into(),
             id: "gone".into(),
             toml_body: None,
+            enabled: None,
+            toggle_only: false,
         });
         let stored = store.load().unwrap();
         let config = fs::read_to_string(&live).unwrap();
@@ -15255,6 +15375,8 @@ cwd = \"/tmp\"
             kind: "mcp".into(),
             id: "gone".into(),
             toml_body: None,
+            enabled: None,
+            toggle_only: false,
         });
         let stored = SettingsStore::default().load().unwrap();
         codex_plus_core::paths::set_settings_path_for_tests(previous);
@@ -15290,7 +15412,7 @@ cwd = \"/tmp\"
             current.native_auth_selection = selection.clone();
             store.save(&current).unwrap();
             let revision = store.revision().unwrap();
-            let result = save_settings(stale.clone(), Some(revision));
+            let result = save_settings(stale.clone(), Some(revision), None);
             outcomes.push((result.status, store.load().unwrap().native_auth_selection, selection));
         }
         codex_plus_core::paths::set_settings_path_for_tests(previous);
@@ -15981,6 +16103,45 @@ base_url = "https://example.invalid/v1"
     }
 
     #[test]
+    fn active_official_sync_preserves_newer_desktop_login() {
+        use base64::Engine;
+
+        let dir = tempfile::tempdir().unwrap();
+        let auth = dir.path().join("auth.json");
+        let subject = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"sub":"fixture"}"#);
+        let login = |stamp: &str, generation: &str| {
+            json!({
+                "auth_mode": "chatgpt",
+                "last_refresh": stamp,
+                "tokens": {
+                    "account_id": "workspace",
+                    "id_token": format!("e30.{subject}."),
+                    "access_token": format!("access-{generation}"),
+                    "refresh_token": format!("refresh-{generation}"),
+                }
+            })
+        };
+        let saved = login("2026-10-01T00:00:00Z", "old");
+        let current = login("2026-10-02T00:00:00Z", "new");
+        std::fs::write(&auth, current.to_string()).unwrap();
+        let settings = BackendSettings {
+            active_relay_id: "official".into(),
+            native_auth_selection: None,
+            relay_profiles: vec![RelayProfile {
+                id: "official".into(),
+                relay_mode: RelayMode::Official,
+                official_mix_api_key: false,
+                auth_contents: saved.to_string(),
+                ..RelayProfile::default()
+            }],
+            ..BackendSettings::default()
+        };
+        sync_active_relay_to_home(&settings, dir.path()).unwrap();
+        let restored: Value = serde_json::from_slice(&std::fs::read(auth).unwrap()).unwrap();
+        assert_eq!(restored, current);
+    }
+
+    #[test]
     fn active_official_sync_clears_custom_provider_selection() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -16332,6 +16493,37 @@ base_url = "https://example.invalid/v1"
         assert_eq!(
             std::fs::read_to_string(temp.path().join("auth.json")).unwrap(),
             "{\"old\":true}\n"
+        );
+    }
+
+    #[test]
+    fn failed_spawn_rolls_back_only_unchanged_writes_and_restores_prior_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let config = home.join("config.toml");
+        let auth = home.join("auth.json");
+        let edited = r#"{"external":true}"#;
+        std::fs::write(&config, "model = 'old'\n").unwrap();
+        codex_plus_core::codex_sqlite::record_pending_thread_model_migration(home, "prior", "old").unwrap();
+        let mut settings = routed_pure_api_settings();
+        settings.relay_profiles[0]
+            .config_contents
+            .insert_str(0, "model = 'new'\n");
+        let error = restart_codex_plus_after_stop(&launch_request(true), home, Some(&settings), |_| {
+            assert_eq!(
+                codex_plus_core::codex_sqlite::peek_pending_thread_model_migration_to(home).as_deref(),
+                Some("new")
+            );
+            std::fs::write(&auth, edited)?;
+            anyhow::bail!("synthetic spawn failure")
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("已被其他程序修改"));
+        assert_eq!(std::fs::read_to_string(config).unwrap(), "model = 'old'\n");
+        assert_eq!(std::fs::read_to_string(auth).unwrap(), edited);
+        assert_eq!(
+            codex_plus_core::codex_sqlite::peek_pending_thread_model_migration_to(home).as_deref(),
+            Some("old")
         );
     }
 
@@ -17133,6 +17325,12 @@ base_url = "https://example.invalid/v1"
         let legacy_db = codex_home.join("state_5.sqlite");
         create_minimal_thread_db(&current_db, "t1", "Current Copy", 100);
         create_minimal_thread_db(&legacy_db, "t1", "Legacy Copy", 200);
+        let independent = sqlite_dir.join("independent-backup.sqlite");
+        create_minimal_thread_db(&independent, "t1", "Independent", 300);
+        let standalone = codex_home.join("copy.jsonl");
+        std::fs::write(&standalone, "{}\n").unwrap();
+        rusqlite::Connection::open(&independent).unwrap()
+            .execute("UPDATE threads SET rollout_path = ?1", [standalone.to_str().unwrap()]).unwrap();
 
         unsafe {
             std::env::set_var("CODEX_HOME", &codex_home);
@@ -17147,6 +17345,8 @@ base_url = "https://example.invalid/v1"
         assert_eq!(result.status, "ok");
         assert_eq!(thread_count(&current_db, "t1"), 0);
         assert_eq!(thread_count(&legacy_db, "t1"), 0);
+        assert_eq!(thread_count(&independent, "t1"), 1);
+        assert!(standalone.is_file());
     }
 
     #[test]
@@ -17303,6 +17503,44 @@ base_url = "https://example.invalid/v1"
     }
 
     #[test]
+    fn archiving_updates_all_managed_copies_and_rolls_back_on_ignored_update() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        std::fs::create_dir(home.join("sqlite")).unwrap();
+        let active = home.join("state_5.sqlite");
+        let other = home.join("sqlite/state_5.sqlite");
+        let independent = home.join("sqlite/independent-backup.sqlite");
+        for path in [&active, &other, &independent] {
+            rusqlite::Connection::open(path).unwrap().execute_batch(
+                "CREATE TABLE threads(id TEXT PRIMARY KEY, archived INTEGER, archived_at INTEGER);
+                 INSERT INTO threads VALUES('t1',1,123);"
+            ).unwrap();
+        }
+        let paths = managed_archive_paths(home).unwrap();
+        let state = |path: &Path| rusqlite::Connection::open(path).unwrap().query_row(
+            "SELECT archived FROM threads WHERE id = 't1'", [], |row| row.get::<_, i64>(0)
+        ).unwrap();
+        let db = rusqlite::Connection::open(&active).unwrap();
+        db.execute_batch("CREATE TRIGGER block BEFORE UPDATE ON threads BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+        assert!(archive_one_local_session(&paths, "t1", false).is_err());
+        assert_eq!((state(&active), state(&other)), (1, 1));
+        db.execute_batch("DROP TRIGGER block").unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reset_time AFTER UPDATE OF archived ON threads
+             BEGIN UPDATE threads SET archived_at = 123 WHERE id = NEW.id; END;"
+        ).unwrap();
+        assert!(archive_one_local_session(&paths, "t1", false).is_err());
+        assert_eq!((state(&active), state(&other)), (1, 1));
+        db.execute_batch("DROP TRIGGER reset_time").unwrap();
+        archive_one_local_session(&paths, "t1", false).unwrap();
+        assert_eq!((state(&active), state(&other), state(&independent)), (0, 0, 1));
+        std::fs::write(home.join("sqlite/codex-dev.db"), "unreadable database").unwrap();
+        let paths = managed_archive_paths(home).unwrap();
+        assert!(archive_one_local_session(&paths, "t1", true).is_err());
+        assert_eq!((state(&active), state(&other), state(&independent)), (0, 0, 1));
+    }
+
+    #[test]
     fn archiving_writes_archived_at_in_seconds_like_codex() {
         let temp = tempfile::tempdir().unwrap();
         let db = temp.path().join("state_5.sqlite");
@@ -17311,7 +17549,7 @@ base_url = "https://example.invalid/v1"
             .execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY, archived INTEGER NOT NULL DEFAULT 0, archived_at INTEGER); INSERT INTO threads(id) VALUES('t1');")
             .unwrap();
         drop(connection);
-        archive_one_local_session(&db, "t1", true).unwrap();
+        archive_one_local_session(std::slice::from_ref(&db), "t1", true).unwrap();
         let connection = rusqlite::Connection::open(&db).unwrap();
         let (archived, archived_at): (i64, i64) = connection
             .query_row(
@@ -17330,7 +17568,7 @@ base_url = "https://example.invalid/v1"
             "archived_at 必须是秒：{archived_at}"
         );
         drop(connection);
-        archive_one_local_session(&db, "t1", false).unwrap();
+        archive_one_local_session(std::slice::from_ref(&db), "t1", false).unwrap();
     }
 
     #[test]
@@ -17643,6 +17881,45 @@ enabled = true
             })
         );
         assert!(normalized.relay_profiles[0].config_contents.is_empty());
+    }
+
+    #[test]
+    fn normalizing_common_config_keeps_literal_examples_in_both_documents() {
+        let common = r#"developer_instructions = """
+[mcp_servers.sample]
+command = "demo"
+"""
+[mcp_servers.sample]
+command = "real"
+[features]
+goals = true
+"#;
+        let profile_config = r#"model = "example"
+instructions = '''
+[features]
+goals = false
+[mcp_servers.sample]
+command = "keep"
+'''
+[features]
+custom = true
+"#;
+        let normalized = normalize_settings_before_save(BackendSettings {
+            relay_common_config_contents: common.into(),
+            relay_profiles: vec![RelayProfile {
+                use_common_config: true,
+                config_contents: profile_config.into(),
+                ..RelayProfile::default()
+            }],
+            ..BackendSettings::default()
+        });
+        let joined = relay_combined_common_config(&normalized).parse::<toml_edit::DocumentMut>().unwrap();
+        assert_eq!(joined["features"]["goals"].as_bool(), Some(true));
+        assert_eq!(joined["mcp_servers"]["sample"]["command"].as_str(), Some("real"));
+        assert!(joined["developer_instructions"].as_str().unwrap().contains("demo"));
+        let profile = normalized.relay_profiles[0].config_contents.parse::<toml_edit::DocumentMut>().unwrap();
+        assert!(profile["instructions"].as_str().unwrap().contains("keep"));
+        assert_eq!(profile["features"]["custom"].as_bool(), Some(true));
     }
 
     #[test]

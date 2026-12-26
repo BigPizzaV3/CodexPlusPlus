@@ -339,7 +339,7 @@ fn generic_delete_rolls_back_when_later_delete_fails() {
     let result = adapter.delete_local(&session("s1", "First"));
 
     assert_eq!(result.status, DeleteStatus::Failed);
-    assert!(result.undo_token.is_some());
+    assert!(result.undo_token.is_none());
     assert!(result.backup_path.is_some());
     let db = Connection::open(&db_path).unwrap();
     assert_eq!(
@@ -1158,7 +1158,7 @@ fn codex_delete_rolls_back_when_related_delete_fails() {
     let result = adapter.delete_local(&session("t1", "Codex Thread"));
 
     assert_eq!(result.status, DeleteStatus::Failed);
-    assert!(result.undo_token.is_some());
+    assert!(result.undo_token.is_none());
     assert!(rollout_path.exists());
     let db = Connection::open(&db_path).unwrap();
     assert_eq!(
@@ -1235,9 +1235,15 @@ fn archived_lookup_matches_expected_shape() {
     let adapter = SQLiteStorageAdapter::new(&db_path, BackupStore::new(tmp.path().join("backups")));
 
     assert_eq!(
-        adapter.find_archived_thread_by_title("Codex Thread 2026年5月9日，1:19 · RustGUI"),
+        adapter.find_archived_thread_by_title("Codex Thread"),
         Some(session("t1", "Codex Thread"))
     );
+    assert_eq!(adapter.find_archived_thread_by_title("Codex"), None);
+    let db = Connection::open(&db_path).unwrap();
+    db.execute("UPDATE threads SET archived=1, archived_at=200, title='Codex Thread UI' WHERE id='t2'", []).unwrap();
+    assert_eq!(adapter.find_archived_thread_by_title("Codex Thread"), Some(session("t1", "Codex Thread")));
+    db.execute("UPDATE threads SET title='Codex Thread' WHERE id='t2'", []).unwrap();
+    assert_eq!(adapter.find_archived_thread_by_title("Codex Thread"), None);
 
     assert_eq!(
         adapter.codex_thread_usage_history(&session("local:t1", "Codex Thread")),

@@ -115,9 +115,11 @@ async fn a_skipped_start_is_remembered_until_extensions_load_again() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(answer_next_evaluate(listener, r#"{"mode":"skipped","ran":true,"scripts":{}}"#));
-    load_scripts_at(&format!("ws://{address}"), &manager).await.unwrap();
+    let inventory = load_scripts_at(&format!("ws://{address}"), &manager).await.unwrap();
     server.await.unwrap();
     let config = manager.load_config();
+    assert_eq!(inventory["skip_next_start"], false);
+    assert_eq!(inventory["initial_ran"], true);
     assert!(!config.skip_next_start, "跳过标记只管一次");
     assert!(config.skipped_session, "这一场会话没有拓展");
 
@@ -144,6 +146,52 @@ async fn a_skipped_start_is_remembered_until_extensions_load_again() {
     reload_scripts_at(&format!("ws://{address}"), &manager).await.unwrap();
     server.await.unwrap();
     assert!(!manager.load_config().skipped_session);
+}
+
+#[tokio::test]
+async fn skip_marker_survives_connection_failure_bad_reply_and_repeated_load() {
+    use codex_plus_core::user_scripts::load_scripts_at;
+    use tokio::net::TcpListener;
+    let temp = tempfile::tempdir().unwrap();
+    let manager = UserScriptManager::new(temp.path().join("builtin"), temp.path().join("user"), temp.path().join("config.json"));
+    manager.set_skip_next_start(true).unwrap();
+    assert!(load_scripts_at("invalid-url", &manager).await.is_err());
+    assert!(manager.load_config().skip_next_start);
+    for reply in [
+        "bad reply",
+        r#"{"mode":"skipped","scripts":{}}"#,
+        r#"{"mode":"skipped","ran":false,"scripts":{}}"#,
+        r#"{"mode":"scripts","ran":true,"scripts":{}}"#,
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(answer_next_evaluate(listener, reply));
+        let result = load_scripts_at(&format!("ws://{address}"), &manager).await;
+        server.await.unwrap();
+        assert_eq!(result.is_err(), reply == "bad reply");
+        assert!(manager.load_config().skip_next_start);
+        assert!(!manager.load_config().skipped_session);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn deleting_script_aliases_only_removes_the_link() {
+    let temp = tempfile::tempdir().unwrap();
+    let user = temp.path().join("user");
+    fs::create_dir_all(user.join("package")).unwrap();
+    fs::write(user.join("main.js"), "void 0;").unwrap();
+    fs::write(user.join("package/codexpp.json"), "{}").unwrap();
+    let manager = UserScriptManager::new(temp.path().join("builtin"), &user, temp.path().join("config.json"));
+    manager.set_script_enabled("user:main.js", false).unwrap();
+    for (alias, target) in [("alias.js", "main.js"), ("broken.js", "missing.js"), ("alias", "package")] {
+        std::os::unix::fs::symlink(target, user.join(alias)).unwrap();
+        manager.delete_user_script_with_trash(&format!("user:{alias}"), &temp.path().join("trash")).unwrap();
+        assert!(fs::symlink_metadata(user.join(alias)).is_err());
+    }
+    assert_eq!(fs::read_to_string(user.join("main.js")).unwrap(), "void 0;");
+    assert!(user.join("package/codexpp.json").is_file());
+    assert_eq!(manager.load_config().scripts.get("user:main.js"), Some(&false));
 }
 
 #[tokio::test]
@@ -352,11 +400,12 @@ fn an_unreadable_config_is_never_overwritten_with_defaults() {
     assert!(manager.set_skip_next_start(true).is_err());
     assert!(blocked.is_dir(), "原来的东西还在");
 
-    // 内容坏了：先另存一份再从默认值开始，后续操作不被卡死，原内容找得回来。
+    // 内容坏了：主动编辑时先另存一份，保守停用丢失开关的脚本。
     let config_path = temp.path().join("config.json");
     fs::write(&config_path, "{ \"enabled\": false, \"scripts\": { \"user:demo.js\": fal").unwrap();
     let manager = UserScriptManager::new(temp.path().join("builtin"), &user, &config_path);
     manager.set_script_enabled("user:demo.js", false).unwrap();
+    assert!(!manager.load_config().enabled);
     assert_eq!(manager.load_config().scripts.get("user:demo.js"), Some(&false));
     let backups = fs::read_dir(temp.path())
         .unwrap()
@@ -495,6 +544,8 @@ fn skip_next_start_is_one_shot_and_preserves_script_choices() {
     let skipped = manager.build_initial_bundle().unwrap();
     assert!(skipped.contains("mode: \"skipped\""));
     assert!(!skipped.contains("window.unsafeScript = true"));
+    assert!(manager.load_config().skip_next_start);
+    manager.settle_initial_load(true, true).unwrap();
     assert!(!manager.load_config().skip_next_start);
     assert_eq!(manager.load_config().scripts.get("user:unsafe.js"), Some(&true));
 
