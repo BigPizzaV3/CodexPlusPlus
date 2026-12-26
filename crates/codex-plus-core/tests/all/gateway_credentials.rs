@@ -690,6 +690,331 @@ fn deleting_the_only_enabled_api_key_reenables_the_first_remaining_key() {
 }
 
 #[test]
+fn api_key_settings_follow_the_key_through_deletion_addition_and_reordering() {
+    use codex_plus_core::gateway::apply::{
+        ProviderInput, add_provider_key, delete_provider_key, replace_provider_key, update_provider,
+    };
+    use codex_plus_core::gateway::{route, store::AgentBinding};
+    use codex_plus_core::tools::ToolId;
+
+    let id = "cred-key-migration";
+    let mut provider = GatewayProvider::new(keyed_relay(id, &["alpha", "beta"]), "custom");
+    provider.relay.model_list = "m1\nm2".into();
+    let policy = CredentialSettings {
+        disabled: false,
+        weight: Some(7),
+        models: vec!["m1".into()],
+        used_percent_limit: Some(80),
+    };
+    provider.credentials.rotation = Some(CredentialRotation::InOrder);
+    provider.credentials.order = vec!["key-2".into(), "key-1".into()];
+    provider
+        .credentials
+        .settings
+        .insert("key-1".into(), policy.clone());
+    provider.credentials.settings.insert(
+        "key-2".into(),
+        CredentialSettings {
+            disabled: true,
+            ..Default::default()
+        },
+    );
+    let (_dir, store) = store_with(vec![provider]);
+
+    let mut gateway = delete_provider_key(&store, id, "key-2").unwrap();
+    let single = gateway.provider(id).unwrap();
+    assert_eq!(single.credentials.settings_for("primary"), Some(&policy));
+    assert_eq!(single.credentials.order, ["primary"]);
+    assert_eq!(
+        order(&single.relay, "m1", &single.credentials, None),
+        ["primary"]
+    );
+    assert!(order(&single.relay, "m2", &single.credentials, None).is_empty());
+    gateway.bindings.insert("claude".into(), AgentBinding {
+        enabled: true,
+        token: "fixture".into(),
+        ..Default::default()
+    });
+    let plan = |model| route::resolve_plan(&gateway, &ToolId::Claude, &format!("{id}/{model}"), None).unwrap();
+    assert_eq!(plan("m1").candidates.len(), 1);
+    assert!(plan("m2").candidates.is_empty());
+    let disk: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&store.path).unwrap()).unwrap();
+    assert_eq!(
+        disk["providers"][0]["credentials"]["settings"],
+        json!({"primary": policy})
+    );
+    assert_eq!(
+        disk["providers"][0]["credentials"]["order"],
+        json!(["primary"])
+    );
+
+    // 新 Key 复用删掉的 key-2，不能继承它的停用和顺序。
+    let gateway = add_provider_key(&store, id, "gamma").unwrap();
+    let pair = gateway.provider(id).unwrap();
+    assert_eq!(pair.credentials.settings_for("key-1"), Some(&policy));
+    assert_eq!(pair.credentials.order, ["key-1"]);
+    assert_eq!(order(&pair.relay, "m2", &pair.credentials, None), ["key-2"]);
+
+    // 整表保存时标识会按位置重编，保留的凭据跟着实际 Key 走。
+    let disabled = CredentialSettings {
+        disabled: true,
+        ..policy
+    };
+    credentials::set_credential_settings(&store, id, "key-1", disabled.clone()).unwrap();
+    let gateway = update_provider(
+        &store,
+        id,
+        &ProviderInput {
+            name: id.into(),
+            base_url: "https://api.example.test/v1".into(),
+            keys: vec!["gamma".into(), "alpha".into()],
+            model: "m1".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let reordered = gateway.provider(id).unwrap();
+    assert_eq!(reordered.credentials.settings_for("key-2"), Some(&disabled));
+    assert_eq!(reordered.credentials.order, ["key-2"]);
+    assert_eq!(
+        order(&reordered.relay, "m1", &reordered.credentials, None),
+        ["key-1"]
+    );
+    let gateway = replace_provider_key(&store, id, "key-2", "delta").unwrap();
+    let replaced = gateway.provider(id).unwrap();
+    assert!(replaced.credentials.settings.is_empty());
+    assert!(replaced.credentials.order.is_empty());
+    assert_eq!(
+        replaced.credentials.rotation,
+        Some(CredentialRotation::InOrder)
+    );
+}
+
+#[test]
+fn duplicate_key_values_keep_only_the_retained_ids_policy() {
+    let id = "cred-duplicate-value";
+    let mut provider = GatewayProvider::new(keyed_relay(id, &["same", "same"]), "custom");
+    for (slot, model) in [("key-1", "m1"), ("key-2", "m2")] {
+        provider.credentials.settings.insert(
+            slot.into(),
+            CredentialSettings {
+                models: vec![model.into()],
+                ..Default::default()
+            },
+        );
+    }
+    provider.credentials.order = vec!["key-2".into()];
+    let (_dir, store) = store_with(vec![provider]);
+    let gateway =
+        codex_plus_core::gateway::apply::delete_provider_key(&store, id, "key-2").unwrap();
+    let retained = &gateway.provider(id).unwrap().credentials;
+    assert_eq!(retained.settings_for("primary").unwrap().models, ["m1"]);
+    assert!(retained.order.is_empty());
+}
+
+#[test]
+fn duplicate_values_do_not_let_a_deleted_slot_reuse_the_survivors_identity() {
+    use codex_plus_core::gateway::apply::delete_provider_key;
+    use key_pool::{FailureClass, KeyLimits};
+
+    for (id, removed) in [("cred-duplicate-first", 0), ("cred-duplicate-last", 1)] {
+        let provider = GatewayProvider::new(keyed_relay(id, &["same", "same"]), "custom");
+        let (_dir, store) = store_with(vec![provider]);
+        let before = store.load().unwrap().providers.remove(0).relay;
+        let original = key_pool::expand_keys(&before);
+        let old = &original[removed].key;
+        let survivor = &original[1 - removed].key;
+        let limits = KeyLimits {
+            rpm: Some(1),
+            concurrency: Some(1),
+        };
+        let now = Instant::now();
+        let held = key_pool::try_acquire(survivor, limits, now).unwrap();
+        let gateway = delete_provider_key(&store, id, &old.key_id).unwrap();
+        let current = key_pool::expand_keys(&gateway.providers[0].relay)
+            .remove(0)
+            .key;
+        assert_eq!(current.key_id, "primary");
+        assert_eq!(current.fingerprint, survivor.fingerprint);
+        assert_eq!(key_pool::retry_blocked(old, "m1", now), Some("key_removed"));
+        assert_eq!(
+            order(&before, "m1", &Default::default(), None),
+            [survivor.key_id.clone()]
+        );
+        key_pool::record_failure(old, "m1", &FailureClass::AuthInvalid, now);
+        assert_eq!(key_pool::retry_blocked(&current, "m1", now), None);
+        drop(held);
+        assert!(key_pool::try_acquire(&current, limits, now).is_none());
+    }
+}
+
+#[tokio::test]
+async fn switching_to_an_account_or_no_auth_retires_the_api_key() {
+    for (id, login, count) in [
+        ("cred-api-to-login", true, 1),
+        ("cred-api-to-local", false, 1),
+        ("cred-multi-to-login", true, 2),
+        ("cred-multi-to-local", false, 2),
+    ] {
+        let original = keyed_relay(id, &["original", "second"][..count]);
+        let provider = GatewayProvider::new(original.clone(), "custom");
+        let (_dir, store) = store_with(vec![provider]);
+        let old = key_pool::expand_keys(&store.load().unwrap().providers[0].relay);
+        let mut replacement = if login {
+            let mut account = copilot_relay(id, &["alice"]);
+            account.api_keys = original.api_keys;
+            account
+        } else {
+            original
+        };
+        replacement.no_auth = !login;
+        store
+            .update(|gateway| {
+                gateway.providers[0].relay = replacement;
+                Ok(())
+            })
+            .unwrap();
+        let current = key_pool::expand_keys(&store.load().unwrap().providers[0].relay);
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].key.key_id, "primary");
+        assert!(current[0].relay.api_keys.is_empty());
+        assert!(!current[0].relay.auth_contents.contains("original"));
+        assert!(current[0].relay.api_key != "original");
+        let prepared = codex_plus_core::gateway::accounts::prepare_relay(&current[0].relay)
+            .await
+            .unwrap();
+        assert!(prepared.api_key == if login { "cp-alice" } else { "" });
+        for candidate in old {
+            assert!(
+                key_pool::try_acquire(&candidate.key, Default::default(), Instant::now()).is_none()
+            );
+        }
+        assert!(
+            key_pool::try_acquire(&current[0].key, Default::default(), Instant::now()).is_some()
+        );
+    }
+}
+
+#[test]
+fn rejected_store_write_keeps_the_original_key_and_allows_nested_reads() {
+    use codex_plus_core::tools::ToolId;
+
+    let id = "cred-rejected-write";
+    let provider = GatewayProvider::new(keyed_relay(id, &["alpha"]), "custom");
+    let (_dir, store) = store_with(vec![provider]);
+    store
+        .set_key_temporarily_disabled(id, "key-1", true)
+        .unwrap();
+    let original = std::fs::read(&store.path).unwrap();
+    let result = store.update(|gateway| {
+        gateway.providers[0].relay = keyed_relay(id, &["beta"]);
+        assert_eq!(store.load()?.provider(id).unwrap().relay.api_key, "alpha");
+        // 只读的 Agent 视图会在写盘时被拒绝。
+        gateway.groups_mut_for(Some("claude"));
+        *gateway = gateway.for_agent(&ToolId::Claude).into_owned();
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert!(key_pool::is_key_manually_disabled(id, "primary"));
+    assert!(std::fs::read(&store.path).unwrap() == original);
+    key_pool::reset(id);
+}
+
+#[test]
+fn loading_repairs_legacy_api_key_settings_and_order_before_enabling_a_survivor() {
+    let mut single = GatewayProvider::new(keyed_relay("cred-legacy-one", &["one"]), "custom");
+    let mut multi =
+        GatewayProvider::new(keyed_relay("cred-legacy-pair", &["two", "three"]), "custom");
+    let policy = CredentialSettings {
+        disabled: true,
+        weight: Some(4),
+        models: vec!["m1".into()],
+        used_percent_limit: Some(90),
+    };
+    single
+        .credentials
+        .settings
+        .insert("key-1".into(), policy.clone());
+    single.credentials.order = vec!["key-1".into(), "primary".into()];
+    multi
+        .credentials
+        .settings
+        .insert("primary".into(), policy.clone());
+    multi.credentials.order = vec!["key-2".into(), "primary".into()];
+    let (_dir, store) = store_with(vec![single, multi]);
+    let gateway = store.load().unwrap();
+    let single = gateway.provider("cred-legacy-one").unwrap();
+    let multi = gateway.provider("cred-legacy-pair").unwrap();
+    assert_eq!(single.credentials.order, ["primary"]);
+    assert_eq!(multi.credentials.order, ["key-2", "key-1"]);
+    assert_eq!(multi.credentials.settings_for("key-1"), Some(&policy));
+    let enabled = CredentialSettings {
+        disabled: false,
+        ..policy
+    };
+    assert_eq!(single.credentials.settings_for("primary"), Some(&enabled));
+    assert!(order(&single.relay, "m2", &single.credentials, None).is_empty());
+    assert_eq!(
+        order(&multi.relay, "m1", &multi.credentials, None),
+        ["key-2"]
+    );
+    let disk: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&store.path).unwrap()).unwrap();
+    assert_eq!(
+        disk["providers"][0]["credentials"]["settings"],
+        json!({"primary": enabled})
+    );
+    assert_eq!(
+        disk["providers"][1]["credentials"]["order"],
+        json!(["key-2", "key-1"])
+    );
+}
+
+#[test]
+fn deleting_and_recreating_an_api_provider_retires_the_old_requests() {
+    use codex_plus_core::gateway::apply::{add_provider, delete_provider};
+
+    let id = "cred-recreated-provider";
+    let relay = keyed_relay(id, &["alpha"]);
+    let (_dir, store) = store_with(vec![GatewayProvider::new(relay.clone(), "custom")]);
+    let current = || {
+        let gateway = store.load().unwrap();
+        key_pool::expand_keys(&gateway.provider(id).unwrap().relay)
+            .remove(0)
+            .key
+    };
+    let old = current();
+    let now = Instant::now();
+    let limits = key_pool::KeyLimits {
+        rpm: Some(1),
+        concurrency: Some(1),
+    };
+    let active = key_pool::try_acquire(&old, limits, now).unwrap();
+    store
+        .set_key_temporarily_disabled(id, "key-1", true)
+        .unwrap();
+    delete_provider(&store, id).unwrap();
+    assert!(key_pool::try_acquire(&old, Default::default(), now).is_none());
+
+    // 同名供应商、相同 Key 也属于一次新添加。旧请求既不能再发，也不能影响它的状态。
+    let (_, replacement_id) = add_provider(&store, relay, "custom", None).unwrap();
+    assert_eq!(replacement_id, id);
+    let replacement = current();
+    assert_ne!(old.fingerprint, replacement.fingerprint);
+    assert!(key_pool::try_acquire(&old, Default::default(), now).is_none());
+    key_pool::record_failure(&old, "m1", &key_pool::FailureClass::AuthInvalid, now);
+    assert_eq!(key_pool::retry_blocked(&replacement, "m1", now), None);
+    let _new = key_pool::try_acquire(&replacement, limits, now).unwrap();
+    drop(active);
+    let concurrency = key_pool::KeyLimits {
+        rpm: None,
+        ..limits
+    };
+    assert!(key_pool::try_acquire(&replacement, concurrency, now).is_none());
+}
+
+#[test]
 fn loading_a_store_heals_all_disabled_credentials_from_older_versions() {
     let mut broken = GatewayProvider::new(
         chatgpt_relay("cred-heal-load", &["a@example.test"]),

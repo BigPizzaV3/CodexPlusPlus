@@ -176,6 +176,81 @@ describe("model-windows helpers", () => {
     });
   });
 
+  it("只改可见行的窗口时保留列表外规则和未识别的兼容值", () => {
+    const rules = { fixture: "strip", "Vision[1M]": "vlm", other: "future", legacy: { mode: "v2" } };
+    for (const modelList of ["other", ""]) {
+      const original = { modelList, modelVlm: JSON.stringify(rules) };
+      const rows = modelWindowRowsFromProfile(modelList, "{}", original.modelVlm);
+      if (rows.length) rows[0].window = "200K";
+      const saved = serializeModelWindowRows(rows, original);
+      assert.strictEqual(saved.modelList, modelList);
+      assert.deepStrictEqual(JSON.parse(saved.modelVlm), rules);
+    }
+  });
+
+  it("删行、改名、恢复原样发送只清理对应模型的旧键和后缀别名", () => {
+    const original = {
+      modelList: "Removed[1M]\nReset\nRename[256K]",
+      modelVlm: JSON.stringify({
+        "removed[200K]": "strip", RESET: "vlm", "reset[1M]": "strip", Rename: "vlm",
+        "Removed[0]": "strip", hidden: "vlm", legacy: 123,
+      }),
+    };
+    const rows = modelWindowRowsFromProfile(original.modelList, "{}", original.modelVlm);
+    rows.splice(0, 1);
+    rows[0].imageHandling = "send-as-is";
+    rows[1].model = "NewName[1M]";
+    const saved = serializeModelWindowRows(rows, original);
+    assert.deepStrictEqual(JSON.parse(saved.modelVlm), {
+      "Removed[0]": "strip", hidden: "vlm", legacy: 123, NewName: "vlm",
+    });
+    assert.deepStrictEqual(JSON.parse(serializeModelWindowRows([], original).modelVlm), {
+      "Removed[0]": "strip", hidden: "vlm", legacy: 123,
+    });
+  });
+
+  it("新增行未选择发图方式时沿用已有规则，显式选择时按规范 slug 覆盖", () => {
+    const original = { modelList: "", modelVlm: '{"fixture[1M]":"strip"}' };
+    const row = { model: "Fixture[256K]", window: "", autoCompact: "" };
+    assert.deepStrictEqual(JSON.parse(serializeModelWindowRows([{ ...row, imageHandling: "" }], original).modelVlm),
+      { "fixture[1M]": "strip" });
+    assert.deepStrictEqual(JSON.parse(serializeModelWindowRows([{ ...row, imageHandling: "vlm" }], original).modelVlm),
+      { Fixture: "vlm" });
+    assert.strictEqual(serializeModelWindowRows([{ ...row, imageHandling: "send-as-is" }], original).modelVlm, "{}");
+  });
+
+  it("不同大小写和带后缀的精确规则优先，未编辑时全部保留", () => {
+    const original = {
+      modelList: "GLM\nglm[1M]",
+      modelVlm: '{"GLM":"vlm","glm[1M]":"send-as-is","glm":"strip"}',
+    };
+    const rows = modelWindowRowsFromProfile(original.modelList, "{}", original.modelVlm);
+    assert.deepStrictEqual(rows.map((row) => row.imageHandling), ["vlm", "send-as-is"]);
+    assert.strictEqual(serializeModelWindowRows(rows, original).modelVlm, original.modelVlm);
+  });
+
+  it("大小写不同的两行可分别删除或恢复原样发送，读回时不会串用另一行的规则", () => {
+    const original = { modelList: "GLM\nglm[1M]", modelVlm: '{"GLM":"strip","glm":"vlm"}' };
+    const rows = modelWindowRowsFromProfile(original.modelList, "{}", original.modelVlm);
+    const removed = serializeModelWindowRows(rows.slice(1), original);
+    assert.deepStrictEqual(JSON.parse(removed.modelVlm), { glm: "vlm" });
+    rows[0].imageHandling = "send-as-is";
+    const reset = serializeModelWindowRows(rows, original);
+    const loaded = modelWindowRowsFromProfile(reset.modelList, "{}", reset.modelVlm);
+    assert.deepStrictEqual(loaded.map((row) => row.imageHandling), ["send-as-is", "vlm"]);
+    rows[1].imageHandling = "send-as-is";
+    assert.strictEqual(serializeModelWindowRows(rows, reset).modelVlm, "{}");
+  });
+
+  it("损坏或非对象的 modelVlm 不会生成数字模型规则", () => {
+    for (const modelVlm of ["invalid", "null", '["strip"]', '"vlm"']) {
+      const original = { modelList: "0", modelVlm };
+      const rows = modelWindowRowsFromProfile(original.modelList, "{}", modelVlm);
+      assert.strictEqual(rows[0].imageHandling, "send-as-is");
+      assert.strictEqual(serializeModelWindowRows(rows, original).modelVlm, "{}");
+    }
+  });
+
   it("mergeModelWindowRows 追加上游模型时跳过已有模型并保留窗口和图片处理", () => {
     assert.deepStrictEqual(
       mergeModelWindowRows(
@@ -284,9 +359,7 @@ describe("model-windows 模型 key 归一化（issue #2345）", () => {
     );
   });
 
-  it("落盘 key 保留原始大小写——上游按大小写敏感全字匹配 model_vlm", () => {
-    // 归一化只做「去后缀」，不能顺手 toLowerCase：上游请求仍发 GLM-5.3，
-    // 写成 glm-5.3 会让 vision.rs 的 image_handling_mode 查表落空。
+  it("落盘 key 保留原始大小写，供运行期优先精确匹配", () => {
     const saved = serializeModelWindowRows([
       { model: "GLM-5.3[1M]", window: "200K", autoCompact: "80%", imageHandling: "vlm" },
     ]);

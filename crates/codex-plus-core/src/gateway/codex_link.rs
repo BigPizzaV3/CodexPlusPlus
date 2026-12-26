@@ -5,10 +5,10 @@
 //! 地址、协议、Key、模型列表、模型资料、上下文窗口和自动压缩阈值归直连供应商所有，每次读 gateway.json
 //! 时从 settings.json 现取（[`sync`]），以 settings.json 为准。
 //!
-//! 兼容快照（#3358）：写盘时引用记录照旧版格式带一份连接资料（整份 `relay` 和窗口、阈值），只给不认识
-//! `linkedCodexRelay` 的旧版（2.8.0 及更早）降级后用；这一版读的时候先扔掉（[`take_snapshots`]），
-//! 再按 settings.json 整份现取，快照和现值不一样时顺手写回刷新。直连供应商暂时不能共享（没填连接资料）
-//! 时只存引用本身（[`strip_for_storage`]）。
+//! 兼容快照（#3358）：写盘时引用记录照旧版格式带一份连接资料（整份 `relay` 和窗口、阈值），给不认识
+//! `linkedCodexRelay` 的旧版（2.8.0 及更早）降级后用。这一版读的时候先分离快照（[`take_snapshots`]），
+//! 只用其中旧 Key 的对应关系迁移凭据设置。连接资料按 settings.json 整份现取，快照过期时顺手写回刷新。
+//! 直连供应商暂时不能共享（没填连接资料）时只存引用本身（[`strip_for_storage`]）。
 //! 在 Codex「连接与供应商」里改了，Claude 等经本地服务的 Agent 下一个请求就用上；删掉直连供应商，
 //! 共享里的这一项连同模型组、Agent 绑定里指向它的引用一起清掉。直连供应商还在、只是暂时不能共享
 //! （Key 清空了、改成了聚合或官方登录）时引用留着、不填连接资料（没有模型，不会被路由到），
@@ -153,6 +153,14 @@ pub struct SyncReport {
 ///    关了「添加供应商时自动加入」的 Agent 照旧记进排除名单；
 /// 4. 所有引用从直连供应商取地址、协议、Key、模型、模型资料、窗口与压缩阈值。
 pub fn sync(gateway: &mut GatewaySettings, profiles: &[RelayProfile]) -> SyncReport {
+    sync_with_snapshots(gateway, profiles, &BTreeMap::new())
+}
+
+pub(super) fn sync_with_snapshots(
+    gateway: &mut GatewaySettings,
+    profiles: &[RelayProfile],
+    snapshots: &BTreeMap<String, Value>,
+) -> SyncReport {
     let mut report = SyncReport::default();
     let usable = |relay_id: &str| profiles.iter().find(|relay| relay.id == relay_id && linkable(relay));
 
@@ -204,11 +212,60 @@ pub fn sync(gateway: &mut GatewaySettings, profiles: &[RelayProfile]) -> SyncRep
         let Some(relay_id) = provider.linked_codex_relay.clone() else {
             continue;
         };
-        if let Some(relay) = usable(&relay_id) {
+        let Some(relay) = profiles.iter().find(|relay| relay.id == relay_id) else {
+            continue;
+        };
+        if !provider.credentials.settings.is_empty() || !provider.credentials.order.is_empty() {
+            // 已落盘的引用用上次的兼容快照，旧版复制品转成引用时用它自己的 Key。
+            // 明确清空了 Key 时，即使暂时不能共享，也要移除旧设置，免得日后新 Key 继承。
+            let mut previous = snapshots
+                .get(&provider.relay.id)
+                .map(snapshot_api_keys)
+                .unwrap_or_else(|| super::credentials::api_keys(&provider.relay));
+            // 更早的复制品只在 auth / config 里保存单 Key，尚未经过读盘后的归一化。
+            let legacy_key;
+            if previous.is_empty()
+                && (!provider.relay.auth_contents.is_empty()
+                    || !provider.relay.config_contents.is_empty())
+            {
+                legacy_key = crate::relay_config::relay_profile_api_key(&provider.relay);
+                if !legacy_key.trim().is_empty() {
+                    previous.push((super::apply::DEFAULT_KEY_ID, legacy_key.trim()));
+                }
+            }
+            report.changed |= super::credentials::reconcile_api_key_settings(
+                &previous,
+                relay,
+                &mut provider.credentials,
+            );
+        }
+        if linkable(relay) {
             hydrate(provider, relay);
         }
     }
     report
+}
+
+/// 快照仅作匹配依据。直接借用 JSON 里的字段，兼容旧的单 Key 写法。
+fn snapshot_api_keys(stored: &Value) -> Vec<(&str, &str)> {
+    let mut keys: Vec<_> = stored
+        .pointer("/relay/apiKeys")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry.get("id")?.as_str()?.trim();
+            let value = entry.get("apiKey")?.as_str()?.trim();
+            (!id.is_empty() && !value.is_empty()).then_some((id, value))
+        })
+        .collect();
+    if keys.is_empty()
+        && let Some(value) = stored.pointer("/relay/apiKey").and_then(Value::as_str)
+        && !value.trim().is_empty()
+    {
+        keys.push((super::apply::DEFAULT_KEY_ID, value.trim()));
+    }
+    keys
 }
 
 fn linked_to(gateway: &GatewaySettings, relay_id: &str) -> bool {
@@ -278,9 +335,8 @@ pub(crate) fn is_link_record(provider: &Value) -> bool {
     provider.get("linkedCodexRelay").is_some_and(Value::is_string)
 }
 
-/// 读 gateway.json 时扔掉引用记录里的兼容快照：内存里和以前一样只有引用本身，连接资料由 [`sync`] 从
-/// settings.json 现取，快照里的旧值不会被用上。返回扔掉前的记录（按共享供应商 id），读完后交给
-/// [`stale_snapshots`] 判断要不要刷新。
+/// 先分离兼容快照，连接资料始终由 [`sync`] 从 settings.json 现取。按共享供应商 id 保留原记录，
+/// 用来匹配凭据设置的旧标识，并交给 [`stale_snapshots`] 判断要不要刷新。
 pub(crate) fn take_snapshots(store: &mut Value) -> BTreeMap<String, Value> {
     let mut snapshots = BTreeMap::new();
     let Some(providers) = store.get_mut("providers").and_then(Value::as_array_mut) else {

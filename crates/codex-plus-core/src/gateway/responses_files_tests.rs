@@ -242,9 +242,13 @@ async fn same_upstream_ids_cannot_cross_accounts_or_follow_redirects() {
     let _scope = GatewayPathTestScope::new(dir.path());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut gateway = config(&listener);
+    // 此用例会替换 Key，使用独立供应商，避免与其他用例已登记的同名凭据相互影响。
+    gateway.providers[0].relay.id = "binding-first".into();
+    gateway.providers[1].relay.id = "binding-second".into();
+    GatewayStore::default().save(&gateway).unwrap();
     let check = async {
         let mut ids = Vec::new();
-        for name in ["files-first", "files-second"] {
+        for name in ["binding-first", "binding-second"] {
             let h = headers(name);
             let (uploaded, _) = tokio::join!(upload(&gateway, &h, MP4), mock(&listener, 200, json!({"id":"file-same"})));
             ids.push(uploaded.unwrap().1["id"].as_str().unwrap().to_string());
@@ -256,9 +260,9 @@ async fn same_upstream_ids_cannot_cross_accounts_or_follow_redirects() {
         let mut prompt = json!({"model":"astra", "prompt":{"variables":{"upload":{"file_id":ids[1]}}},
             "tools":[{"type":"code_interpreter", "container":{"file_ids":[ids[0]]}}]});
         assert_eq!(reference_status(&gateway, &mut prompt).await, 400);
-        assert!(delete(&gateway, &headers("files-first"), &ids[1]).await.is_err());
+        assert!(delete(&gateway, &headers("binding-first"), &ids[1]).await.is_err());
         let mut wrong = video(&ids[1]);
-        wrong["model"] = json!("files-first/astra");
+        wrong["model"] = json!("binding-first/astra");
         assert_eq!(reference_status(&gateway, &mut wrong).await, 400);
         let mut valid = video(&ids[1]);
         let (status, (head, _)) = tokio::join!(
@@ -267,7 +271,7 @@ async fn same_upstream_ids_cannot_cross_accounts_or_follow_redirects() {
         );
         assert_eq!(status, 429);
         assert!(head.starts_with("POST /files-second/v1/responses HTTP/"));
-        let h = headers("files-second");
+        let h = headers("binding-second");
         for (status, reply) in [(307, json!({})), (503, json!({})), (200, json!({"id":"../account"}))] {
             let (result, _) = tokio::join!(upload(&gateway, &h, MP4), mock(&listener, status, reply));
             assert!(result.is_err());
@@ -279,6 +283,7 @@ async fn same_upstream_ids_cannot_cross_accounts_or_follow_redirects() {
         let relay = &mut gateway.providers[1].relay;
         relay.api_key = "replaced".into();
         relay.api_keys[0].api_key = "replaced".into();
+        GatewayStore::default().save(&gateway).unwrap();
         assert_eq!(delete(&gateway, "", &ids[1]).await.unwrap_err(), CHANGED);
         assert_eq!(reference_status(&gateway, &mut video(&ids[1])).await, 409);
         gateway.providers[1].extra.clear();

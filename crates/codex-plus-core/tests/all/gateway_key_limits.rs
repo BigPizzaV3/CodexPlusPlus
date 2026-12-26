@@ -362,6 +362,141 @@ async fn disabling_the_last_key_wakes_waiters_without_consuming_a_slot() {
 }
 
 #[tokio::test]
+async fn queued_request_rechecks_auth_and_cooldown_after_an_inflight_failure() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    for (id, status, reason) in [
+        ("kl-auth", 401, "key_disabled"),
+        ("kl-rate", 429, "cooling"),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("retry-after", "60")
+                    .set_body_json(json!({"error":{"message":"request denied"}}))
+                    .set_delay(Duration::from_millis(100)),
+            )
+            .mount(&server)
+            .await;
+        let source = provider(
+            id,
+            &format!("{}/v1", server.uri()),
+            &["a"],
+            limits(None, Some(1)),
+        );
+        let plan = plan(&gateway(vec![source]), None);
+        let timeout = Duration::from_secs(3);
+        let (first, second) =
+            tokio::join!(biased; send(&plan, None, timeout), send(&plan, None, timeout));
+        assert!(first.is_ok());
+        assert!(second.is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        assert_eq!(
+            key_pool::retry_blocked(&plan.candidates[0].key, "limited-model", Instant::now()),
+            Some(reason),
+        );
+        key_pool::reset(id);
+    }
+}
+
+#[tokio::test]
+async fn replacing_a_queued_key_wakes_the_waiter_and_never_sends_old_credentials() {
+    use codex_plus_core::gateway::{apply::replace_provider_key, store::GatewayStore};
+
+    let (base, seen) = mock_upstream().await;
+    let id = "kl-replace-queued";
+    let temp = tempfile::tempdir().unwrap();
+    let store = GatewayStore::at(temp.path().join("gateway.json"));
+    let mut source = provider(id, &base, &["a"], limits(None, Some(1)));
+    source.relay.upstream_base_url = base;
+    store.save(&gateway(vec![source])).unwrap();
+    let old = plan(&store.load().unwrap(), None);
+    let candidate = &old.candidates[0];
+    let held = key_pool::try_acquire(&candidate.key, candidate.limits, Instant::now()).unwrap();
+    let pending = send(&old, None, Duration::from_secs(10));
+    tokio::pin!(pending);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut pending)
+            .await
+            .is_err()
+    );
+    replace_provider_key(&store, id, "a", "fixture-new").unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(1), pending)
+        .await
+        .expect("变更应直接唤醒旧候选");
+    assert!(result.is_err());
+    assert!(seen.lock().unwrap().is_empty());
+    let current = plan(&store.load().unwrap(), None);
+    let _outcome = send(&current, None, Duration::from_secs(1)).await.unwrap();
+    assert_eq!(*seen.lock().unwrap(), ["fixture-new"]);
+    drop(held);
+}
+
+#[tokio::test]
+async fn saving_a_model_restriction_wakes_the_queue_and_blocks_the_old_plan() {
+    use codex_plus_core::gateway::credentials::set_credential_settings;
+    use codex_plus_core::gateway::store::{CredentialSettings, GatewayStore};
+
+    let (base, seen) = mock_upstream().await;
+    let id = "kl-persisted-model-filter";
+    let temp = tempfile::tempdir().unwrap();
+    let store = GatewayStore::at(temp.path().join("gateway.json"));
+    let mut source = provider(id, &base, &["a"], limits(None, Some(1)));
+    source.relay.upstream_base_url = base;
+    store.save(&gateway(vec![source])).unwrap();
+    let original = plan(&store.load().unwrap(), None);
+    let candidate = &original.candidates[0];
+    let held = key_pool::try_acquire(&candidate.key, candidate.limits, Instant::now()).unwrap();
+    let pending = send(&original, None, Duration::from_secs(10));
+    tokio::pin!(pending);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut pending)
+            .await
+            .is_err()
+    );
+    let policy = CredentialSettings {
+        models: vec!["other-model".into()],
+        ..Default::default()
+    };
+    set_credential_settings(&store, id, &candidate.key.key_id, policy).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), pending)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    drop(held);
+    assert!(send(&original, None, Duration::from_secs(1)).await.is_err());
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(key_pool::retry_blocked(&candidate.key, "other-model", Instant::now()).is_none());
+}
+
+#[tokio::test]
+async fn a_breaker_opened_after_planning_blocks_the_queued_request() {
+    let (base, seen) = mock_upstream().await;
+    let id = "kl-new-breaker";
+    let gw = gateway(vec![provider(id, &base, &["a"], limits(None, Some(1)))]);
+    let previous = plan(&gw, None);
+    let key = &previous.candidates[0].key;
+    for _ in 0..3 {
+        key_pool::record_failure(
+            key,
+            "limited-model",
+            &key_pool::FailureClass::ServerError,
+            Instant::now(),
+        );
+    }
+    assert!(send(&previous, None, Duration::from_secs(1)).await.is_err());
+    assert!(seen.lock().unwrap().is_empty());
+    // 重新规划时只剩这一家，沿用半开探测规则。
+    let _result = send(&plan(&gw, None), None, Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn rpm_queue_wakes_when_the_window_slides() {
     let (base, seen) = mock_upstream().await;
     let gateway = gateway(vec![provider(

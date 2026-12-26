@@ -1,5 +1,5 @@
 //! Codex 直连供应商在共享供应商里是「引用」不是复制：地址、Key、模型这些每次读取时从 settings.json 现取
-//! （gateway.json 里另有一份只给旧版降级用的兼容快照，这一版不用）；删掉直连供应商，共享里的这一项连同引用一起去掉。
+//! （gateway.json 里的兼容快照只用于旧版降级和匹配旧凭据设置）；删掉直连供应商，共享里的这一项连同引用一起去掉。
 
 use std::collections::BTreeMap;
 
@@ -9,12 +9,14 @@ use codex_plus_core::gateway::apply::{
     set_provider_limits, set_provider_metadata, set_provider_windows, update_provider, GroupInput,
 };
 use codex_plus_core::gateway::codex_link::{self, owner_of};
+use codex_plus_core::gateway::{credentials, key_pool};
 use codex_plus_core::gateway::model_sync::{apply_upstream_sync, set_provider_models};
 use codex_plus_core::gateway::route;
 use codex_plus_core::gateway::store::{
-    AgentBinding, DefaultModelSelection, GatewayProvider, GatewayStore, GroupMember, ProviderPrice,
+    AgentBinding, CredentialSettings, DefaultModelSelection, GatewayProvider, GatewayStore,
+    GroupMember, ProviderPrice,
 };
-use codex_plus_core::settings::{RelayMode, RelayProfile, RelayProtocol, SettingsStore};
+use codex_plus_core::settings::{RelayApiKey, RelayMode, RelayProfile, RelayProtocol, SettingsStore};
 use codex_plus_core::tools::ToolId;
 
 struct Fixture {
@@ -24,13 +26,17 @@ struct Fixture {
 }
 
 /// gateway.json 与 settings.json 放在同一个临时目录：非默认位置的 gateway.json 读同目录的 settings.json。
-fn fixture() -> Fixture {
+fn empty_fixture() -> Fixture {
     let temp = tempfile::tempdir().unwrap();
-    let fixture = Fixture {
+    Fixture {
         gateway: GatewayStore::at(temp.path().join("gateway.json")),
         settings: SettingsStore::new(temp.path().join("settings.json")),
         _temp: temp,
-    };
+    }
+}
+
+fn fixture() -> Fixture {
+    let fixture = empty_fixture();
     // 池里先放一个本地服务页加的供应商，gateway.json 就存在了。
     create_provider(&fixture.gateway, &pool_input("Kimi", "https://api.kimi.test/v1", "kimi-k3"), "preset:kimi", None)
         .unwrap();
@@ -197,7 +203,11 @@ fn linked_entries_keep_a_snapshot_for_older_versions_but_read_settings() {
 #[test]
 fn edits_to_the_direct_profile_reach_routing_and_model_lists_immediately() {
     let fixture = fixture();
-    save_profiles(&fixture, vec![direct("relay-a", "Relay A", "sk-old", &["model-a"])]);
+    // 真正选路会查询进程内的 Key 池，使用独立的共享供应商 id。
+    save_profiles(
+        &fixture,
+        vec![direct("relay-a", "Linked routing", "sk-old", &["model-a"])],
+    );
     enable_claude(&fixture.gateway);
     let id = linked_id(&fixture.gateway, "relay-a");
 
@@ -235,6 +245,277 @@ fn edits_to_the_direct_profile_reach_routing_and_model_lists_immediately() {
     // gateway.json 里的兼容快照跟着刷新成现值（#3358）。
     let text = gateway_text(&fixture);
     assert!(text.contains("sk-new") && !text.contains("sk-old"), "{text}");
+}
+
+fn edit_keys(fixture: &Fixture, relay_id: &str, keys: &[(&str, &str)]) {
+    edit_profile(fixture, relay_id, |relay| {
+        relay.api_keys = keys
+            .iter()
+            .map(|&(id, value)| RelayApiKey {
+                id: id.into(),
+                name: id.into(),
+                api_key: value.into(),
+            })
+            .collect();
+        relay.active_api_key_id = keys[0].0.into();
+        relay.api_key = keys[0].1.into();
+        relay.config_contents.clear();
+        relay.auth_contents.clear();
+    });
+}
+
+#[test]
+fn converting_an_auth_only_copy_matches_the_original_key_before_hydration() {
+    let fixture = fixture();
+    let store = &fixture.gateway;
+    let source = "old-direct";
+    let id = "legacy-copy";
+    let mut relay = direct(id, "Legacy copy", "", &["m1"]);
+    relay.auth_contents = serde_json::json!({"OPENAI_API_KEY": "alpha"}).to_string();
+    let mut copy = GatewayProvider::new(relay, "codex:old-direct");
+    let policy = CredentialSettings {
+        models: vec!["m1".into()],
+        ..Default::default()
+    };
+    copy.credentials
+        .settings
+        .insert("primary".into(), policy.clone());
+    copy.credentials.order = vec!["primary".into()];
+    let mut gateway = store.load().unwrap();
+    gateway.providers.push(copy);
+    store.save(&gateway).unwrap();
+
+    save_profiles(
+        &fixture,
+        vec![direct(source, "Direct", "alpha", &["m1", "m2"])],
+    );
+    edit_keys(
+        &fixture,
+        source,
+        &[("added", "beta"), ("retained", "alpha")],
+    );
+    let gateway = store.load().unwrap();
+    let linked = gateway.provider(id).unwrap();
+    assert_eq!(linked.linked_codex_relay.as_deref(), Some(source));
+    assert_eq!(linked.credentials.settings_for("retained"), Some(&policy));
+    assert_eq!(linked.credentials.order, ["retained"]);
+    assert!(linked.credentials.settings_for("added").is_none());
+}
+
+#[test]
+fn linked_key_policies_and_temporary_disable_follow_direct_edits_on_load_and_update() {
+    let fixture = fixture();
+    let store = &fixture.gateway;
+    let source = "direct-key-migration";
+    save_profiles(
+        &fixture,
+        vec![direct(
+            source,
+            "Linked key migration",
+            "alpha",
+            &["m1", "m2"],
+        )],
+    );
+    let id = linked_id(store, source);
+    let policy = CredentialSettings {
+        weight: Some(3),
+        models: vec!["m1".into()],
+        used_percent_limit: Some(85),
+        ..Default::default()
+    };
+    credentials::set_credential_settings(store, &id, "primary", policy.clone()).unwrap();
+    credentials::set_order(store, &id, &["primary".into()]).unwrap();
+    store
+        .set_key_temporarily_disabled(&id, "default", true)
+        .unwrap();
+
+    // 直连编辑器重排并重命名了旧 Key，当前选中的是新增的 Key。
+    edit_keys(&fixture, source, &[("second", "beta"), ("first", "alpha")]);
+    let gateway = store.load().unwrap();
+    let pair = gateway.provider(&id).unwrap();
+    assert_eq!(pair.credentials.settings_for("first"), Some(&policy));
+    assert_eq!(pair.credentials.order, ["first"]);
+    let options = key_pool::order_credentials(
+        &pair.relay,
+        "m1",
+        &pair.credentials,
+        gateway.key_policy.mode,
+        None,
+        std::time::Instant::now(),
+        false,
+    );
+    assert_eq!(options.available.len(), 1);
+    assert_eq!(options.available[0].key.key_id, "second");
+    assert!(key_pool::is_key_manually_disabled(&id, "first"));
+    assert!(!key_pool::is_key_manually_disabled(&id, "primary"));
+
+    // 直连编辑后第一个读者也可能是 update。回调执行时就该看到匹配的策略。
+    edit_keys(&fixture, source, &[("first", "alpha")]);
+    store
+        .update(|gateway| {
+            let single = gateway.provider(&id).unwrap();
+            assert_eq!(single.credentials.settings_for("primary"), Some(&policy));
+            assert_eq!(single.credentials.order, ["primary"]);
+            Ok(())
+        })
+        .unwrap();
+    assert!(key_pool::is_key_manually_disabled(&id, "primary"));
+    assert!(!key_pool::is_key_manually_disabled(&id, "first"));
+    let disk: serde_json::Value = serde_json::from_str(&gateway_text(&fixture)).unwrap();
+    let linked = disk["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["linkedCodexRelay"] == source)
+        .unwrap();
+    assert_eq!(
+        linked["credentials"]["settings"],
+        serde_json::json!({"primary": policy})
+    );
+    assert_eq!(
+        linked["credentials"]["order"],
+        serde_json::json!(["primary"])
+    );
+
+    // 相同 ID 下换了 Key，新值从默认策略开始。
+    edit_keys(&fixture, source, &[("first", "gamma")]);
+    let gateway = store.load().unwrap();
+    let replaced = gateway.provider(&id).unwrap();
+    assert!(replaced.credentials.is_empty());
+    assert!(!key_pool::is_key_manually_disabled(&id, "primary"));
+    key_pool::reset(&id);
+}
+
+#[test]
+fn linked_key_toggle_before_snapshot_refresh_is_not_replayed_by_later_loads() {
+    let fixture = fixture();
+    let store = &fixture.gateway;
+    let source = "direct-toggle";
+    save_profiles(
+        &fixture,
+        vec![direct(source, "Linked toggle", "alpha", &["m1"])],
+    );
+    let id = linked_id(store, source);
+    store
+        .set_key_temporarily_disabled(&id, "default", true)
+        .unwrap();
+    edit_keys(&fixture, source, &[("first", "alpha"), ("second", "beta")]);
+    store
+        .set_key_temporarily_disabled(&id, "second", true)
+        .unwrap();
+    assert!(key_pool::is_key_manually_disabled(&id, "first"));
+    assert!(key_pool::is_key_manually_disabled(&id, "second"));
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                store.load().unwrap();
+                assert!(key_pool::is_key_manually_disabled(&id, "first"));
+                assert!(key_pool::is_key_manually_disabled(&id, "second"));
+            });
+        }
+    });
+    key_pool::reset(&id);
+}
+
+#[test]
+fn linked_keys_are_observed_even_without_a_gateway_file_and_retired_on_source_reuse() {
+    let fixture = empty_fixture();
+    let store = &fixture.gateway;
+    let name = "Linked without snapshot";
+    save_profiles(&fixture, vec![direct("original", name, "alpha", &["m1"])]);
+    let id = linked_id(store, "original");
+    let current = || {
+        let gateway = store.load().unwrap();
+        key_pool::expand_keys(&gateway.provider(&id).unwrap().relay)
+            .remove(0)
+            .key
+    };
+    let old = current();
+    store
+        .set_key_temporarily_disabled(&id, "default", true)
+        .unwrap();
+    edit_keys(
+        &fixture,
+        "original",
+        &[("first", "alpha"), ("second", "beta")],
+    );
+    assert_eq!(current().key_id, "first");
+    assert!(key_pool::is_key_manually_disabled(&id, "first"));
+
+    // 上次状态可能只有进程内的观察记录。相同短名、相同 Key，但来自新建的另一家供应商。
+    save_profiles(
+        &fixture,
+        vec![direct("replacement", name, "alpha", &["m1"])],
+    );
+    assert_eq!(linked_id(store, "replacement"), id);
+    let replacement = current();
+    assert_ne!(old.fingerprint, replacement.fingerprint);
+    assert!(!key_pool::is_key_manually_disabled(&id, "primary"));
+    assert!(key_pool::try_acquire(&old, Default::default(), std::time::Instant::now()).is_none());
+    assert!(!store.path.exists());
+}
+
+#[test]
+fn clearing_the_direct_key_retires_old_requests_while_the_reference_remains() {
+    let fixture = fixture();
+    let store = &fixture.gateway;
+    let source = "direct-clear";
+    let save_key = |value| save_profiles(&fixture, vec![direct(source, "Linked clear", value, &["m1"])]);
+    save_key("alpha");
+    let id = linked_id(store, source);
+    let policy = CredentialSettings {
+        models: vec!["m1".into()],
+        ..Default::default()
+    };
+    credentials::set_credential_settings(store, &id, "primary", policy).unwrap();
+    credentials::set_order(store, &id, &["primary".into()]).unwrap();
+    let current = || {
+        let gateway = store.load().unwrap();
+        key_pool::expand_keys(&gateway.provider(&id).unwrap().relay)
+            .remove(0)
+            .key
+    };
+    let old = current();
+    let acquire = |key: &key_pool::KeyRef| {
+        key_pool::try_acquire(key, Default::default(), std::time::Instant::now())
+    };
+    assert!(acquire(&old).is_some());
+
+    save_key("");
+    let (gateway, ()) = store.update(|_| Ok(())).unwrap();
+    let empty = gateway.provider(&id).unwrap();
+    assert!(empty.relay.base_url.is_empty());
+    assert!(empty.credentials.is_empty());
+    assert!(acquire(&old).is_none());
+    assert!(
+        store
+            .set_key_temporarily_disabled(&id, "primary", true)
+            .is_err()
+    );
+    assert!(
+        store
+            .load()
+            .unwrap()
+            .provider(&id)
+            .unwrap()
+            .credentials
+            .is_empty()
+    );
+
+    // 重新填回相同的值也属于一次新添加。
+    save_key("alpha");
+    let restored = current();
+    assert!(acquire(&old).is_none());
+    assert!(acquire(&restored).is_some());
+    assert!(
+        store
+            .load()
+            .unwrap()
+            .provider(&id)
+            .unwrap()
+            .credentials
+            .is_empty()
+    );
 }
 
 #[test]

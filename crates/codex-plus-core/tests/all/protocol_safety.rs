@@ -642,3 +642,135 @@ async fn compaction_requests_wait_longer_for_upstream_headers() {
         .collect();
     assert_eq!(timeouts, vec![600, 120, 600], "{contents}");
 }
+
+#[tokio::test]
+async fn responses_image_references_are_rejected_locally_before_conversion_or_upload() {
+    use codex_plus_core::vision::VlmPreprocessError;
+
+    let primary = MockServer::start().await;
+    let vision = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"output": []})))
+        .mount(&primary)
+        .await;
+    let source = format!("{}/private-reference", vision.uri());
+    let inputs = [
+        json!({"type": "computer_call_output", "call_id": "call_1",
+            "output": {"type": "computer_screenshot", "image_url": source}}),
+        json!({"type": "computer_call_output", "call_id": "call_2",
+            "output": {"type": "computer_screenshot", "file_id": source}}),
+        json!({"role": "user", "content": [{"type": "input_image", "file_id": source}]}),
+    ];
+    for protocol in [
+        RelayProtocol::Responses,
+        RelayProtocol::ChatCompletions,
+        RelayProtocol::AnthropicMessages,
+        RelayProtocol::Gemini,
+    ] {
+        for item in &inputs {
+            for mode in ["strip", "vlm"] {
+                let screenshot = item["type"] == "computer_call_output";
+                if !screenshot && mode == "strip" {
+                    continue;
+                }
+                let mut configured = settings(protocol, &primary.uri());
+                let relay = &mut configured.relay_profiles[0];
+                relay.model_vlm = json!({"fixture": mode}).to_string();
+                relay.vlm_base_url = vision.uri();
+                relay.vlm_model = "vision".into();
+                relay.vlm_api_key = "fixture".into();
+                relay.vlm_image_encoding = "base64".into();
+                let error = open_responses_proxy_request_with_settings(
+                    &json!({"model": "fixture", "input": [item]}).to_string(),
+                    configured,
+                )
+                .await
+                .err()
+                .expect("无法安全转为文本的图片应在本地拒绝");
+                assert!(matches!(
+                    error.downcast_ref::<VlmPreprocessError>(),
+                    Some(VlmPreprocessError::ImageFormatRejected(_))
+                ));
+                let field = if screenshot {
+                    "computer_screenshot"
+                } else {
+                    "file_id"
+                };
+                assert!(error.to_string().contains(field));
+                assert!(!error.to_string().contains(&source));
+            }
+        }
+    }
+    assert!(primary.received_requests().await.unwrap().is_empty());
+    assert!(vision.received_requests().await.unwrap().is_empty());
+
+    open_responses_proxy_request_with_settings(
+        &json!({"model": "fixture", "input": inputs}).to_string(),
+        settings(RelayProtocol::Responses, &primary.uri()),
+    )
+    .await
+    .unwrap();
+    let sent = primary.received_requests().await.unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].body_json::<Value>().unwrap()["input"],
+        json!(inputs)
+    );
+}
+
+#[tokio::test]
+async fn responses_tool_image_replacements_are_input_text_on_the_wire() {
+    for mode in ["strip", "vlm"] {
+        let primary = MockServer::start().await;
+        let vision = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"output": []})))
+            .mount(&primary)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"content": "tool caption"}}]
+            })))
+            .mount(&vision)
+            .await;
+        let mut configured = settings(RelayProtocol::Responses, &primary.uri());
+        let relay = &mut configured.relay_profiles[0];
+        relay.model_vlm = json!({"fixture": mode}).to_string();
+        relay.vlm_base_url = vision.uri();
+        relay.vlm_model = "vision".into();
+        relay.vlm_api_key = "fixture".into();
+        let output = |kind: &str, id: &str| {
+            json!({"type": kind, "call_id": id, "output": [
+                {"type": "input_text", "text": "before"},
+                {"type": "input_image", "image_url": format!("https://tool.test/{}.png", uuid::Uuid::new_v4())}
+            ]})
+        };
+        let input = json!([
+            {"type": "function_call", "call_id": "a", "name": "look", "arguments": "{}"},
+            output("function_call_output", "a"),
+            {"type": "custom_tool_call", "call_id": "b", "name": "inspect", "input": "probe"},
+            output("custom_tool_call_output", "b")
+        ]);
+        open_responses_proxy_request_with_settings(
+            &json!({"model": "fixture", "input": input}).to_string(),
+            configured,
+        )
+        .await
+        .unwrap();
+        let sent = primary.received_requests().await.unwrap();
+        assert_eq!(sent.len(), 1);
+        let body = sent[0].body_json::<Value>().unwrap();
+        let expected = if mode == "strip" {
+            "[图片已省略]"
+        } else {
+            "\n[图片描述] tool caption"
+        };
+        for index in [1, 3] {
+            let mut item = input[index].clone();
+            item["output"][1] = json!({"type": "input_text", "text": expected});
+            assert_eq!(body["input"][index], item);
+        }
+        let calls = vision.received_requests().await.unwrap();
+        assert_eq!(calls.len(), if mode == "strip" { 0 } else { 2 });
+    }
+}

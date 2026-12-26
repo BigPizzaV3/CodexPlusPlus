@@ -3,7 +3,9 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
-import { modelSlugFromRowName, suffixWindowString } from "./model-metadata.ts";
+import { modelSlugFromRowName, retainModelMetadataForSlugs, suffixWindowString } from "./model-metadata.ts";
+import { modelWindowRowsFromProfile, serializeModelWindowRows } from "./model-windows.ts";
+import { serializeRelayHeaders } from "./relay-headers.ts";
 import { setIndependentProxyConfigured, requiresLocalForwarding, normalizeRelayModelRoutes } from "./model-routes.ts";
 import { sessionProviderForProtocol } from "./relay-session.ts";
 import { aggregateMemberCandidates, isAggregateProfile, isOfficialLoginMemberProfile } from "./aggregate-members.ts";
@@ -26,7 +28,7 @@ const names = new Set([
   "setTomlSectionBoolKey", "setTomlSectionStringKey", "setTomlSectionRawKey", "removeTomlSectionKey",
   "tomlString", "ensureTrailingNewline", "joinTomlSections", "splitTomlRootAndTables",
   "normalizeRelaySessionProvider", "relaySessionProviderFromConfig", "relaySessionProvider",
-  "relayEditorMode",
+  "relayEditorMode", "relayDraftWithModelRows",
   "isAggregateRelayProfile",
   "tomlQuotedValue", "tomlDottedKeyPath", "tomlKeyPathName", "codexProviderSectionName",
   "tomlKeyAssignment", "tomlInlineComment",
@@ -43,6 +45,7 @@ const context = vm.createContext({
   PROTOCOL_PROXY_BASE_URL: "http://127.0.0.1:57321/v1",
   CHAT_UPSTREAM_BASE_URL_KEY: "codex_plus_chat_base_url",
   requiresLocalForwarding, normalizeRelayModelRoutes, sessionProviderForProtocol, modelSlugFromRowName, suffixWindowString,
+  retainModelMetadataForSlugs, serializeModelWindowRows, serializeRelayHeaders,
   aggregateMemberCandidates, isAggregateProfile, isOfficialLoginMemberProfile,
   relayProfileWithUpdatedApiKey, resolveProviderName, tomlSectionStringValue,
 });
@@ -78,6 +81,22 @@ test("Responses 图片处理对新建、编辑和关闭后的配置使用同一�
       const restored = context.applyRelayProfilePatchToFiles(configured, { modelVlm: "{}" });
       assert.equal(context.codexBaseUrlFromConfig(restored.configContents), source.baseUrl);
     }
+  }
+});
+
+test("供应商编辑器仅改名保存后仍按列表外模型的图片规则转发", () => {
+  for (const mode of ["strip", "vlm"]) {
+    const original = context.withGeneratedRelayFiles({
+      ...profile(), modelList: "other", modelMetadata: "", modelVlm: JSON.stringify({ fixture: mode }),
+    });
+    const rows = modelWindowRowsFromProfile(original.modelList, "{}", original.modelVlm);
+    const renamed = context.applyRelayProfilePatchToFiles(original, { name: "renamed" });
+    const saved = context.relayDraftWithModelRows(renamed, rows);
+    assert.equal(saved.name, "renamed");
+    assert.equal(saved.modelList, "other");
+    assert.equal(saved.modelVlm, original.modelVlm);
+    assert.equal(requiresLocalForwarding(saved), true);
+    assert.equal(context.codexBaseUrlFromConfig(saved.configContents), context.PROTOCOL_PROXY_BASE_URL);
   }
 });
 

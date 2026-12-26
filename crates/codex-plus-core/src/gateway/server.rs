@@ -1897,15 +1897,12 @@ async fn write_bad_upstream(
 }
 
 fn is_client_rejection(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<crate::protocol_proxy::UnsupportedInputFile>()
-        .is_some()
+    error.is::<crate::protocol_proxy::UnsupportedInputFile>()
+        || error.is::<crate::protocol_proxy::UnsupportedNativeWebSearch>()
+        || error.is::<crate::protocol_proxy::UnsupportedEncryptedAgentContent>()
         || error
-            .downcast_ref::<crate::protocol_proxy::UnsupportedNativeWebSearch>()
-            .is_some()
-        || error
-            .downcast_ref::<crate::protocol_proxy::UnsupportedEncryptedAgentContent>()
-            .is_some()
+            .downcast_ref::<crate::vision::VlmPreprocessError>()
+            .is_some_and(crate::vision::VlmPreprocessError::is_client_rejection)
 }
 
 /// Anthropic 上游原样转发：失败响应体本来就是 Anthropic 格式，原样回给客户端；
@@ -2349,6 +2346,8 @@ async fn handle_claude_count_tokens(
     headers: &str,
     body: Vec<u8>,
 ) -> anyhow::Result<()> {
+    use crate::vision::ImageHandling;
+
     let text = match decode_protocol_proxy_request_body_owned(
         body,
         header_value_from_headers(headers, "content-encoding").as_deref(),
@@ -2401,6 +2400,18 @@ async fn handle_claude_count_tokens(
         request["model"] = Value::String(candidate.upstream_model.clone());
         anthropic_inbound::sanitize_for_native_anthropic(&mut request);
         let relay = &candidate.relay;
+        let mode = crate::vision::image_handling_mode(&candidate.upstream_model, &relay.model_vlm);
+        if mode != ImageHandling::SendAsIs && route::request_has_images(&request) {
+            // 计数不触发识图，先换成文本占位符，避免把 base64 当作正文估算。
+            let stripped = request
+                .get_mut("messages")
+                .and_then(Value::as_array_mut)
+                .is_some_and(|messages| crate::vision::strip_images_only(messages).is_ok());
+            // VLM 描述尚未生成，或还有无法剥离的嵌套图片时，仅在本地估算。
+            if !stripped || mode == ImageHandling::Vlm || route::request_has_images(&request) {
+                return write_claude_count_estimate(stream, &request).await;
+            }
+        }
         let endpoint = format!(
             "{}/count_tokens",
             crate::anthropic_bridge::anthropic_messages_url(relay.base_url.trim())
@@ -2412,7 +2423,12 @@ async fn handle_claude_count_tokens(
             if let Some(beta) = header_value_from_headers(headers, "anthropic-beta") {
                 builder = builder.header("anthropic-beta", beta);
             }
-            if let Ok(response) = crate::protocol_proxy::send_upstream_request(builder).await
+            if let Ok(response) = pipeline::with_preview_dispatch(
+                candidate,
+                plan.dispatch_policy,
+                crate::protocol_proxy::send_upstream_request(builder),
+            )
+            .await
                 && response.status().is_success()
                 && let Ok((bytes, false)) = read_capped(response, ERROR_BODY_READ_LIMIT).await
             {
@@ -2422,7 +2438,14 @@ async fn handle_claude_count_tokens(
             }
         }
     }
-    let estimate = anthropic_inbound::estimate_input_tokens(&request);
+    write_claude_count_estimate(stream, &request).await
+}
+
+async fn write_claude_count_estimate(
+    stream: &mut tokio::net::TcpStream,
+    request: &Value,
+) -> anyhow::Result<()> {
+    let estimate = anthropic_inbound::estimate_input_tokens(request);
     let body = serde_json::to_vec(&json!({ "input_tokens": estimate }))?;
     write_http_response(stream, "200 OK", JSON, &body).await?;
     stream.shutdown().await?;

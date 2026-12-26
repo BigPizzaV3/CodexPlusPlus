@@ -22797,6 +22797,9 @@ var codexPlusProviderEditing = (() => {
   }
 
   // apps/codex-plus-manager/src/model-metadata.ts
+  function modelMetadataKey(rowName) {
+    return parseModelRowName(rowName).key;
+  }
   var MAX_SAFE_INTEGER = BigInt(Number.MAX_SAFE_INTEGER);
   var PERCENT_SCALE = 1000000n;
   var SCALED_PERCENT_DENOMINATOR = 100n * PERCENT_SCALE;
@@ -22827,6 +22830,70 @@ var codexPlusProviderEditing = (() => {
   }
   function suffixWindowString(rowName) {
     return parseModelRowName(rowName).suffixWindow;
+  }
+
+  // apps/codex-plus-manager/src/model-windows.ts
+  function modelMapKeyFromRowName(rowName) {
+    return modelSlugFromRowName(rowName.trim());
+  }
+  function parseModelVlm(source) {
+    let parsed;
+    try {
+      parsed = JSON.parse(source || "{}");
+    } catch {
+      parsed = null;
+    }
+    const record = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    const rules = new Map(Object.entries(record ?? {}));
+    const exact = /* @__PURE__ */ new Map();
+    const fallback = /* @__PURE__ */ new Map();
+    for (const model of [...rules.keys()].sort()) {
+      const mode = rules.get(model);
+      if (mode !== "strip" && mode !== "vlm" && mode !== "send-as-is") continue;
+      const key = modelMetadataKey(model);
+      if (!key) continue;
+      exact.set(model, mode);
+      if (!fallback.has(key)) fallback.set(key, mode);
+    }
+    const lookup = (model) => {
+      const { canonicalSlug, key } = parseModelRowName(model);
+      return exact.get(model.trim()) ?? exact.get(canonicalSlug) ?? fallback.get(key) ?? "send-as-is";
+    };
+    return { rules, lookup, original: record && source ? source : "{}" };
+  }
+  function serializeModelVlm(rows, previous) {
+    const { rules, lookup, original } = parseModelVlm(previous?.modelVlm);
+    const previousSlugs = new Set((previous?.modelList || "").split("\n").map(modelMapKeyFromRowName).filter(Boolean));
+    const previousCounts = /* @__PURE__ */ new Map();
+    for (const slug of previousSlugs) {
+      const key = slug.toLowerCase();
+      previousCounts.set(key, (previousCounts.get(key) ?? 0) + 1);
+    }
+    const current = /* @__PURE__ */ new Map();
+    const changed = /* @__PURE__ */ new Set();
+    for (const row of rows) {
+      const { canonicalSlug, key } = parseModelRowName(row.model);
+      if (!key) continue;
+      const before = lookup(row.model);
+      const mode = row.imageHandling || before;
+      if (mode !== before) changed.add(key);
+      const variants = current.get(key) ?? /* @__PURE__ */ new Map();
+      variants.set(canonicalSlug, mode);
+      current.set(key, variants);
+    }
+    for (const [key, count] of previousCounts) {
+      if ((current.get(key)?.size ?? 0) < count) changed.add(key);
+    }
+    if (!changed.size) return original;
+    for (const model of rules.keys()) {
+      if (changed.has(modelMetadataKey(model))) rules.delete(model);
+    }
+    for (const key of changed) {
+      const variants = current.get(key);
+      if (!variants || ![...variants.values()].some((mode) => mode !== "send-as-is")) continue;
+      for (const [slug, mode] of variants) rules.set(slug, mode);
+    }
+    return JSON.stringify(Object.fromEntries(rules));
   }
 
   // apps/codex-plus-manager/src/provider-api-keys.ts
@@ -23658,7 +23725,16 @@ ${key} = ${value}`]);
       ...settings,
       relayProfiles: settings.relayProfiles.map((profile) => {
         if (profile.id !== id) return profile;
-        return deriveRelayProfileFromFiles({ ...profile, ...patch });
+        const next = { ...profile, ...patch };
+        if (profile.modelVlm && next.modelVlm === profile.modelVlm && next.modelList !== profile.modelList) {
+          const rows = (next.modelList || "").split("\n").map((model) => ({ model }));
+          const modelVlm = serializeModelVlm(rows, profile);
+          if (imagePreprocessingEnabled(next) !== imagePreprocessingEnabled({ ...next, modelVlm })) {
+            return applyRelayProfilePatchToFiles(next, { modelVlm });
+          }
+          next.modelVlm = modelVlm;
+        }
+        return deriveRelayProfileFromFiles(next);
       })
     });
   }

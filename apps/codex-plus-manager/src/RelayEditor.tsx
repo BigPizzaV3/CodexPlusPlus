@@ -347,7 +347,7 @@ function withModelRowSortId(row: ModelWindowRow, sortId?: string): SortableModel
 
 /** 把编辑中的模型行写回草稿（保存、诊断、未保存判断共用同一份序列化）。 */
 function relayDraftWithModelRows(draft: RelayProfile, rows: ModelWindowRow[]): RelayProfile {
-  const serializedRows = serializeModelWindowRows(rows);
+  const serializedRows = serializeModelWindowRows(rows, draft);
   const validSlugs = serializedRows.modelList.split("\n").map((slug) => slug.trim()).filter(Boolean);
   return {
     ...draft,
@@ -670,7 +670,12 @@ export function RelayProfileDetail({
   const blockingIssue = (pendingModelEdit && t("模型配置尚未保存，请先保存或取消该模型的修改。"))
     || validationError || modelRowsError || headersError || proxyError || gatewayProxyError || limitsError;
   const currentDraft = useMemo(() => relayDraftWithModelRows(draft, effectiveModelWindowRows), [draft, effectiveModelWindowRows]);
-  const draftWithModelRows = () => currentDraft;
+  const draftWithModelRows = (refreshProxy = false) => {
+    const imageRoutingChanged = imagePreprocessingEnabled(profile) !== imagePreprocessingEnabled(currentDraft);
+    return (refreshProxy || imageRoutingChanged) && !isAggregateRelayProfile(currentDraft)
+      ? applyRelayProfilePatchToFiles(currentDraft, { baseUrl: currentDraft.baseUrl }, { allowGenerateFiles: isNew })
+      : currentDraft;
+  };
   // 「有未保存修改」：整份草稿（名称、地址、Key、协议、请求头、文件、网关价格 / 限速 / 代理……）和打开时的基线比，
   // 不只比模型行；基线在载入 / 外部更新草稿时重设。
   const baselineDraftRef = useRef<string | null>(null);
@@ -711,10 +716,7 @@ export function RelayProfileDetail({
     if (proxyChanged) setIndependentProxyConfigured(profile.id, proxyConfiguredNow);
     let proxySaved = !proxyChanged;
     try {
-      const imageRoutingChanged = imagePreprocessingEnabled(profile) !== imagePreprocessingEnabled(currentDraft);
-      const draftWithWindows = (proxyChanged || imageRoutingChanged) && !isAggregateRelayProfile(currentDraft)
-        ? applyRelayProfilePatchToFiles(currentDraft, { baseUrl: currentDraft.baseUrl }, { allowGenerateFiles: isNew })
-        : currentDraft;
+      const draftWithWindows = draftWithModelRows(proxyChanged);
       const normalizedDraft = isAggregateRelayProfile(draftWithWindows) ? normalizeAggregateRelayProfile(draftWithWindows, form) : deriveRelayProfileFromFiles(draftWithWindows);
       const next = normalizeSettings(isNew
         ? addRelayProfile(form, normalizedDraft)

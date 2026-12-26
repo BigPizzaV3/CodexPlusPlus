@@ -5044,7 +5044,6 @@ fn update_provider_in(
         provider.newapi_access = None;
     }
     provider.relay = relay;
-    crate::gateway::credentials::ensure_enabled_credential(provider);
     provider.price = clean_price(input.price.clone());
     if let Some(prices) = &input.model_prices {
         provider.model_prices = clean_model_prices(prices.clone());
@@ -5100,15 +5099,14 @@ pub fn mask_api_key(key: &str) -> String {
 /// 能在界面上单独管理 API Key 的供应商。订阅账号（凭据是登录得到的 token）、官方登录、
 /// 聚合、不校验 Key 的本机服务都不列 Key。
 pub(super) fn manages_api_keys(relay: &RelayProfile) -> bool {
-    !crate::official_login::member_uses_official_login_transport(relay)
-        && crate::gateway::accounts::relay_account_kind(relay).is_none()
-        && (relay.relay_mode != RelayMode::Official || relay.official_mix_api_key)
+    !crate::official_login::is_official_login_profile(relay)
         && relay.relay_mode != RelayMode::Aggregate
         && !relay.uses_no_auth()
+        && crate::gateway::accounts::relay_account_kind(relay).is_none()
 }
 
 /// 单 Key 供应商的 Key 有时只在 `api_key` 里（旧数据）：补成一个命名 Key，后面统一按标识操作。
-const DEFAULT_KEY_ID: &str = "default";
+pub(super) const DEFAULT_KEY_ID: &str = "default";
 
 fn ensure_named_keys(relay: &mut RelayProfile) {
     if relay.api_keys.is_empty() && !relay.api_key.trim().is_empty() {
@@ -5271,11 +5269,7 @@ pub fn delete_provider_key(
             bail!("至少要保留一个 Key；要换掉它请用「替换」");
         }
         provider.relay.api_keys.remove(position);
-        finish_key_edit(&mut provider.relay)?;
-        provider.credentials.settings.remove(key_id);
-        provider.credentials.order.retain(|item| item != key_id);
-        crate::gateway::credentials::ensure_enabled_credential(provider);
-        Ok(())
+        finish_key_edit(&mut provider.relay)
     })?;
     store.load()
 }
@@ -5597,9 +5591,6 @@ pub fn delete_provider(store: &GatewayStore, id: &str) -> anyhow::Result<Gateway
         forget_provider_in(gateway, id);
         Ok(())
     })?;
-    crate::gateway::key_pool::reset(id);
-    crate::gateway::quota::forget(id);
-    crate::gateway::speed::forget(id);
     Ok(gateway)
 }
 
@@ -7398,16 +7389,20 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let store = GatewayStore::at(temp.path().join("gateway.json"));
         let mut openai = direct_relay("openai-src", "https://openai.test/v1", "gpt-5");
-        openai.name = "openai".to_string();
+        openai.name = "deleted-openai".to_string();
         add_provider(&store, openai, "", None).unwrap();
-        let mut router = direct_relay("router-src", "https://router.test/v1", "openai/gpt-5");
-        router.name = "router".to_string();
+        let mut router = direct_relay(
+            "router-src",
+            "https://router.test/v1",
+            "deleted-openai/gpt-5",
+        );
+        router.name = "slashed-router".to_string();
         add_provider(&store, router, "", None).unwrap();
         save_group(
             &store,
             &GroupInput {
                 name: "slashed".to_string(),
-                members: ["openai/gpt-5", "openai/gpt-4o", "openai/*"]
+                members: ["deleted-openai/gpt-5", "deleted-openai/gpt-4o", "deleted-openai/*"]
                     .into_iter()
                     .map(|model| GroupMember {
                         model: model.to_string(),
@@ -7418,7 +7413,7 @@ mod tests {
             },
         )
         .unwrap();
-        let gateway = delete_provider(&store, "openai").unwrap();
+        let gateway = delete_provider(&store, "deleted-openai").unwrap();
         let members: Vec<&str> = gateway.groups[0]
             .members
             .iter()
@@ -7426,8 +7421,8 @@ mod tests {
             .collect();
         assert_eq!(
             members,
-            ["openai/gpt-5", "openai/*"],
-            "OpenRouter 声明的 openai/gpt-5 和还能匹配到它的通配符留下"
+            ["deleted-openai/gpt-5", "deleted-openai/*"],
+            "另一家声明的完整模型名和还能匹配到它的通配符留下"
         );
     }
 

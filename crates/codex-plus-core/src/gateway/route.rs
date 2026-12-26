@@ -120,6 +120,7 @@ pub struct RoutePlan {
     pub(super) displaced_remembered: Option<(String, String)>,
     /// 本次请求的用途（普通对话 / 自动审批），供 `remember_answer` 按同通道核对额度冷却。
     pub(super) purpose: RequestPurpose,
+    pub(crate) dispatch_policy: key_pool::DispatchPolicy,
     pub candidates: Vec<GatewayCandidate>,
     /// 候选为空且是因为 Key 都在冷却/熔断时，最近一个恢复的等待时间。
     pub cooling: Option<Duration>,
@@ -2507,7 +2508,7 @@ pub fn codex_memory_target_members(
         .unwrap_or_default()
 }
 
-/// 请求上下文里有没有图片（#3150）。认 Responses（`input_image`）、Chat Completions（`image_url`）、
+/// 请求上下文里有没有图片（#3150）。认 Responses（`input_image` 和电脑截图）、Chat Completions（`image_url`）、
 /// Anthropic（`image`）与 Gemini（`inlineData` / `fileData` 的 `image/*`）几种写法，
 /// 历史消息、工具输出里的图片也算。只看消息字段（`input` / `messages` / `contents`），
 /// 不看工具定义等别处，免得 JSON Schema 里的同名字段误判。
@@ -2526,7 +2527,9 @@ fn value_has_image(value: &serde_json::Value) -> bool {
             if map
                 .get("type")
                 .and_then(Value::as_str)
-                .is_some_and(|kind| matches!(kind, "input_image" | "image_url" | "image"))
+                .is_some_and(|kind| {
+                    matches!(kind, "input_image" | "computer_screenshot" | "image_url" | "image")
+                })
             {
                 return true;
             }
@@ -3622,13 +3625,17 @@ fn resolve_plan_with(
         );
     }
     let mut waiting_candidates = Vec::new();
+    let mut breaker_probe_at = None;
     if candidates.is_empty() {
         // 熔断是为了把请求引到别家（#2802）：一个可用候选都没有时它拦下的就是全部请求，
         // 把偶发的 5xx / 断连放大成整整一分钟的本地 429，比直连还糟。这时熔断中的供应商照常放行
         // （相当于半开探测），成功一次就关闭熔断；失败时客户端拿到的是上游的真实错误。
         for (candidate, remaining, reason) in waiting {
             match reason {
-                key_pool::WaitReason::Breaker => candidates.push(candidate),
+                key_pool::WaitReason::Breaker => {
+                    breaker_probe_at = Some(now);
+                    candidates.push(candidate);
+                }
                 key_pool::WaitReason::Cooling => waiting_candidates.push(WaitingCandidate {
                     candidate,
                     remaining,
@@ -3674,6 +3681,11 @@ fn resolve_plan_with(
         recalled_fallback,
         displaced_remembered,
         purpose,
+        dispatch_policy: key_pool::DispatchPolicy {
+            cooldown_off,
+            breaker_off,
+            breaker_probe_at,
+        },
         candidates,
         cooling,
         waiting: waiting_candidates,
@@ -4462,6 +4474,9 @@ mod tests {
             json!({ "input": [{ "type": "function_call_output", "call_id": "c", "output": [
                 { "type": "input_image", "image_url": "data:image/png;base64,AAAA" }
             ]}]}),
+            json!({ "input": [{ "type": "computer_call_output", "call_id": "c", "output": {
+                "type": "computer_screenshot", "file_id": "file-screen"
+            }}]}),
             // Chat Completions。
             json!({ "messages": [{ "role": "user", "content": [
                 { "type": "image_url", "image_url": { "url": "https://x.test/a.png" } }
@@ -5782,7 +5797,9 @@ mod tests {
             routed(&gateway, "DS/private-model"),
             vec![pair("ds", "private-model")]
         );
-        gateway.providers.push(provider("router", "ds/private-model"));
+        gateway
+            .providers
+            .push(provider("catalog-router", "ds/private-model"));
         let relays = binding_pool_relays(&gateway, &binding);
         assert_eq!(
             codex_model_owner(&relays, "ds/private-model"),
@@ -5790,7 +5807,7 @@ mod tests {
         );
         assert_eq!(
             routed(&gateway, "ds/private-model"),
-            vec![pair("router", "ds/private-model")]
+            vec![pair("catalog-router", "ds/private-model")]
         );
     }
 

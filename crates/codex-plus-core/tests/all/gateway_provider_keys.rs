@@ -323,6 +323,129 @@ fn deleting_or_replacing_a_key_clears_its_pool_state() {
 }
 
 #[test]
+fn old_requests_cannot_use_or_update_a_replaced_credential() {
+    let (_temp, store, id) = setup("Keys Retired Identity", &[KEY_A]);
+    let current = || key_pool::expand_keys(&relay(&store, &id)).remove(0).key;
+    let limits = key_pool::KeyLimits {
+        rpm: Some(1),
+        concurrency: Some(1),
+    };
+    let old_profile = relay(&store, &id);
+    let old = current();
+    let held = key_pool::try_acquire(&old, limits, Instant::now()).unwrap();
+    replace_provider_key(&store, &id, "default", KEY_B).unwrap();
+    let new = current();
+    let now = Instant::now();
+    assert!(
+        key_pool::order_keys(&old_profile, KeyRotationMode::Sticky, None, now)
+            .0
+            .is_empty()
+    );
+    assert!(key_pool::try_acquire(&old, Default::default(), now).is_none());
+    assert!(key_pool::retry_blocked(&old, "m1", now).is_some());
+    key_pool::record_failure(
+        &old,
+        "m1",
+        &FailureClass::RateLimited {
+            retry_after: Some(Duration::from_secs(60)),
+        },
+        now,
+    );
+    assert_eq!(key_pool::retry_blocked(&new, "m1", now), None);
+
+    let active = key_pool::try_acquire(&new, limits, now).unwrap();
+    drop(held);
+    let concurrent = key_pool::KeyLimits {
+        rpm: None,
+        ..limits
+    };
+    assert!(key_pool::try_acquire(&new, concurrent, now).is_none());
+    drop(active);
+    assert!(key_pool::try_acquire(&new, limits, now).is_none());
+    key_pool::record_failure(&new, "m1", &FailureClass::AuthInvalid, now);
+    key_pool::record_success(&old, "m1", Some("old-conversation"));
+    assert_eq!(
+        key_pool::retry_blocked(&new, "m1", now),
+        Some("key_disabled")
+    );
+
+    // 同一值删后重加也属于新的凭据，重置健康不能复活旧候选。
+    replace_provider_key(&store, &id, "default", KEY_A).unwrap();
+    let restored = current();
+    key_pool::reset(&id);
+    assert_ne!(old.fingerprint, restored.fingerprint);
+    assert!(key_pool::try_acquire(&old, limits, now).is_none());
+    key_pool::record_failure(&old, "m1", &FailureClass::AuthInvalid, now);
+    assert!(key_pool::try_acquire(&restored, limits, now).is_some());
+}
+
+#[test]
+fn retained_key_keeps_its_health_stickiness_and_usage_across_slot_changes() {
+    let (_temp, store, id) = setup("Keys Preserve Runtime", &[KEY_A, KEY_B]);
+    let now = Instant::now();
+    let limits = key_pool::KeyLimits {
+        rpm: Some(1),
+        concurrency: Some(1),
+    };
+    let original = key_pool::expand_keys(&relay(&store, &id)).remove(1).key;
+    let held = key_pool::try_acquire(&original, limits, now).unwrap();
+    key_pool::record_success(&original, "m1", Some("keep-pin"));
+    key_pool::record_failure(
+        &original,
+        "m2",
+        &FailureClass::RateLimited {
+            retry_after: Some(Duration::from_secs(60)),
+        },
+        now,
+    );
+    let review = key_pool::KeyRef {
+        purpose: key_pool::RequestPurpose::AutoReview,
+        ..original.clone()
+    };
+    for _ in 0..3 {
+        key_pool::record_failure(&review, "m1", &FailureClass::ServerError, now);
+    }
+    delete_provider_key(&store, &id, "key-1").unwrap();
+    let single = key_pool::expand_keys(&relay(&store, &id)).remove(0).key;
+    assert_eq!(single.key_id, "primary");
+    assert_eq!(key_pool::retry_blocked(&single, "m2", now), Some("cooling"));
+    assert_eq!(key_pool::retry_blocked(&single, "m1", now), None);
+    assert_eq!(
+        key_pool::retry_blocked(&review, "m1", now),
+        Some("breaker_open")
+    );
+    let concurrent = key_pool::KeyLimits {
+        rpm: None,
+        ..limits
+    };
+    assert!(key_pool::try_acquire(&single, concurrent, now).is_none());
+    drop(held);
+    assert!(key_pool::try_acquire(&single, limits, now).is_none());
+    assert!(key_pool::try_acquire(&single, concurrent, now).is_some());
+    add_provider_key(&store, &id, KEY_C).unwrap();
+    let mut saved = relay(&store, &id);
+    saved.active_api_key_id = "key-3".into();
+    let ordered = key_pool::order_keys(&saved, KeyRotationMode::Sticky, Some("keep-pin"), now);
+    assert_eq!(ordered.0[0].key.key_id, "key-2");
+    assert_eq!(
+        key_pool::retry_blocked(&original, "m2", now),
+        Some("cooling")
+    );
+    key_pool::record_failure(&single, "m1", &FailureClass::AuthInvalid, now);
+    delete_provider_key(&store, &id, "key-3").unwrap();
+    assert!(
+        key_pool::order_keys(&relay(&store, &id), KeyRotationMode::Sticky, None, now)
+            .0
+            .is_empty()
+    );
+    add_provider_key(&store, &id, KEY_NEW).unwrap();
+    let order = key_pool::order_keys(&relay(&store, &id), KeyRotationMode::Sticky, None, now);
+    assert_eq!(order.0.len(), 1);
+    assert_eq!(order.0[0].key.key_id, "key-3");
+    key_pool::reset(&id);
+}
+
+#[test]
 fn editing_a_provider_without_new_keys_keeps_key_ids() {
     let (_temp, store, id) = setup("Keys Keep 2782", &[KEY_A, KEY_B, KEY_C]);
     delete_provider_key(&store, &id, "key-1").unwrap();

@@ -97,27 +97,142 @@ pub struct GatewayRequest<'a> {
     pub queue_timeout: Duration,
 }
 
-// WS 准备尚未提交生成，取消/换候选要同时退掉 RPM。
-struct AttemptSlot {
-    slot: Option<KeySlot>,
-    refund: bool,
+// 候选准备、协议转换和内部重试共用一次主模型预占。只在网关实际转发的 future 内生效。
+tokio::task_local! {
+    static CURRENT_ATTEMPT: std::cell::RefCell<AttemptSlot>;
 }
+
+struct AttemptSlot {
+    key: key_pool::KeyRef,
+    model: String,
+    policy: key_pool::DispatchPolicy,
+    limits: key_pool::KeyLimits,
+    slot: Option<KeySlot>,
+    submitted: bool,
+}
+
 impl AttemptSlot {
-    fn cancel(mut self) {
+    fn new(
+        candidate: &GatewayCandidate,
+        policy: key_pool::DispatchPolicy,
+        slot: Option<KeySlot>,
+    ) -> Self {
+        // 正式请求总是带着预占进入，识图让出名额后仍按原限制重新申请。
+        // 计数与意图分类沿用预览语义，只复核凭据，不占用生成请求的名额。
+        let limits = if slot.is_some() {
+            candidate.limits
+        } else {
+            Default::default()
+        };
+        Self {
+            key: candidate.key.clone(),
+            model: candidate.upstream_model.clone(),
+            policy,
+            limits,
+            slot,
+            submitted: false,
+        }
+    }
+
+    fn cancel(&mut self) {
         if let Some(slot) = self.slot.take() {
             slot.cancel();
         }
     }
-    fn take(mut self) -> KeySlot {
-        self.slot.take().expect("held KeySlot")
+
+    fn check(&self) -> Result<(), DispatchBlocked> {
+        if self
+            .policy
+            .blocked(&self.key, &self.model, Instant::now())
+            .is_some()
+        {
+            return Err(DispatchBlocked);
+        }
+        Ok(())
+    }
+
+    fn before_send(&mut self) -> anyhow::Result<()> {
+        if self.slot.is_none() && !self.limits.is_unlimited() {
+            // 同一把 Key 刚刚用于识图。主模型要独立计费，不能占用识图的 RPM 或突破并发上限。
+            let slot = key_pool::try_acquire_for(
+                &self.key,
+                &self.model,
+                self.limits,
+                self.policy,
+                Instant::now(),
+            )
+            .map_err(|error| match error {
+                key_pool::AcquireError::Blocked => anyhow::Error::new(DispatchBlocked),
+                key_pool::AcquireError::Full => anyhow::Error::new(LocalRateLimited {
+                    message: "Codex++ 本地限速：识图后共享 Key 已达到请求上限，请稍后重试".into(),
+                }),
+            })?;
+            self.slot = Some(slot);
+        } else {
+            self.check()?;
+        }
+        // WS 握手只是准备，提交 response.create 后才真正计费。
+        self.submitted = !crate::responses_websocket::active();
+        Ok(())
     }
 }
+
 impl Drop for AttemptSlot {
     fn drop(&mut self) {
-        if self.refund && let Some(slot) = self.slot.take() {
-            slot.cancel();
+        if !self.submitted {
+            self.cancel();
         }
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct DispatchBlocked;
+
+impl std::fmt::Display for DispatchBlocked {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("上游 Key 已被停用、替换或进入冷却，已停止发送")
+    }
+}
+
+impl std::error::Error for DispatchBlocked {}
+
+/// 在实际发送 HTTP 或进行 WS 握手之前检查，覆盖协议兼容重发和网络层重试。
+pub(crate) fn before_upstream_send() -> anyhow::Result<()> {
+    CURRENT_ATTEMPT
+        .try_with(|slot| slot.borrow_mut().before_send())
+        .unwrap_or(Ok(()))
+}
+
+pub(crate) fn upstream_blocked() -> bool {
+    CURRENT_ATTEMPT
+        .try_with(|slot| slot.borrow().check().is_err())
+        .unwrap_or(false)
+}
+
+/// 自动发出的预览请求也可能在准备、重连期间遇到换 Key、停用或冷却。
+pub(super) async fn with_preview_dispatch<T>(
+    candidate: &GatewayCandidate,
+    policy: key_pool::DispatchPolicy,
+    request: impl std::future::Future<Output = T>,
+) -> T {
+    let attempt = AttemptSlot::new(candidate, policy, None);
+    CURRENT_ATTEMPT
+        .scope(std::cell::RefCell::new(attempt), request)
+        .await
+}
+
+/// 主模型和视觉模型复用一把受限 Key 时，先让出还没有发出的主请求名额。
+pub(crate) fn yield_slot_for_vision(key: &key_pool::KeyRef) {
+    let _ = CURRENT_ATTEMPT.try_with(|slot| {
+        let mut attempt = slot.borrow_mut();
+        if !attempt.submitted
+            && !attempt.limits.is_unlimited()
+            && attempt.key.relay_id == key.relay_id
+            && attempt.key.fingerprint == key.fingerprint
+        {
+            attempt.cancel();
+        }
+    });
 }
 
 /// 依次尝试路由计划里的候选，并把路由过程记到路由动态里。
@@ -196,24 +311,24 @@ async fn open_candidates(
     }
     recorder.candidates(&pending);
     if plan.candidates.is_empty() {
-        let Some(wait) = plan.cooling else {
+        if plan.cooling.is_none() {
             anyhow::bail!("本地服务没有可用的上游：请检查绑定的供应商或模型组是否配置了地址和 Key");
-        };
+        }
         // 所有 Key 都在冷却（#2802）：最早的那个很快恢复时等它一等再试，不马上回本地 429——
         // Codex 自己的重试几秒内就用完了，冷却稍长一点就会整轮失败，而直连时这几秒后上游多半已恢复。
         match wait_for_cooling_key(plan, &request).await? {
-            Some(ready) => {
+            CoolingWait::Ready(ready) => {
                 pending = vec![ready];
                 recorder.candidates(&pending);
             }
-            None => {
+            CoolingWait::Waiting(first, wait) => {
                 recorder.cooling(wait.as_millis() as u64);
                 // 请求没发出去（attempts 仍为 0），但请求日志要能看出本来要发给哪家、哪个模型（#3229）：
                 // 记最早恢复的那个冷却中的候选，也就是本地 429 里「约 N 秒后恢复」说的那个。
-                if let Some(first) = plan.waiting.first() {
-                    trace.relay_id = first.candidate.relay.id.clone();
-                    trace.relay_name = first.candidate.relay.name.clone();
-                    trace.upstream_model = first.candidate.upstream_model.clone();
+                if let Some(first) = first {
+                    trace.relay_id = first.relay.id.clone();
+                    trace.relay_name = first.relay.name.clone();
+                    trace.upstream_model = first.upstream_model.clone();
                 }
                 return Ok(GatewayOutcome {
                     upstream: GatewayUpstream::Cooling(wait),
@@ -225,6 +340,8 @@ async fn open_candidates(
         }
     }
     let mut last_error: Option<anyhow::Error> = None;
+    // 后续候选可能在等待响应时被停用或删除。保留最后一份实际答复，连同原始响应头和对应的轨迹。
+    let mut last_response = None;
     // 主动限速：第一次因为候选都满了而排队的时刻，和累计排了多久。
     let mut queue_started: Option<Instant> = None;
     let mut queued = Duration::ZERO;
@@ -258,23 +375,27 @@ async fn open_candidates(
                     }
                 }
             }
-            let Some(slot) =
-                key_pool::try_acquire(&candidate.key, candidate.limits, Instant::now())
-            else {
-                // 排队或故障转移期间被停用的 Key 不再等名额。
-                if !manually_disabled(candidate) {
+            let slot = match key_pool::try_acquire_for(
+                &candidate.key,
+                &candidate.upstream_model,
+                candidate.limits,
+                plan.dispatch_policy,
+                Instant::now(),
+            ) {
+                Ok(slot) => slot,
+                Err(key_pool::AcquireError::Blocked) => continue,
+                Err(key_pool::AcquireError::Full) => {
                     deferred.push(candidate);
+                    continue;
                 }
-                continue;
             };
-            let slot = AttemptSlot {
-                slot: Some(slot),
-                refund: crate::responses_websocket::active(),
-            };
+            let mut slot = AttemptSlot::new(candidate, plan.dispatch_policy, Some(slot));
             let has_more = pending[index + 1..]
                 .iter()
                 .chain(&deferred)
-                .any(|next| !manually_disabled(next));
+                .any(|next| plan.dispatch_policy.blocked(
+                    &next.key, &next.upstream_model, Instant::now(),
+                ).is_none());
             trace.attempts += 1;
             trace.relay_id = candidate.relay.id.clone();
             trace.relay_name = candidate.relay.name.clone();
@@ -345,8 +466,8 @@ async fn open_candidates(
             let native = is_native.then(|| request.anthropic.as_ref().expect("checked above"));
             let client = request.client;
             let live_request_id = request.live_request_id;
-            let attempt = tokio::select! {
-                res = async {
+            let (attempt, mut slot) = {
+                let mut running = Box::pin(CURRENT_ATTEMPT.scope(std::cell::RefCell::new(slot), async {
                     match native {
                         Some(passthrough) => {
                             trace.wire_api = "AnthropicMessages".to_string();
@@ -364,15 +485,22 @@ async fn open_candidates(
                             .await
                         }
                     }
-                } => res,
-                _ = client_gone(client) => {
-                    slot.cancel();
-                    anyhow::bail!("客户端已断开或取消，已主动中断上游请求");
-                }
-                _ = crate::request_log::wait_cancelled(live_request_id) => {
-                    slot.cancel();
-                    anyhow::bail!("请求已在请求日志中手动取消");
-                }
+                }));
+                let attempt = tokio::select! {
+                    res = &mut running => res,
+                    _ = client_gone(client) => {
+                        anyhow::bail!("客户端已断开或取消，已主动中断上游请求");
+                    }
+                    _ = crate::request_log::wait_cancelled(live_request_id) => {
+                        anyhow::bail!("请求已在请求日志中手动取消");
+                    }
+                };
+                let slot = running
+                    .as_mut()
+                    .take_value()
+                    .expect("gateway attempt")
+                    .into_inner();
+                (attempt, slot)
             };
             let failure = match attempt {
                 Ok(Attempt::Success(mut upstream)) => {
@@ -402,7 +530,7 @@ async fn open_candidates(
                             upstream,
                             trace,
                             busy: Some(busy),
-                            slot: Some(slot.take()),
+                            slot: slot.slot.take(),
                         });
                     }
                     recorder.step(candidate, "answered", None, upstream.status_code());
@@ -454,7 +582,7 @@ async fn open_candidates(
                         upstream,
                         trace,
                         busy: Some(busy),
-                        slot: Some(slot.take()),
+                        slot: slot.slot.take(),
                     });
                 }
                 Ok(Attempt::Failed { upstream, class }) => {
@@ -483,16 +611,24 @@ async fn open_candidates(
                             slot: None,
                         });
                     }
+                    last_response = Some(Box::new(GatewayOutcome {
+                        upstream,
+                        trace: trace.clone(),
+                        busy: None,
+                        slot: None,
+                    }));
                     None
                 }
-                Err(AttemptError::Fatal(error)) => {
-                    // 本地预处理失败时还没有向主模型发请求，退还它的 RPM 名额。
-                    if error.is::<crate::protocol_proxy::LocalMemoryPressure>()
-                        || error.is::<crate::vision::VlmPreprocessError>()
-                    {
-                        slot.cancel();
+                Err(AttemptError::Fatal(error)) => return Err(error),
+                Err(AttemptError::Transport(error)) if error.is::<DispatchBlocked>() => {
+                    // 准备或重试期间凭据发生变化，不能记作供应商故障。
+                    if !slot.submitted {
+                        trace.attempts = trace.attempts.saturating_sub(1);
                     }
-                    return Err(error);
+                    if !has_more {
+                        return last_response.map(|outcome| *outcome).ok_or(error);
+                    }
+                    Some(error)
                 }
                 Err(AttemptError::Transport(error)) => {
                     recorder.step(candidate, "transport", Some("server_error"), None);
@@ -521,6 +657,9 @@ async fn open_candidates(
                 last_error = Some(error);
             }
         }
+        deferred.retain(|candidate| plan.dispatch_policy.blocked(
+            &candidate.key, &candidate.upstream_model, Instant::now(),
+        ).is_none());
         if deferred.is_empty() {
             break;
         }
@@ -557,11 +696,10 @@ async fn open_candidates(
         queued += now.elapsed();
         pending = deferred;
     }
+    if let Some(outcome) = last_response {
+        return Ok(*outcome);
+    }
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("本地服务没有可用的上游，请检查供应商和 Key 的启用状态")))
-}
-
-fn manually_disabled(candidate: &GatewayCandidate) -> bool {
-    key_pool::candidate_disabled(&candidate.key)
 }
 
 /// 把候选失败记入 Key 池；若是官方订阅账号的额度耗尽，同时即时更新订阅额度缓存。
@@ -622,6 +760,7 @@ pub(crate) fn record_key_failure(
 /// 要补记成 Key 失败，进冷却 / 熔断，并撤掉刚写下的会话粘性，免得下一次请求接着
 /// 粘到这条刚断流的线路上（#3563）。WS 路径在收到生成终态时自己记账，不走这里。
 struct StreamWatch {
+    relay_id: String,
     key: key_pool::KeyRef,
     upstream_model: String,
     disable_on_auth_error: bool,
@@ -663,6 +802,7 @@ fn watch_stream(
     watches.insert(
         id.to_string(),
         StreamWatch {
+            relay_id: candidate.relay.id.clone(),
             key: candidate.key.clone(),
             upstream_model: candidate.upstream_model.clone(),
             disable_on_auth_error: plan.disable_on_auth_error,
@@ -724,25 +864,32 @@ pub(crate) fn settle_stream(live_request_id: &str, success: bool, stream_outcome
         &FailureClass::ServerError,
         watch.disable_on_auth_error,
     );
-    crate::gateway::speed::record_failure(&watch.key.relay_id, &watch.upstream_model);
+    crate::gateway::speed::record_failure(&watch.relay_id, &watch.upstream_model);
     if watch.key.purpose == key_pool::RequestPurpose::General && let Some(conversation) = watch.key_conversation.as_deref() {
         key_pool::unpin_conversation(&watch.key, conversation);
     }
     if let Some((group, conversation)) = &watch.group {
         if let Some(agent) = &watch.persistent_agent {
             crate::gateway::route::sticky_store::forget(
-                agent, group, conversation, &watch.key.relay_id, &watch.upstream_model,
+                agent,
+                group,
+                conversation,
+                &watch.relay_id,
+                &watch.upstream_model,
             );
         } else {
             crate::gateway::route::forget_answer(
-                group, conversation, &watch.key.relay_id, &watch.upstream_model,
+                group,
+                conversation,
+                &watch.relay_id,
+                &watch.upstream_model,
             );
         }
     }
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "gateway.stream_cut_off",
         serde_json::json!({
-            "relayId": watch.key.relay_id,
+            "relayId": watch.relay_id,
             "upstreamModel": watch.upstream_model,
             "outcome": stream_outcome,
         }),
@@ -755,44 +902,42 @@ pub(crate) fn settle_stream(live_request_id: &str, success: bool, stream_outcome
 /// 更久的冷却（额度耗尽、上游明确要求等一分钟以上）照旧马上回 429，不让请求一直挂着。
 pub const COOLING_WAIT_LIMIT: Duration = Duration::from_secs(20);
 
-/// 等冷却中最早恢复的 Key 恢复，交回它；等不到（超过 [`COOLING_WAIT_LIMIT`]）返回 None。
-///
-/// 等的过程中别的请求可能又把它打进冷却（再 429 一次），这时按新的剩余时间接着等，总时长不超过上限；
-/// 客户端断开就不再等。
+enum CoolingWait<'a> {
+    Ready(&'a GatewayCandidate),
+    Waiting(Option<&'a GatewayCandidate>, Duration),
+}
+
+/// 等最早的 Key 恢复。冷却可能延长、提前解除，或者因删除与停用失去所有候选。
 async fn wait_for_cooling_key<'a>(
     plan: &'a RoutePlan,
     request: &GatewayRequest<'_>,
-) -> anyhow::Result<Option<&'a GatewayCandidate>> {
-    let Some(first) = plan.waiting.first() else {
-        return Ok(None);
-    };
+) -> anyhow::Result<CoolingWait<'a>> {
+    if plan.waiting.is_empty() {
+        return Ok(CoolingWait::Waiting(None, plan.cooling.unwrap_or_default()));
+    }
     let started = Instant::now();
     let deadline = started + COOLING_WAIT_LIMIT;
-    if started + first.remaining > deadline {
-        return Ok(None);
-    }
-    if let Some(id) = request.live_request_id {
-        crate::request_log::update_running_phase(id, "waiting");
-    }
     loop {
+        // 先登记再检查，避免在检查和进入等待之间错过停用/换 Key 的通知。
+        let changed = key_pool::limit_released();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
         let now = Instant::now();
-        // 冷却中的 Key 里现在还要等最短的那个。
-        let next = plan
-            .waiting
-            .iter()
-            .filter(|item| !manually_disabled(&item.candidate))
-            .map(|item| {
-                let remaining = key_pool::cooling_remaining(
-                    &item.candidate.key,
-                    &item.candidate.upstream_model,
-                    now,
-                )
-                .unwrap_or_default();
-                (&item.candidate, remaining)
-            })
-            .min_by_key(|(_, remaining)| *remaining);
+        let next = plan.waiting.iter().filter_map(|item| {
+            let candidate = &item.candidate;
+            let remaining = match plan.dispatch_policy.blocked(
+                &candidate.key, &candidate.upstream_model, now,
+            ) {
+                None => Duration::ZERO,
+                Some("cooling") => key_pool::cooling_remaining(
+                    &candidate.key, &candidate.upstream_model, now,
+                ).unwrap_or_default(),
+                Some(_) => return None,
+            };
+            Some((candidate, remaining))
+        }).min_by_key(|(_, remaining)| *remaining);
         let Some((candidate, remaining)) = next else {
-            return Ok(None);
+            anyhow::bail!("本地服务没有可用的上游，请检查供应商和 Key 的启用状态");
         };
         if remaining.is_zero() {
             let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -803,12 +948,16 @@ async fn wait_for_cooling_key<'a>(
                     "waitedMs": started.elapsed().as_millis() as u64,
                 }),
             );
-            return Ok(Some(candidate));
+            return Ok(CoolingWait::Ready(candidate));
         }
         if now + remaining > deadline {
-            return Ok(None);
+            return Ok(CoolingWait::Waiting(Some(candidate), remaining));
+        }
+        if let Some(id) = request.live_request_id {
+            crate::request_log::update_running_phase(id, "waiting");
         }
         tokio::select! {
+            _ = &mut changed => {}
             _ = tokio::time::sleep(remaining) => {}
             _ = client_gone(request.client) => {
                 anyhow::bail!("客户端已断开，放弃等待冷却中的上游 Key");
@@ -1323,26 +1472,12 @@ fn is_request_rejection(error: &anyhow::Error) -> bool {
         || error.is::<crate::responses_websocket::Unsupported>()
         || error.is::<crate::responses_websocket::RequiresHttp>()
         || error.is::<crate::responses_websocket::ContinuationLost>()
-        || error
-            .downcast_ref::<crate::protocol_proxy::LocalMemoryPressure>()
-            .is_some()
-        || error
-        .downcast_ref::<crate::protocol_proxy::UnsupportedEncryptedAgentContent>()
-        .is_some()
-        || error
-            .downcast_ref::<crate::protocol_proxy::UnsupportedNativeWebSearch>()
-            .is_some()
-        || error
-            .downcast_ref::<crate::protocol_proxy::UnsupportedInputFile>()
-            .is_some()
-        || matches!(
-            error.downcast_ref::<crate::vision::VlmPreprocessError>(),
-            Some(
-                crate::vision::VlmPreprocessError::MissingConfiguration(_)
-                    | crate::vision::VlmPreprocessError::ImageFormatRejected(_)
-                    | crate::vision::VlmPreprocessError::VisionUnsupported(_)
-            )
-        )
+        || error.is::<crate::protocol_proxy::LocalMemoryPressure>()
+        || error.is::<crate::protocol_proxy::UnsupportedEncryptedAgentContent>()
+        || error.is::<crate::protocol_proxy::UnsupportedNativeWebSearch>()
+        || error.is::<crate::protocol_proxy::UnsupportedInputFile>()
+        || error.is::<crate::vision::VlmPreprocessError>()
+        || error.is::<LocalRateLimited>()
 }
 
 /// 上游把 zstd 二进制正文当 JSON 解析失败时的 400 错误特征（对齐 protocol_proxy #3804）。
@@ -1467,6 +1602,7 @@ async fn attempt_native(
     .with_context(|| format!("供应商「{}」请求上游失败，endpoint: {endpoint}", relay.name))
     {
         Ok(response) => response,
+        Err(error) if error.is::<LocalRateLimited>() => return Err(AttemptError::Fatal(error)),
         Err(error) => return Err(AttemptError::Transport(error)),
     };
     // 上游明确返回 415 或把 zstd 二进制正文当 JSON 解析报 400 invalid_json 时，
@@ -1486,13 +1622,13 @@ async fn attempt_native(
             .unwrap_or_default();
             if is_zstd_invalid_json_400(&body) {
                 fallback_reason = Some((400, "400-invalid_json"));
-            } else {
-                pre_read_error_body = Some(body);
             }
+            pre_read_error_body = Some(body);
         }
     }
     if let Some((status, reason)) = fallback_reason
         && let Some(fallback_body) = body_for_fallback.take()
+        && !upstream_blocked()
     {
         let _ = crate::diagnostic_log::append_diagnostic_log(
             "protocol_proxy.zstd_fallback",
@@ -1504,17 +1640,21 @@ async fn attempt_native(
                 "status": status,
             }),
         );
-        drop(response);
         let (fallback_builder, _) = build_native_request(&fallback_body, false);
         drop(fallback_body);
-        response = match crate::protocol_proxy::send_upstream_request_for_responses(
+        match crate::protocol_proxy::send_upstream_request_for_responses(
             fallback_builder,
             request.is_stream,
         )
         .await
         .with_context(|| format!("供应商「{}」请求上游失败，endpoint: {endpoint}", relay.name))
         {
-            Ok(response) => response,
+            Ok(retried) => {
+                response = retried;
+                pre_read_error_body = None;
+            }
+            Err(error) if error.is::<DispatchBlocked>() => {}
+            Err(error) if error.is::<LocalRateLimited>() => return Err(AttemptError::Fatal(error)),
             Err(error) => return Err(AttemptError::Transport(error)),
         };
     }
@@ -1608,6 +1748,24 @@ mod window_tests {
             max_output_tokens: None,
             limits: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn preview_rechecks_the_key_before_retries_without_consuming_rpm() {
+        let mut candidate = candidate("preview-dispatch", None);
+        candidate.limits.rpm = Some(1);
+        let key = &candidate.key;
+        with_preview_dispatch(&candidate, Default::default(), async {
+            before_upstream_send().unwrap();
+            key_pool::set_key_manually_disabled(&key.relay_id, &key.key_id, true);
+            assert!(before_upstream_send().unwrap_err().is::<DispatchBlocked>());
+        })
+        .await;
+        key_pool::reset(&key.relay_id);
+        assert_eq!(
+            key_pool::limit_state(key, candidate.limits, Instant::now()),
+            KeyLimitState::Free
+        );
     }
 
     #[test]
@@ -1757,6 +1915,7 @@ mod stream_watch_tests {
         stream_watches().lock().unwrap().insert(
             id.to_string(),
             StreamWatch {
+                relay_id: key.relay_id.clone(),
                 key: key.clone(),
                 upstream_model: "m".to_string(),
                 disable_on_auth_error: false,

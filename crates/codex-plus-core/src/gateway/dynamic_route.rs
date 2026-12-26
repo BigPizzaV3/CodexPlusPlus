@@ -454,10 +454,13 @@ pub async fn classify_intent(
             client: None,
             queue_timeout: Duration::ZERO,
         };
-        let (mut response, failure_class) =
-            pipeline::attempt_once(settings, &prepared_candidate, &request)
-                .await
-                .ok()?;
+        let (mut response, failure_class) = pipeline::with_preview_dispatch(
+            &prepared_candidate,
+            plan.dispatch_policy,
+            pipeline::attempt_once(settings, &prepared_candidate, &request),
+        )
+        .await
+        .ok()?;
         if failure_class.is_some() || !response.is_success() {
             return None;
         }

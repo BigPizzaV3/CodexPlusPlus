@@ -7,6 +7,8 @@
 //!
 //! 在列表外面登录是新建一家；在一家里面「添加账号」才进这里的 [`add_account`]。
 
+use std::collections::{BTreeMap, HashMap, HashSet};
+
 use anyhow::bail;
 use serde::Serialize;
 
@@ -14,6 +16,7 @@ use crate::gateway::key_pool;
 use crate::gateway::quota::ProviderQuota;
 use crate::gateway::store::{
     CredentialRotation, CredentialSettings, GatewayProvider, GatewaySettings, GatewayStore,
+    ProviderCredentials,
 };
 use crate::settings::{RelayAccount, RelayProfile};
 
@@ -278,6 +281,142 @@ fn primary_credential_id(relay: &RelayProfile) -> String {
     } else {
         key_pool::PRIMARY_KEY_ID.to_string()
     }
+}
+
+/// 用配置里的标识和实际值匹配凭据。只借用本次读写中的数据，不另存 Key。
+pub(super) fn api_keys(relay: &RelayProfile) -> Vec<(&str, &str)> {
+    let mut keys: Vec<_> = relay
+        .api_keys
+        .iter()
+        .filter(|entry| !entry.api_key.trim().is_empty())
+        .map(|entry| (entry.id.as_str(), entry.api_key.trim()))
+        .collect();
+    if keys.is_empty() && !relay.api_key.trim().is_empty() {
+        keys.push((super::apply::DEFAULT_KEY_ID, relay.api_key.trim()));
+    }
+    keys
+}
+
+/// 导入的数据可能包含同值不同 id 的 Key。先保留同名同值项，再按原顺序一一匹配其余同值项。
+/// 持久策略用实际值匹配，运行时只保留值的指纹，两者使用相同的迁移顺序。
+pub(super) fn match_api_keys<'old, 'new, V: Copy + Eq + std::hash::Hash>(
+    previous: &[(&'old str, V)],
+    current: &[(&'new str, V)],
+) -> Vec<(&'old str, &'new str)> {
+    let old: HashSet<_> = previous.iter().copied().collect();
+    let mut retained = HashSet::new();
+    let mut renamed: HashMap<_, Vec<_>> = HashMap::new();
+    for &(id, value) in current.iter().rev() {
+        if old.contains(&(id, value)) {
+            retained.insert(id);
+        } else {
+            renamed.entry(value).or_default().push(id);
+        }
+    }
+    previous
+        .iter()
+        .filter_map(|&(id, value)| {
+            let target = retained
+                .get(id)
+                .copied()
+                .or_else(|| renamed.get_mut(&value).and_then(Vec::pop))?;
+            Some((id, target))
+        })
+        .collect()
+}
+
+/// 设置和排序都用运行时 id（单 Key 为 primary）。先根据旧表找到原来的 Key，再按值查新表，
+/// 避免重编号、互换位置或复用已删标识时串用设置。没有旧表时只修复历史遗留的标识。
+pub(super) fn reconcile_api_key_settings(
+    previous: &[(&str, &str)],
+    relay: &RelayProfile,
+    credentials: &mut ProviderCredentials,
+) -> bool {
+    if (credentials.settings.is_empty() && credentials.order.is_empty())
+        || !super::apply::manages_api_keys(relay)
+    {
+        return false;
+    }
+    let current = api_keys(relay);
+    if current.is_empty() {
+        if previous.is_empty() {
+            return false;
+        }
+        credentials.settings.clear();
+        credentials.order.clear();
+        return true;
+    }
+    let previous = if previous.is_empty() {
+        &current
+    } else {
+        previous
+    };
+    let primary = key_pool::PRIMARY_KEY_ID;
+    if previous == current {
+        // 绝大多数加载只需确认没有遗留的别名或已删除的标识。
+        let valid: HashSet<_> = if current.len() == 1 {
+            HashSet::from([primary])
+        } else {
+            current.iter().map(|entry| entry.0).collect()
+        };
+        let mut ordered = HashSet::new();
+        if credentials
+            .settings
+            .keys()
+            .all(|id| valid.contains(id.as_str()))
+            && credentials
+                .order
+                .iter()
+                .all(|id| valid.contains(id.as_str()) && ordered.insert(id))
+        {
+            return false;
+        }
+    }
+    // 旧版从单 Key 添加第二把时，原先的 primary 仍指向原有的第一把（旧版默认名 default）。
+    // 反过来删到只剩一把时，也可能还写着它原有的命名 id。两份都在时优先使用当前生效的设置。
+    let original = previous
+        .iter()
+        .find(|(id, _)| *id == super::apply::DEFAULT_KEY_ID)
+        .unwrap_or(&previous[0])
+        .0;
+    let has_named_primary = previous.iter().any(|(id, _)| *id == primary);
+    let mut moved = HashMap::new();
+    let mut settings = BTreeMap::new();
+    for (id, name) in match_api_keys(previous, &current) {
+        let target = if current.len() == 1 { primary } else { name };
+        let source = if previous.len() == 1 { primary } else { id };
+        moved.insert(source, target);
+        let alias = if previous.len() == 1 {
+            Some(id)
+        } else if !has_named_primary && id == original {
+            Some(primary)
+        } else {
+            None
+        };
+        if let Some(alias) = alias {
+            moved.insert(alias, target);
+        }
+        if let Some(policy) = credentials
+            .settings_for(source)
+            .or_else(|| alias.and_then(|name| credentials.settings_for(name)))
+        {
+            settings.insert(target.to_string(), policy.clone());
+        }
+    }
+    let mut seen = HashSet::new();
+    let order: Vec<_> = credentials
+        .order
+        .iter()
+        .filter_map(|id| moved.get(id.as_str()).copied())
+        .filter(|id| seen.insert(*id))
+        .map(str::to_owned)
+        .collect();
+    if credentials.settings == settings && credentials.order == order {
+        return false;
+    }
+    credentials.settings = settings;
+    credentials.order = order;
+    true
 }
 
 /// 保证一家供应商至少有一个凭据未被停用。

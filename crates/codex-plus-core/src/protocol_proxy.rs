@@ -780,6 +780,45 @@ impl ConcurrencyLimitWait {
         self.attempts += 1;
         Some(delay)
     }
+
+    /// 同一把 Key 的其他请求可能刚留下短冷却。把它算进并发等待预算，等到真实可发，
+    /// 停用、长冷却或熔断时则直接返回原有的 429。
+    async fn wait_for_retry(
+        &self,
+        key: &crate::gateway::key_pool::KeyRef,
+        model: &str,
+        delay: Duration,
+    ) -> Option<&'static str> {
+        use crate::gateway::key_pool;
+
+        let retry_at = Instant::now() + delay;
+        let deadline = self.started? + crate::gateway::pipeline::COOLING_WAIT_LIMIT;
+        loop {
+            let changed = key_pool::limit_released();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let now = Instant::now();
+            let mut remaining = retry_at.saturating_duration_since(now);
+            match key_pool::retry_blocked(key, model, now) {
+                None if remaining.is_zero() => return None,
+                None => {}
+                Some("cooling") => {
+                    let Some(left) = key_pool::cooling_remaining(key, model, now) else {
+                        continue;
+                    };
+                    if left > Self::MAX_DELAY || now + left > deadline {
+                        return Some("cooling");
+                    }
+                    remaining = remaining.max(left);
+                }
+                blocked => return blocked,
+            }
+            tokio::select! {
+                _ = &mut changed => {}
+                _ = tokio::time::sleep(remaining) => {}
+            }
+        }
+    }
 }
 
 fn jittered_retry_delay(base: Duration, retry_index: u32) -> Duration {
@@ -3724,6 +3763,7 @@ pub async fn send_upstream_request_with_header_timeout(
                 );
             }
         };
+        crate::gateway::pipeline::before_upstream_send()?;
         let execute_result = match attempt_timeout {
             Some(limit) => match tokio::time::timeout(limit, client.execute(request)).await {
                 Ok(result) => result,
@@ -5854,7 +5894,13 @@ async fn open_with_request_limits(
                     attempt += 1;
                     remaining = remaining.map(|left| left.saturating_sub(1));
                     let Some(replay) = replay.as_mut() else { return Ok(response) };
+                    if crate::gateway::pipeline::upstream_blocked() {
+                        return Ok(response);
+                    }
                     tokio::time::sleep(decision.delay).await;
+                    if crate::gateway::pipeline::upstream_blocked() {
+                        return Ok(response);
+                    }
                     request_json = replay.retry(decision.model)?;
                 }
                 None => return Ok(response),
@@ -7505,16 +7551,7 @@ async fn open_responses_proxy_request_once(
                     if let Some(id) = live_request_id {
                         crate::request_log::update_running_phase(id, "waiting");
                     }
-                    tokio::time::sleep(delay).await;
-                    // 等待期间 Key 被停用、额度用尽，或供应商已熔断：不再发，把手上的 429 交回。
-                    let blocked = crate::gateway::key_pool::retry_blocked(key, model, Instant::now())
-                        .filter(|reason| {
-                            // 同一把 Key 的其他会话放弃等待时会留下 1 秒短冷却，不算数，否则大家一起失败。
-                            *reason != "cooling"
-                                || crate::gateway::key_pool::cooling_remaining(key, model, Instant::now())
-                                    .is_some_and(|left| left > ConcurrencyLimitWait::MAX_DELAY)
-                        });
-                    if let Some(blocked) = blocked {
+                    if let Some(blocked) = wait.wait_for_retry(key, model, delay).await {
                         log_proxy_auto_retry_skipped(&relay, request_attempt, reason, blocked);
                     } else {
                         let (message, _, code, _) =
@@ -9302,6 +9339,25 @@ pub async fn open_chat_completions_proxy_request(
         log_unlisted_model_mapping(&requested_model, &replacement);
         request_json["model"] = Value::String(replacement);
     }
+    // 直连 Chat 不经过 Responses 转换，按改写后的实际模型处理原生 messages。
+    let model = request_json
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let mode = crate::vision::image_handling_mode(model, &relay.model_vlm);
+    if mode != crate::vision::ImageHandling::SendAsIs {
+        let model = model.to_owned();
+        guard_proxy_image_text(&mut request_json, &relay);
+        Box::pin(crate::vision::preprocess_images(
+            &mut request_json,
+            &relay,
+            Some(&settings),
+            &model,
+            None,
+            mode,
+        ))
+        .await?;
+    }
     let is_stream = request_json
         .get("stream")
         .and_then(Value::as_bool)
@@ -9600,6 +9656,20 @@ async fn upstream_request_parts(
     Ok((endpoint, body, wire_api, synthetic_compaction))
 }
 
+// 文本里的 base64 会撑大 VLM 的上下文估算，协议转换后也要兜住误序列化的图片。
+fn guard_proxy_image_text(body: &mut Value, relay: &crate::settings::RelayProfile) {
+    if guard_inline_image_data_urls(body) {
+        let model = body
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "inline_image_data_url_leak",
+            json!({ "model": model, "protocol": format!("{:?}", relay.protocol) }),
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn upstream_request_parts_with_meta(
     relay: &crate::settings::RelayProfile,
@@ -9612,6 +9682,8 @@ async fn upstream_request_parts_with_meta(
     session_headers: ProxySessionHeaders<'_>,
     web_search_execution: bool,
 ) -> anyhow::Result<(String, Value, UpstreamWireApi, bool, bool)> {
+    use crate::vision::ImageHandling;
+
     let compact = is_responses_compact_proxy_path(request_path)
         || request_has_compaction_trigger(&request_json);
     let is_v2_compaction = compact && request_has_compaction_trigger(&request_json);
@@ -9692,6 +9764,36 @@ async fn upstream_request_parts_with_meta(
     // 由拓展转成上游协议（端点仍按供应商协议选；响应仍由 Codex++ 按上游协议转回 Responses）。
     let request_conversion =
         !crate::extension_gateway::builtin_replaced("builtin:request-conversion");
+    // 在原始 input 上只执行一次图片策略。Gemini 转换会移走 model 和 input，
+    // Chat / Anthropic 会丢失文件引用，智谱 Chat 还会把 data URL 改成裸 base64。
+    let image_mode = crate::vision::image_handling_mode(model, &relay.model_vlm);
+    if image_mode != ImageHandling::SendAsIs {
+        if image_mode == ImageHandling::Vlm {
+            if request_conversion
+                && matches!(
+                    relay.protocol,
+                    RelayProtocol::ChatCompletions | RelayProtocol::AnthropicMessages
+                )
+            {
+                // 不支持的附件必须在任何上游（包括 VLM）收到请求前拒绝。
+                validate_chat_attachments(&request_json)?;
+            }
+            guard_proxy_image_text(&mut request_json, relay);
+        }
+        // Chat 桥也接受单个 input 对象，统一成视觉处理器使用的消息数组。
+        if let Some(input @ Value::Object(_)) = request_json.get_mut("input") {
+            *input = Value::Array(vec![input.take()]);
+        }
+        crate::vision::preprocess_images(
+            &mut request_json,
+            relay,
+            settings,
+            model,
+            session_headers.thread_id,
+            image_mode,
+        )
+        .await?;
+    }
     let mut requested_context_1m = relay.protocol == RelayProtocol::AnthropicMessages
         && crate::anthropic_bridge::model_has_context_1m_marker(model);
     let mut body = match relay.protocol {
@@ -9784,73 +9886,37 @@ async fn upstream_request_parts_with_meta(
         normalize_responses_item_ids(&mut body);
     }
 
-    // base64 图片一旦落进文本字段会把 token 估算撑到不可用，必须在 VLM 预处理前清掉。
-    if guard_inline_image_data_urls(&mut body) {
-        let model = body
-            .get("model")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let _ = crate::diagnostic_log::append_diagnostic_log(
-            "inline_image_data_url_leak",
-            json!({ "model": model, "protocol": format!("{:?}", relay.protocol) }),
-        );
-    }
-
-    // Image handling (per-model): send-as-is / strip / VLM analysis
-    let model = body
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    if !model.is_empty() {
-        use crate::vision::ImageHandling;
-        match crate::vision::image_handling_mode(&model, &relay.model_vlm) {
-            ImageHandling::SendAsIs => {
-                // 供应商开了大图压缩时，超过阈值的 base64 图片缩放转 JPEG，
-                // 避免撑爆上游请求体上限（413）。失败/不支持时原样放行。
-                if relay.image_compress == crate::settings::ImageCompression::History
-                    && relay.compresses_large_images()
-                    && !compact
-                    && !crate::responses_websocket::active()
-                    && let Some(input) = body.get_mut("input").and_then(Value::as_array_mut)
-                {
-                    let start = Instant::now();
-                    let (count, saved) = Box::pin(crate::image_compress::compress_tool_history(input)).await;
-                    if count > 0 {
-                        let _ = crate::diagnostic_log::append_diagnostic_log(
-                            "gateway.history_images",
-                            json!({"count": count, "savedBytes": saved, "elapsedMs": start.elapsed().as_millis()}),
-                        );
-                    }
-                } else if relay.image_compress == crate::settings::ImageCompression::Standard(true)
-                    && relay.compresses_large_images()
-                {
-                    let mut replaced = 0;
-                    for key in &["messages", "input"] {
-                        if let Some(arr) = body.get_mut(key).and_then(Value::as_array_mut) {
-                            replaced +=
-                                crate::image_compress::compress_image_data_urls(arr).await;
-                        }
-                    }
-                    if replaced > 0 {
-                        let _ = crate::diagnostic_log::append_diagnostic_log(
-                            "protocol_proxy.image_compressed",
-                            json!({ "relayId": relay.id, "model": model, "count": replaced }),
-                        );
-                    }
+    guard_proxy_image_text(&mut body, relay);
+    if image_mode == ImageHandling::SendAsIs && !model.is_empty() && relay.compresses_large_images()
+    {
+        // 供应商开了大图压缩时，超过阈值的 base64 图片缩放转 JPEG，
+        // 避免撑爆上游请求体上限（413）。失败/不支持时原样放行。
+        if relay.image_compress == crate::settings::ImageCompression::History
+            && !compact
+            && !crate::responses_websocket::active()
+            && let Some(input) = body.get_mut("input").and_then(Value::as_array_mut)
+        {
+            let start = Instant::now();
+            let (count, saved) =
+                Box::pin(crate::image_compress::compress_tool_history(input)).await;
+            if count > 0 {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "gateway.history_images",
+                    json!({"count": count, "savedBytes": saved, "elapsedMs": start.elapsed().as_millis()}),
+                );
+            }
+        } else if relay.image_compress == crate::settings::ImageCompression::Standard(true) {
+            let mut replaced = 0;
+            for key in &["messages", "input"] {
+                if let Some(arr) = body.get_mut(key).and_then(Value::as_array_mut) {
+                    replaced += crate::image_compress::compress_image_data_urls(arr).await;
                 }
             }
-            mode => {
-                crate::vision::preprocess_images(
-                    &mut body,
-                    relay,
-                    settings,
-                    &model,
-                    session_headers.thread_id,
-                    mode,
-                )
-                .await?;
+            if replaced > 0 {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "protocol_proxy.image_compressed",
+                    json!({ "relayId": relay.id, "model": model, "count": replaced }),
+                );
             }
         }
     }
@@ -11683,8 +11749,9 @@ async fn send_responses_upstream_request_with_context_1m(
             }
         }
     }
-    if let Some(reason) = fallback_reason {
-        drop(response);
+    if let Some(reason) = fallback_reason
+        && !crate::gateway::pipeline::upstream_blocked()
+    {
         remember_zstd_unsupported(&relay.id);
         let _ = crate::diagnostic_log::append_diagnostic_log(
             "protocol_proxy.zstd_fallback",
@@ -11701,7 +11768,12 @@ async fn send_responses_upstream_request_with_context_1m(
             original_user_agent, beta_features, session_headers, official_credential,
             false, requested_context_1m,
         )?;
-        return send_upstream_request_with_header_timeout(fallback_builder, header_timeout).await;
+        return match send_upstream_request_with_header_timeout(fallback_builder, header_timeout)
+            .await
+        {
+            Err(error) if error.is::<crate::gateway::pipeline::DispatchBlocked>() => Ok(response),
+            result => result,
+        };
     }
     Ok(response)
 }
@@ -24095,6 +24167,205 @@ data: {"type":"response.output_item.done","item":{"type":"function_call","name":
         assert_eq!(output[1]["type"], "function_call");
         assert_eq!(output[2]["type"], "message");
         assert_eq!(output[2]["content"][0]["text"], "Use `<think>x</think>` in examples.");
+    }
+}
+
+#[cfg(test)]
+mod image_policy_tests {
+    use super::*;
+    use crate::settings::RelayProfile;
+    use crate::vision::VlmPreprocessError;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    const BRIDGES: [RelayProtocol; 3] = [
+        RelayProtocol::ChatCompletions,
+        RelayProtocol::AnthropicMessages,
+        RelayProtocol::Gemini,
+    ];
+
+    async fn convert(
+        protocol: RelayProtocol,
+        mode: &str,
+        input: Value,
+        vision_url: &str,
+        vision_protocol: &str,
+    ) -> anyhow::Result<Value> {
+        // 仅构造主请求，不连接智谱。模型和协议都通过覆盖项解析。
+        let relay = RelayProfile {
+            base_url: "https://open.bigmodel.cn/api/paas/v4".into(),
+            protocol: RelayProtocol::Responses,
+            model_protocols: BTreeMap::from([("target".into(), protocol)]),
+            model_vlm: json!({"target": mode}).to_string(),
+            vlm_base_url: vision_url.into(),
+            vlm_protocol: vision_protocol.into(),
+            vlm_model: "vision".into(),
+            vlm_api_key: "fixture".into(),
+            ..Default::default()
+        };
+        let (endpoint, body, _, _) = upstream_request_parts(
+            &relay,
+            json!({"model": "client", "input": input}),
+            "/v1/responses",
+            Some("target"),
+            false,
+            None,
+            ProxySessionHeaders::default(),
+            false,
+        )
+        .await?;
+        if protocol == RelayProtocol::Gemini {
+            assert!(endpoint.ends_with("/models/target:generateContent"));
+            assert!(body.get("model").is_none());
+            assert!(body["contents"][0]["parts"].is_array());
+        } else {
+            assert_eq!(body["model"], "target");
+        }
+        Ok(body)
+    }
+
+    #[tokio::test]
+    async fn vlm_receives_data_url_before_vendor_image_conversion() {
+        let vision = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"content": "bridge caption"}}],
+                "content": [{"type": "text", "text": "bridge caption"}],
+                "output_text": "bridge caption"
+            })))
+            .mount(&vision)
+            .await;
+        let cases = [
+            (RelayProtocol::ChatCompletions, "chatCompletions"),
+            (RelayProtocol::ChatCompletions, "anthropicMessages"),
+            (RelayProtocol::ChatCompletions, "responses"),
+            (RelayProtocol::AnthropicMessages, "chatCompletions"),
+            (RelayProtocol::Gemini, "chatCompletions"),
+        ];
+        for (index, (protocol, vision_protocol)) in cases.into_iter().enumerate() {
+            // 每种协议用不同的图片，避免跨请求命中识图缓存。
+            let data = base64::engine::general_purpose::STANDARD
+                .encode(format!("bridge-{protocol:?}-{vision_protocol}"));
+            let url = format!("data:image/png;base64,{data}");
+            let input = json!([{"role": "user", "content": [
+                {"type": "input_text", "text": "describe"},
+                {"type": "input_image", "image_url": url}
+            ]}]);
+            let out = convert(
+                protocol,
+                "vlm",
+                input.clone(),
+                &vision.uri(),
+                vision_protocol,
+            )
+            .await
+            .unwrap();
+            let requests = vision.received_requests().await.unwrap();
+            assert_eq!(requests.len(), index + 1);
+            let sent: Value = requests[index].body_json().unwrap();
+            match vision_protocol {
+                "anthropicMessages" => {
+                    let source = &sent["messages"][0]["content"][0]["source"];
+                    assert_eq!(source["type"], "base64");
+                    assert_eq!(source["media_type"], "image/png");
+                    assert_eq!(source["data"], data);
+                }
+                "responses" => assert_eq!(sent["input"][0]["content"][0]["image_url"], url),
+                _ => assert_eq!(sent["messages"][0]["content"][0]["image_url"]["url"], url),
+            }
+            let text = out.to_string();
+            assert!(
+                text.contains("describe") && text.contains("bridge caption"),
+                "{out}"
+            );
+            assert!(!text.contains(&data), "{out}");
+            assert!(!crate::gateway::route::request_has_images(&out), "{out}");
+
+            let raw = convert(
+                protocol,
+                "send-as-is",
+                input,
+                &vision.uri(),
+                vision_protocol,
+            )
+            .await
+            .unwrap();
+            let image = match protocol {
+                RelayProtocol::ChatCompletions => {
+                    &raw["messages"][0]["content"][1]["image_url"]["url"]
+                }
+                RelayProtocol::AnthropicMessages => {
+                    &raw["messages"][0]["content"][1]["source"]["data"]
+                }
+                RelayProtocol::Gemini => &raw["contents"][0]["parts"][1]["inlineData"]["data"],
+                RelayProtocol::Responses => unreachable!(),
+            };
+            assert_eq!(image, &data, "{raw}");
+            assert_eq!(vision.received_requests().await.unwrap().len(), index + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn strip_replaces_images_and_file_references_before_conversion() {
+        for protocol in BRIDGES {
+            let input = json!([{"role": "user", "content": [
+                {"type": "input_text", "text": "describe"},
+                {"type": "input_image", "image_url": "data:image/png;base64,QUJD"},
+                {"type": "input_image", "file_id": "file-opaque"}
+            ]}]);
+            let out = convert(protocol, "strip", input, "", "").await.unwrap();
+            let text = out.to_string();
+            assert_eq!(text.matches("[图片已省略]").count(), 2, "{out}");
+            assert!(text.contains("describe"), "{out}");
+            assert!(
+                !text.contains("QUJD") && !text.contains("file-opaque"),
+                "{out}"
+            );
+            assert!(!crate::gateway::route::request_has_images(&out), "{out}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unsupported_chat_attachments_are_rejected_before_uploading_images_to_vlm() {
+        let vision = MockServer::start().await;
+        for protocol in [
+            RelayProtocol::ChatCompletions,
+            RelayProtocol::AnthropicMessages,
+        ] {
+            let input = json!([{"role": "user", "content": [
+                {"type": "input_image", "image_url": "data:image/png;base64,bWl4ZWQ="},
+                {"type": "input_file", "file_id": "file-opaque"}
+            ]}]);
+            let error = convert(protocol, "vlm", input, &vision.uri(), "")
+                .await
+                .unwrap_err();
+            assert!(error.is::<UnsupportedInputFile>(), "{error}");
+        }
+        assert!(vision.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn single_input_objects_cannot_bypass_image_validation() {
+        let file = json!({"role": "user", "content": [
+            {"type": "input_image", "file_id": "file-opaque"}
+        ]});
+        let screenshot = json!({
+            "type": "computer_call_output", "call_id": "call-1",
+            "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64,QUJD"}
+        });
+        for protocol in BRIDGES {
+            for (mode, input) in [("vlm", &file), ("vlm", &screenshot), ("strip", &screenshot)] {
+                let error = convert(protocol, mode, input.clone(), "", "")
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(
+                        error.downcast_ref::<VlmPreprocessError>(),
+                        Some(VlmPreprocessError::ImageFormatRejected(_))
+                    ),
+                    "{protocol:?} {mode}: {error}"
+                );
+            }
+        }
     }
 }
 

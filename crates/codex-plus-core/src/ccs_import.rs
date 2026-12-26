@@ -434,6 +434,7 @@ pub fn relay_profile_from_ccs(
         anthropic_impersonate_claude_code: false,
         anthropic_thinking_mode: String::new(),
         gateway_proxy: None,
+        gateway_key_scope: None,
         accounts: Vec::new(),
         model_protocols: std::collections::BTreeMap::new(),
         direct_only: false,

@@ -159,7 +159,11 @@ fn user_part(block: &Value) -> Option<Value> {
             "text": block.get("text").and_then(Value::as_str).unwrap_or_default()
         })),
         Some("image") => {
-            let url = image_url(block.get("source")?)?;
+            let source = block.get("source")?;
+            if source["type"] == "file" {
+                return Some(json!({ "type": "input_image", "file_id": source.get("file_id")? }));
+            }
+            let url = image_url(source)?;
             Some(json!({ "type": "input_image", "image_url": url }))
         }
         Some("document") => {
@@ -188,6 +192,20 @@ fn user_part(block: &Value) -> Option<Value> {
     }
 }
 
+/// Responses 没有内嵌内容文档，按原顺序展开文字和图片，交给实际候选的图片策略处理。
+fn append_user_parts(block: &Value, parts: &mut Vec<Value>) {
+    if block["type"] == "document"
+        && block["source"]["type"] == "content"
+        && let Some(content) = block["source"]["content"].as_array()
+    {
+        for child in content {
+            append_user_parts(child, parts);
+        }
+    } else if let Some(part) = user_part(block) {
+        parts.push(part);
+    }
+}
+
 /// tool_result 的内容 → function_call_output 的 output（纯文本时给字符串，带图时给部件数组）。
 fn tool_result_output(block: &Value) -> Value {
     let is_error = block.get("is_error").and_then(Value::as_bool) == Some(true);
@@ -201,7 +219,10 @@ fn tool_result_output(block: &Value) -> Value {
     match block.get("content") {
         Some(Value::String(text)) => Value::String(prefix(text.clone())),
         Some(Value::Array(parts)) => {
-            let converted = parts.iter().filter_map(user_part).collect::<Vec<_>>();
+            let mut converted = Vec::new();
+            for part in parts {
+                append_user_parts(part, &mut converted);
+            }
             if converted
                 .iter()
                 .all(|part| part.get("type").and_then(Value::as_str) == Some("input_text"))
@@ -242,8 +263,8 @@ fn convert_user_message(content: &Value, input: &mut Vec<Value>) {
                 "call_id": block.get("tool_use_id").and_then(Value::as_str).unwrap_or_default(),
                 "output": tool_result_output(block)
             }));
-        } else if let Some(part) = user_part(block) {
-            parts.push(part);
+        } else {
+            append_user_parts(block, &mut parts);
         }
     }
     if !parts.is_empty() {

@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { PROTOCOL_PROXY_BASE_URL } from "./model-routes.ts";
 
 // Codex 页面「供应商」页：42 分片（与管理器共用的编辑函数打包）+ 43 分片（页面）。
 const root = new URL("../../../", import.meta.url);
@@ -217,6 +218,51 @@ describe("供应商页（43 分片）", () => {
     assert.equal(page.state.draft.modelList, "deepseek-v4-pro\nqwen3");
     assert.deepEqual(JSON.parse(page.state.draft.modelWindows), { "deepseek-v4-pro": "1000000" });
     assert.equal(page.modelLines(page.state.draft), "deepseek-v4-pro[1000000]\nqwen3");
+  });
+
+  function listWithImageRules(modelList: string, rules: Record<string, unknown>) {
+    const result = listResult();
+    const profile = result.settings.relayProfiles[0];
+    const upstreamBaseUrl = "https://a.example/v1";
+    Object.assign(profile, {
+      modelList, modelVlm: JSON.stringify(rules), upstreamBaseUrl,
+      configContents: profile.configContents.replace(upstreamBaseUrl, PROTOCOL_PROXY_BASE_URL),
+    });
+    return result;
+  }
+
+  it("改名保留列表外图片规则，保存时仅移除最终删掉的模型规则", async () => {
+    const rules = { fixture: "strip", "Vision[1M]": "vlm", "legacy[0]": "strip", future: 123 };
+    for (const remove of [false, true]) {
+      const page = loadPage({ postJson: () => listResult("r2") });
+      page.applyList(listWithImageRules("other\nVision[256K]", rules));
+      page.input({ target: fake({ "data-codex-provider-field": "name" }, "renamed") });
+      if (remove) page.applyModelLines("other");
+      await page.save();
+      const sent = page.calls.find((call: { path: string }) => call.path === "/providers/commit");
+      assert.ok(sent, page.state.status);
+      const saved = sent.payload.relayProfiles[0];
+      assert.equal(saved.name, "renamed");
+      assert.deepEqual(JSON.parse(saved.modelVlm), remove ? { fixture: "strip", "legacy[0]": "strip", future: 123 } : rules);
+      assert.equal(loadEditing().codexBaseUrlFromConfig(saved.configContents), PROTOCOL_PROXY_BASE_URL);
+    }
+  });
+
+  it("编辑期间临时清空模型名不丢规则，切换时移除最后一条图片规则才恢复上游地址", async () => {
+    const rules = { "fixture[256K]": "strip", future: 123 };
+    for (const remove of [false, true]) {
+      const page = loadPage({ postJson: () => listResult("r2") });
+      page.applyList(listWithImageRules("Fixture[1M]\nother", rules));
+      page.applyModelLines("other");
+      if (!remove) page.applyModelLines("other\nFIXTURE[200K]");
+      await page.use("a");
+      const sent = page.calls.find((call: { path: string }) => call.path === "/providers/commit");
+      assert.ok(sent, page.state.status);
+      const saved = sent.payload.relayProfiles[0];
+      assert.deepEqual(JSON.parse(saved.modelVlm), remove ? { future: 123 } : rules);
+      assert.equal(saved.upstreamBaseUrl, "https://a.example/v1");
+      assert.equal(loadEditing().codexBaseUrlFromConfig(saved.configContents), remove ? saved.upstreamBaseUrl : PROTOCOL_PROXY_BASE_URL);
+    }
   });
 
   it("模型行编辑器：一行一个，星标跟默认模型，窗口回显成下拉", () => {

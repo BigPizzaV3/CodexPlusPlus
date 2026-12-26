@@ -1,5 +1,6 @@
 import { DEFAULT_AUTO_COMPACT_PERCENT, isValidAutoCompactPercent, normalizeAutoCompactPercent } from "./auto-compact.ts";
-import { modelSlugFromRowName } from "./model-metadata.ts";
+import type { RelayProfile } from "./app-types.ts";
+import { modelMetadataKey, modelSlugFromRowName, parseModelRowName } from "./model-metadata.ts";
 
 /// 把 model_windows JSON map 按 model_list 行顺序转成文本（每行一个窗口，空行表示默认）。
 export function modelWindowsMapToText(modelList: string, modelWindows: string): string {
@@ -72,11 +73,8 @@ function asStringMap(value: unknown): Record<string, string> {
 
 /// 归一化模型行名得到的 map key：剥掉 `[1M]` 窗口后缀，**保留原大小写**。
 ///
-/// 运行期查表用的是请求体里的 model 字符串：`vision.rs` 的 `image_handling_mode`
-/// 做全字匹配（大小写敏感），codex 侧 `collect_catalog_entries` 也按原样 slug
-/// 查 `model_windows`。所以 key 必须等于剥掉后缀后的原始 slug——统一小写会把
-/// `GLM-5.3` 这类驼峰 slug 写成 `glm-5.3`，上游请求仍发 `GLM-5.3`，查表全落空
-/// 反而引入新故障。归一化只做「去后缀」这一件事（issue #2345）。
+/// 运行期优先精确匹配请求里的模型名。大小写不敏感只用于兼容回退，
+/// 落盘时要保留上游原始 slug（issue #2345）。
 export function modelMapKeyFromRowName(rowName: string): string {
   return modelSlugFromRowName(rowName.trim());
 }
@@ -160,6 +158,77 @@ export function mergeModelWindowRows(
   return rows;
 }
 
+function parseModelVlm(source?: string) {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(source || "{}");
+  } catch {
+    parsed = null;
+  }
+  const record = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  const rules = new Map<string, unknown>(Object.entries(record ?? {}));
+  const exact = new Map<string, ImageHandling>();
+  const fallback = new Map<string, ImageHandling>();
+  // 与 Rust lookup_model_map 一致：原名、去后缀的精确键、按键排序后的大小写兼容回退。
+  for (const model of [...rules.keys()].sort()) {
+    const mode = rules.get(model);
+    if (mode !== "strip" && mode !== "vlm" && mode !== "send-as-is") continue;
+    const key = modelMetadataKey(model);
+    if (!key) continue;
+    exact.set(model, mode);
+    if (!fallback.has(key)) fallback.set(key, mode);
+  }
+  const lookup = (model: string): ImageHandling => {
+    const { canonicalSlug, key } = parseModelRowName(model);
+    return exact.get(model.trim()) ?? exact.get(canonicalSlug) ?? fallback.get(key) ?? "send-as-is";
+  };
+  return { rules, lookup, original: record && source ? source : "{}" };
+}
+
+type ModelVlmSource = Pick<RelayProfile, "modelList" | "modelVlm">;
+
+/** 只更新编辑器实际改过的图片规则。列表外的模型也可能在请求中出现，未知值原样保留。 */
+export function serializeModelVlm(
+  rows: readonly { model: string; imageHandling?: ImageHandling }[],
+  previous?: ModelVlmSource,
+): string {
+  const { rules, lookup, original } = parseModelVlm(previous?.modelVlm);
+  // 单行改大小写或窗口后缀仍是同一模型；列表里同时有 GLM 和 glm 时，两行可以分别删除。
+  const previousSlugs = new Set((previous?.modelList || "").split("\n").map(modelMapKeyFromRowName).filter(Boolean));
+  const previousCounts = new Map<string, number>();
+  for (const slug of previousSlugs) {
+    const key = slug.toLowerCase();
+    previousCounts.set(key, (previousCounts.get(key) ?? 0) + 1);
+  }
+  const current = new Map<string, Map<string, ImageHandling>>();
+  const changed = new Set<string>();
+  for (const row of rows) {
+    const { canonicalSlug, key } = parseModelRowName(row.model);
+    if (!key) continue;
+    // 上游新加的行和 Codex 注入页没有选择发图方式，沿用已存规则。
+    const before = lookup(row.model);
+    const mode = row.imageHandling || before;
+    if (mode !== before) changed.add(key);
+    const variants = current.get(key) ?? new Map<string, ImageHandling>();
+    variants.set(canonicalSlug, mode);
+    current.set(key, variants);
+  }
+  for (const [key, count] of previousCounts) {
+    if ((current.get(key)?.size ?? 0) < count) changed.add(key);
+  }
+  if (!changed.size) return original;
+  for (const model of rules.keys()) {
+    if (changed.has(modelMetadataKey(model))) rules.delete(model);
+  }
+  for (const key of changed) {
+    const variants = current.get(key);
+    // 仅当同组还有其它大小写变体启用图片处理时，才需要显式写出 send-as-is 阻止兼容回退。
+    if (!variants || ![...variants.values()].some((mode) => mode !== "send-as-is")) continue;
+    for (const [slug, mode] of variants) rules.set(slug, mode);
+  }
+  return JSON.stringify(Object.fromEntries(rules));
+}
+
 export function modelWindowRowsFromProfile(
   modelList: string,
   modelWindows: string,
@@ -178,25 +247,7 @@ export function modelWindowRowsFromProfile(
   } catch {
     autoCompactMap = {};
   }
-  // 解析 modelVlm JSON：`{"model": "vlm"/"strip"}`。
-  // key 按规范 slug 归一后再存：历史数据里的 key 可能是带 `[1M]` 后缀的行名，
-  // 而归一化让读写两侧始终落在同一个 key 上（issue #2345）。
-  const vlmMap: Record<string, ImageHandling> = {};
-  try {
-    const raw = JSON.parse(modelVlm || "{}") as Record<string, unknown>;
-    for (const [model, value] of Object.entries(raw)) {
-      const key = modelMapKeyFromRowName(model);
-      if (!key) continue;
-      if (value === "vlm") {
-        vlmMap[key] = "vlm";
-      } else if (value === "strip") {
-        vlmMap[key] = "strip";
-      }
-      // 其他值 → 不记录（未知值不静默变 send-as-is 改写用户数据，读侧忽略即可）
-    }
-  } catch {
-    // vlmMap 保持空对象
-  }
+  const vlm = parseModelVlm(modelVlm);
   const rows = modelList
     .split("\n")
     .map((model) => model.trim())
@@ -210,14 +261,14 @@ export function modelWindowRowsFromProfile(
         autoCompact: normalizeAutoCompactPercent(
           typeof autoCompact === "string" ? autoCompact : DEFAULT_AUTO_COMPACT_PERCENT,
         ),
-        imageHandling: lookupModelMapEntry(vlmMap, model) ?? "send-as-is",
+        imageHandling: vlm.lookup(model),
       };
     });
   // 没有模型就返回空列表：编辑器不显示空行，用户用「添加模型」显式加行。
   return rows;
 }
 
-export function serializeModelWindowRows(rows: ModelWindowRow[]): {
+export function serializeModelWindowRows(rows: ModelWindowRow[], previous?: ModelVlmSource): {
   modelList: string;
   modelWindows: string;
   modelVlm: string;
@@ -225,23 +276,17 @@ export function serializeModelWindowRows(rows: ModelWindowRow[]): {
 } {
   const modelList: string[] = [];
   const modelWindows: Record<string, string> = {};
-  const modelVlm: Record<string, string> = {};
   const modelAutoCompact: Record<string, string> = {};
-  mergeModelWindowRows(rows, []).forEach((row) => {
+  const merged = mergeModelWindowRows(rows, []);
+  merged.forEach((row) => {
     const model = row.model.trim();
     if (!model) return;
-    // model_list 保留用户原样行名（含 `[1M]` 后缀，codex 侧按后缀识别窗口）；
-    // 三张配置 map 的 key 统一用规范 slug——运行期查表用的是剥掉后缀的 model
-    // 字符串，带后缀的 key 永远查不中（issue #2345）。
+    // model_list 保留原样行名（含 `[1M]` 后缀），新写入的配置键使用去掉后缀的 slug（issue #2345）。
     const key = modelMapKeyFromRowName(model) || model;
     modelList.push(model);
     const window = row.window.trim();
     if (window) {
       modelWindows[key] = window;
-    }
-    // 只持久化非默认值
-    if (row.imageHandling === "vlm" || row.imageHandling === "strip") {
-      modelVlm[key] = row.imageHandling;
     }
     const autoCompact = normalizeAutoCompactPercent(
       row.autoCompact?.trim() || DEFAULT_AUTO_COMPACT_PERCENT,
@@ -251,7 +296,7 @@ export function serializeModelWindowRows(rows: ModelWindowRow[]): {
   return {
     modelList: modelList.join("\n"),
     modelWindows: JSON.stringify(modelWindows),
-    modelVlm: JSON.stringify(modelVlm),
+    modelVlm: serializeModelVlm(merged, previous),
     modelAutoCompact: JSON.stringify(modelAutoCompact),
   };
 }

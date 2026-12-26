@@ -22,8 +22,10 @@ import { aggregateMemberCandidates, isAggregateProfile, normalizeAggregateDefaul
 import { isAggregateRelayProfile, profileRequiresLocalProxy } from "./relay-local-proxy.ts";
 import { clampAggregateRoutePriority, normalizeAggregateRoutes, validateAggregateRoutes } from "./aggregate-routes";
 import { modelSlugFromRowName, suffixWindowString } from "./model-metadata";
+import { serializeModelVlm } from "./model-windows";
 import {
   findRelayModelRouteIssue,
+  imagePreprocessingEnabled,
   normalizeRelayModelRoutes,
   PROTOCOL_PROXY_BASE_URL,
   requiresLocalForwarding,
@@ -900,7 +902,17 @@ export function updateRelayProfile(settings: BackendSettings, id: string, patch:
     ...settings,
     relayProfiles: settings.relayProfiles.map((profile) => {
       if (profile.id !== id) return profile;
-      return deriveRelayProfileFromFiles({ ...profile, ...patch });
+      const next = { ...profile, ...patch };
+      // Codex 注入页只编辑模型名和窗口。提交时再与原列表比对，避免改名途中误删图片规则。
+      if (profile.modelVlm && next.modelVlm === profile.modelVlm && next.modelList !== profile.modelList) {
+        const rows = (next.modelList || "").split("\n").map((model) => ({ model }));
+        const modelVlm = serializeModelVlm(rows, profile);
+        if (imagePreprocessingEnabled(next) !== imagePreprocessingEnabled({ ...next, modelVlm })) {
+          return applyRelayProfilePatchToFiles(next, { modelVlm });
+        }
+        next.modelVlm = modelVlm;
+      }
+      return deriveRelayProfileFromFiles(next);
     }),
   });
 }

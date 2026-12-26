@@ -57,8 +57,10 @@ describe("vlmTestTranslation", () => {
     assert.equal(vlmTestTranslation("http_error", 401, 0, tr), "❌ 认证失败（HTTP 401）：API Key 或模型名可能不正确");
   });
   it("invalid_image 提示图片无效与大小上限", () => {
-    assert.ok(vlmTestTranslation("invalid_image", undefined, 0, tr).includes("测试图片无效"));
-    assert.ok(vlmTestTranslation("invalid_image", undefined, 0, tr).includes("10MB"));
+    const message = vlmTestTranslation("invalid_image", undefined, 0, tr);
+    assert.ok(message.includes("测试图片无效"));
+    assert.ok(message.includes("本地文件上限为 10 MiB"));
+    assert.ok(message.includes("远程下载上限为 20 MiB"));
     assert.ok(vlmTestTranslation("image_format_error", 400, 0, tr).includes("图片编码/格式"));
     assert.ok(vlmTestTranslation("image_format_error", 400, 0, tr).includes("HTTP 400"));
     assert.ok(vlmTestTranslation("vision_unsupported", 400, 0, tr).includes("模型不支持图片输入"));

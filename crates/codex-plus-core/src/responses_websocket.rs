@@ -392,6 +392,7 @@ pub(crate) async fn prepare(
             .clone()
     };
     let registration = lock.lock_owned().await;
+    crate::gateway::pipeline::before_upstream_send()?;
     let reuse = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let current = registry.connections.get(&fingerprint).cloned();
@@ -477,6 +478,8 @@ pub(crate) async fn prepare(
             .await,
         )
     };
+    // 握手期间凭据可能已经失效。交回候选循环重选，尚未写入生成请求。
+    crate::gateway::pipeline::before_upstream_send()?;
     static NEXT_CONNECTION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let connection = reuse.unwrap_or_else(|| {
         format!(
@@ -1715,9 +1718,13 @@ async fn open_request(
                     log.record_error("429", message.clone());
                     return Err(OpenFailure { lane, status: 429, message, http: false, code: LOCAL_ERROR_CODE });
                 }
-                let (status, message) = match error.downcast_ref::<Unsupported>() {
-                    Some(error) => (400, error.to_string()),
-                    None => (502, "WS 上游连接或请求准备失败".to_string()),
+                let (status, message) = if let Some(error) = error.downcast_ref::<Unsupported>() {
+                    (400, error.to_string())
+                } else if let Some(error) = error.downcast_ref::<crate::vision::VlmPreprocessError>() {
+                    let status = if error.is_client_rejection() { 400 } else { 502 };
+                    (status, error.to_string())
+                } else {
+                    (502, "WS 上游连接或请求准备失败".to_string())
                 };
                 log.record_error(&status.to_string(), message.clone());
                 return Err(OpenFailure { lane, status, message, http: false, code: LOCAL_ERROR_CODE });
@@ -2294,6 +2301,19 @@ async fn handle_with_limit(
                         }
                         if response.retry.as_ref().is_some_and(|retry| retry.remaining == 0) {
                             response.retry = None;
+                        }
+                        if let Some(gateway) = &response.ready.gateway
+                            && gateway.plan.dispatch_policy.blocked(
+                                &gateway.candidate.key,
+                                &gateway.candidate.upstream_model,
+                                Instant::now(),
+                            ).is_some()
+                        {
+                            prune_idle_lane(&mut lanes, &lane, &active, &preparing.0, &queue);
+                            let reason = "上游 Key 已不可用，已取消尚未提交的响应";
+                            response.log.record_error("503", reason.into());
+                            send_message(&mut ws, error_event(&lane, 503, reason)).await?;
+                            continue;
                         }
                         let id = response.ready.connection.clone();
                         if let Some(socket) = response.ready.socket.take() {

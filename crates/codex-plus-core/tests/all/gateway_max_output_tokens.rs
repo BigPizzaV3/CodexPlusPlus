@@ -542,6 +542,178 @@ async fn native_vlm_failure_does_not_send_the_image_or_spend_primary_rpm() {
     );
 }
 
+const IMAGE_PROTOCOLS: [RelayProtocol; 3] = [
+    RelayProtocol::ChatCompletions,
+    RelayProtocol::Responses,
+    RelayProtocol::AnthropicMessages,
+];
+
+fn image_request(model: &str) -> Value {
+    json!({
+        "model": model, "max_tokens": 1024,
+        "messages": [{"role": "user", "content": [
+            {"type": "image", "source": {"type": "url", "url": format!("https://image.test/{model}.png")}}
+        ]}]
+    })
+}
+
+fn vision_primary(
+    model: &str,
+    protocol: RelayProtocol,
+    main: &MockServer,
+    vision: &MockServer,
+) -> GatewayProvider {
+    let mut provider = pool_provider(model, &format!("{}/v1", main.uri()), model, protocol);
+    provider.key_rpm = Some(1);
+    provider.relay.model_vlm = json!({(model): "vlm"}).to_string();
+    provider.relay.vlm_model = "fixture-vision".into();
+    provider.relay.vlm_api_key = "fixture-vision".into();
+    provider.relay.vlm_base_url = format!("{}/v1", vision.uri());
+    provider
+}
+
+#[tokio::test]
+async fn failed_analysis_stops_all_protocols_without_charging_or_tripping_the_primary() {
+    use codex_plus_core::gateway::{anthropic_inbound::anthropic_to_responses, key_pool};
+    use codex_plus_core::vision::VlmPreprocessError;
+
+    for protocol in IMAGE_PROTOCOLS {
+        let model = format!("vision-error-{protocol:?}");
+        let main = mock_upstream().await;
+        let backup = mock_upstream().await;
+        let vision = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(401).set_body_json(json!({"error":{"message":"denied"}})),
+            )
+            .mount(&vision)
+            .await;
+        let provider = vision_primary(&model, protocol, &main, &vision);
+        let mut gateway = pool_gateway("claude", &model, provider);
+        gateway.providers.push(pool_provider(
+            &format!("{model}-backup"),
+            &format!("{}/v1", backup.uri()),
+            &model,
+            RelayProtocol::ChatCompletions,
+        ));
+        let native = image_request(&model);
+        for _ in 0..3 {
+            let plan = route::resolve_plan(&gateway, &ToolId::Claude, &model, None).unwrap();
+            assert_eq!(plan.candidates.len(), 2);
+            let first = &plan.candidates[0];
+            assert_eq!(first.key.relay_id, model);
+            let request = gateway_request(anthropic_to_responses(&native).unwrap(), Some(&native));
+            let error = pipeline::open(&BackendSettings::default(), &plan, request)
+                .await
+                .err()
+                .expect("识图失败应终止请求");
+            assert!(matches!(
+                error.downcast_ref::<VlmPreprocessError>(),
+                Some(VlmPreprocessError::AnalysisFailed(_))
+            ));
+            let now = std::time::Instant::now();
+            assert_eq!(
+                key_pool::limit_state(&first.key, first.limits, now),
+                key_pool::KeyLimitState::Free
+            );
+            assert_eq!(key_pool::retry_blocked(&first.key, &model, now), None);
+        }
+        assert_eq!(vision.received_requests().await.unwrap().len(), 3);
+        assert!(main.received_requests().await.unwrap().is_empty());
+        assert!(backup.received_requests().await.unwrap().is_empty());
+        assert!(
+            !key_pool::snapshot(std::time::Instant::now())
+                .keys
+                .iter()
+                .any(|item| item.relay_id == model)
+        );
+    }
+}
+
+#[tokio::test]
+async fn disabling_the_primary_during_analysis_stops_the_first_send_and_refunds_rpm() {
+    use codex_plus_core::gateway::{anthropic_inbound::anthropic_to_responses, key_pool};
+    for protocol in IMAGE_PROTOCOLS {
+        let model = format!("vision-disable-{protocol:?}");
+        let main = mock_upstream().await;
+        let vision = MockServer::start().await;
+        let provider = vision_primary(&model, protocol, &main, &vision);
+        let gateway = pool_gateway("claude", &model, provider);
+        let plan = route::resolve_plan(&gateway, &ToolId::Claude, &model, None).unwrap();
+        let first = &plan.candidates[0];
+        let key = first.key.clone();
+        Mock::given(method("POST"))
+            .respond_with(move |_: &wiremock::Request| {
+                key_pool::set_key_manually_disabled(&key.relay_id, &key.key_id, true);
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"choices":[{"message":{"content":"caption"}}]}))
+            })
+            .mount(&vision)
+            .await;
+        let native = image_request(&model);
+        let request = gateway_request(anthropic_to_responses(&native).unwrap(), Some(&native));
+        assert!(
+            pipeline::open(&BackendSettings::default(), &plan, request)
+                .await
+                .is_err()
+        );
+        assert_eq!(vision.received_requests().await.unwrap().len(), 1);
+        assert!(main.received_requests().await.unwrap().is_empty());
+        assert_eq!(
+            key_pool::limit_state(&first.key, first.limits, std::time::Instant::now()),
+            key_pool::KeyLimitState::Free,
+        );
+        key_pool::reset(&model);
+    }
+}
+
+#[tokio::test]
+async fn disabling_during_compressed_send_preserves_the_first_response_and_spends_one_rpm() {
+    use codex_plus_core::gateway::{anthropic_inbound::anthropic_to_responses, key_pool};
+    for protocol in IMAGE_PROTOCOLS {
+        for status in [400, 415] {
+            let model = format!("compression-disable-{protocol:?}-{status}");
+            let main = MockServer::start().await;
+            let mut provider =
+                pool_provider(&model, &format!("{}/v1", main.uri()), &model, protocol);
+            provider.relay.zstd_request_compression = true;
+            provider.key_rpm = Some(1);
+            let gateway = pool_gateway("claude", &model, provider);
+            let plan = route::resolve_plan(&gateway, &ToolId::Claude, &model, None).unwrap();
+            let first = &plan.candidates[0];
+            let key = first.key.clone();
+            Mock::given(method("POST"))
+                .respond_with(move |_: &wiremock::Request| {
+                    key_pool::set_key_manually_disabled(&key.relay_id, &key.key_id, true);
+                    ResponseTemplate::new(status)
+                        .set_body_json(json!({"error":{"code":"invalid_json"}}))
+                })
+                .mount(&main)
+                .await;
+            let native = json!({"model":model,"max_tokens":1024,"messages":[{"role":"user","content":"hello"}]});
+            let request = gateway_request(anthropic_to_responses(&native).unwrap(), Some(&native));
+            let outcome = pipeline::open(&BackendSettings::default(), &plan, request)
+                .await
+                .unwrap();
+            let (code, body) = match outcome.upstream {
+                pipeline::GatewayUpstream::Native(resp) => (resp.status_code, resp.buffered_body.unwrap()),
+                pipeline::GatewayUpstream::Pipeline(resp) => (resp.status_code, resp.buffered_body.unwrap()),
+                _ => panic!("应保留压缩请求的错误响应"),
+            };
+            assert_eq!(code, status);
+            assert!(String::from_utf8_lossy(&body).contains("invalid_json"));
+            let calls = main.received_requests().await.unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].headers["content-encoding"], "zstd");
+            assert!(matches!(
+                key_pool::limit_state(&first.key, first.limits, std::time::Instant::now()),
+                key_pool::KeyLimitState::Full { retry_in: Some(_) },
+            ));
+            key_pool::reset(&model);
+        }
+    }
+}
+
 /// Responses 入站 → Chat Completions 上游：设了最大输出时写入 max_tokens，未设时不额外注入。
 #[tokio::test]
 async fn chat_upstream_gets_max_tokens_only_when_configured() {
@@ -558,4 +730,144 @@ async fn chat_upstream_gets_max_tokens_only_when_configured() {
     let gateway = pool_gateway("codex", model, provider);
     let sent = send_once(ToolId::Codex, &gateway, model, responses_body(model, None), None, &server).await;
     assert!(sent.get("max_tokens").is_none(), "{sent}");
+}
+
+#[tokio::test]
+async fn converted_anthropic_documents_keep_images_until_the_model_policy_runs() {
+    use codex_plus_core::gateway::anthropic_inbound::anthropic_to_responses;
+    use codex_plus_core::vision::VlmPreprocessError;
+
+    for mode in ["strip", "vlm"] {
+        let model = format!("converted-document-{mode}");
+        let primary = mock_upstream().await;
+        let vision = mock_upstream().await;
+        let mut provider =
+            vision_primary(&model, RelayProtocol::ChatCompletions, &primary, &vision);
+        provider.key_rpm = None;
+        provider.relay.model_vlm = json!({(&model): mode}).to_string();
+        let gateway = pool_gateway("claude", &model, provider);
+        let plan = route::resolve_plan(&gateway, &ToolId::Claude, &model, None).unwrap();
+        let image_url = format!("https://document.test/{}.png", uuid::Uuid::new_v4());
+        for file in [false, true] {
+            let source = if file {
+                json!({"type": "file", "file_id": "fixture-file-reference"})
+            } else {
+                json!({"type": "url", "url": image_url})
+            };
+            let document = json!({"type": "document", "source": {"type": "content", "content": [
+                {"type": "text", "text": "document-text"},
+                {"type": "image", "source": source}
+            ]}});
+            let native = json!({
+                "model": model, "max_tokens": 512,
+                "messages": [{"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tool-1", "content": [document]},
+                    document
+                ]}]
+            });
+            let converted = anthropic_to_responses(&native).unwrap();
+            assert_eq!(converted["input"][0]["output"][1]["type"], "input_image");
+            assert_eq!(converted["input"][1]["content"][1]["type"], "input_image");
+            let request = gateway_request(converted, Some(&native));
+            let result = pipeline::open(&BackendSettings::default(), &plan, request).await;
+            let calls = primary.received_requests().await.unwrap();
+            if file && mode == "vlm" {
+                let error = result.err().expect("VLM 必须拒绝文件引用");
+                assert!(matches!(
+                    error.downcast_ref::<VlmPreprocessError>(),
+                    Some(VlmPreprocessError::ImageFormatRejected(_))
+                ));
+                assert_eq!(calls.len(), 1);
+            } else {
+                result.unwrap();
+                assert_eq!(calls.len(), 1 + usize::from(file));
+                let sent = String::from_utf8(calls.last().unwrap().body.clone()).unwrap();
+                assert!(sent.contains("document-text"));
+                assert!(!sent.contains(&image_url));
+                assert!(!sent.contains("fixture-file-reference"));
+                assert!(sent.contains(if mode == "vlm" {
+                    "[图片描述]"
+                } else {
+                    "[图片已省略]"
+                }));
+            }
+            assert_eq!(
+                vision.received_requests().await.unwrap().len(),
+                usize::from(mode == "vlm")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_anthropic_document_images_follow_the_selected_policy() {
+    use codex_plus_core::gateway::anthropic_inbound::anthropic_to_responses;
+    use codex_plus_core::vision::VlmPreprocessError;
+
+    for mode in ["send-as-is", "strip", "vlm"] {
+        let model = format!("native-document-{mode}");
+        let primary = mock_upstream().await;
+        let vision = mock_upstream().await;
+        let mut provider = pool_provider(
+            &model,
+            &primary.uri(),
+            &model,
+            RelayProtocol::AnthropicMessages,
+        );
+        provider.relay.model_vlm = json!({(&model): mode}).to_string();
+        provider.relay.vlm_base_url = format!("{}/v1", vision.uri());
+        provider.relay.vlm_model = "vision".into();
+        provider.relay.vlm_api_key = "fixture".into();
+        let gateway = pool_gateway("claude", &model, provider);
+        let url = format!("https://document.test/{}.png", uuid::Uuid::new_v4());
+        let mut native = json!({
+            "model": model, "max_tokens": 1024, "stop_sequences": ["STOP"],
+            "messages": [{"role": "user", "content": [
+                {"type": "document", "title": "scan", "source": {"type": "content", "content": [
+                    {"type": "text", "text": "scan text"},
+                    {"type": "image", "source": {"type": "url", "url": url}}
+                ]}}
+            ]}]
+        });
+        let sent = send_once(
+            ToolId::Claude,
+            &gateway,
+            &model,
+            anthropic_to_responses(&native).unwrap(),
+            Some(&native),
+            &primary,
+        )
+        .await;
+        assert_eq!(sent["stop_sequences"], native["stop_sequences"]);
+        assert_eq!(sent["max_tokens"], native["max_tokens"]);
+        let parts = &sent["messages"][0]["content"];
+        assert_eq!(parts[0]["title"], "scan");
+        assert_eq!(parts[0]["source"]["content"][0]["text"], "scan text");
+        assert_eq!(sent.to_string().contains(&url), mode == "send-as-is");
+        assert_eq!(
+            sent.to_string().contains("[图片已省略]"),
+            mode == "strip" || mode == "vlm"
+        );
+        assert_eq!(
+            vision.received_requests().await.unwrap().len(),
+            usize::from(mode == "vlm")
+        );
+        if mode == "vlm" {
+            assert_eq!(parts[1]["text"], "\n[图片描述] ok");
+            native["messages"][0]["content"][0]["source"]["content"][1]["source"] =
+                json!({"type": "file", "file_id": format!("{}/file-reference", vision.uri())});
+            let plan = route::resolve_plan(&gateway, &ToolId::Claude, &model, None).unwrap();
+            let request = gateway_request(anthropic_to_responses(&native).unwrap(), Some(&native));
+            let error = pipeline::open(&BackendSettings::default(), &plan, request)
+                .await
+                .err()
+                .expect("文件引用应在本地拒绝");
+            assert!(matches!(
+                error.downcast_ref::<VlmPreprocessError>(),
+                Some(VlmPreprocessError::ImageFormatRejected(_))
+            ));
+            assert_eq!(vision.received_requests().await.unwrap().len(), 1);
+            assert_eq!(primary.received_requests().await.unwrap().len(), 1);
+        }
+    }
 }

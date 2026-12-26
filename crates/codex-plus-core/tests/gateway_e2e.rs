@@ -361,6 +361,103 @@ async fn vscode_native_claude_roundtrips(port: u16) {
     }
 }
 
+async fn claude_count_tokens_image_policy(port: u16) {
+    let token = "cpx-gw-count-images";
+    let path = "/gw/claude/v1/messages/count_tokens";
+    let (base, seen) = mock_upstream(vec![(
+        200,
+        "application/json",
+        json!({"input_tokens": 98765}).to_string(),
+    )])
+    .await;
+    let (vision, vision_seen) = mock_upstream(vec![(
+        200,
+        "application/json",
+        json!({"choices": [{"message": {"content": "caption"}}]}).to_string(),
+    )])
+    .await;
+    let mut provider = relay(
+        "count-images",
+        &base,
+        "fixture",
+        RelayProtocol::AnthropicMessages,
+        "text-only\ncaption\nnative",
+    );
+    provider.model_vlm = json!({"text-only": "strip", "caption": "vlm"}).to_string();
+    provider.vlm_base_url = vision;
+    provider.vlm_api_key = "fixture".into();
+    provider.vlm_model = "vision".into();
+    let mut gateway = GatewaySettings {
+        providers: providers(vec![provider]),
+        ..GatewaySettings::default()
+    };
+    gateway
+        .bindings
+        .insert("claude".into(), binding("text-only", token));
+    save(&gateway);
+
+    let image = json!({"type": "image", "source": {
+        "type": "base64", "media_type": "image/png", "data": "QUJD".repeat(4096)
+    }});
+    let messages = json!([{"role": "user", "content": [
+        {"type": "text", "text": "describe"},
+        image,
+        {"type": "tool_result", "tool_use_id": "t1", "content": [image]},
+        {"type": "document", "source": {"type": "content", "content": [image]}}
+    ]}]);
+    let mut request = json!({"model": "caption", "messages": messages});
+    let (status, text) = post(port, path, token, &request).await;
+    assert_eq!(status, 200, "{text}");
+    let count = serde_json::from_str::<Value>(&text).unwrap()["input_tokens"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        (1..1024).contains(&count),
+        "估算不应计入图片的 base64 正文：{count}"
+    );
+    assert!(seen.lock().unwrap().is_empty());
+
+    let file = json!({"model":"caption", "max_tokens":128, "messages":[{"role":"user","content":[
+        {"type":"image","source":{"type":"file","file_id":"file-local"}}
+    ]}]});
+    let (status, text) = post(port, "/gw/claude/v1/messages", token, &file).await;
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("file_id"));
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(vision_seen.lock().unwrap().is_empty());
+
+    // 客户端模型映射到默认模型后，计数与正式请求使用同一图片策略。
+    for (model, contents) in [
+        ("unknown-count-model", messages.clone()),
+        ("native", messages.clone()),
+        ("caption", json!([{"role": "user", "content": "just text"}])),
+    ] {
+        request["model"] = json!(model);
+        request["messages"] = contents;
+        let (status, text) = post(port, path, token, &request).await;
+        assert_eq!(status, 200, "{text}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap()["input_tokens"],
+            98765
+        );
+    }
+    assert!(vision_seen.lock().unwrap().is_empty());
+    let calls = seen.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(
+        calls
+            .iter()
+            .all(|(head, _)| head.starts_with("POST /v1/messages/count_tokens "))
+    );
+    let stripped = &calls[0].1;
+    assert_eq!(stripped["model"], "text-only");
+    assert_eq!(stripped["messages"][0]["content"][0]["text"], "describe");
+    assert_eq!(stripped.to_string().matches("[图片已省略]").count(), 3);
+    assert!(!stripped.to_string().contains("QUJD"));
+    assert_eq!(calls[1].1["messages"], messages);
+    assert_eq!(calls[2].1["messages"], request["messages"]);
+}
+
 async fn native_auth_compatibility(home: &std::path::Path) {
     use base64::Engine;
     use codex_plus_core::native_auth;
@@ -707,6 +804,7 @@ fn gateway_end_to_end() {
     };
     codex_plus_core::resident_helper::ensure_resident_helper(port).unwrap();
     vscode_native_claude_roundtrips(port).await;
+    claude_count_tokens_image_policy(port).await;
     let token = "cpx-gw-claude-e2e";
 
     // —— 1. Claude → Chat 上游，流式文本；未知模型名改写成主模型 ——

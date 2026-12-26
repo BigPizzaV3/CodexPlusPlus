@@ -35,7 +35,7 @@ export function vlmTestTranslation(
     case "client_error":
       return tr("❌ HTTP 客户端构建失败");
     case "invalid_image":
-      return tr("❌ 测试图片无效：仅支持图片文件，且不超过 10MB");
+      return tr("❌ 测试图片无效。请选择有效图片，本地文件上限为 10 MiB，远程下载上限为 20 MiB。");
     default:
       return tr("❌ 未知错误");
   }

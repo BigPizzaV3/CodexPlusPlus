@@ -7604,6 +7604,94 @@ async fn image_edits_for_official_login_member_uses_oauth_backend() {
 }
 
 #[tokio::test]
+async fn chat_completions_proxy_applies_image_policy_after_model_mapping() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    let _lock = settings_path_test_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("settings.json");
+    let _guard = SettingsPathGuard::set(path.clone());
+    let primary = MockServer::start().await;
+    let vision = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"choices": []})))
+        .mount(&primary)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content": "direct chat caption"}}]
+        })))
+        .up_to_n_times(1)
+        .mount(&vision)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&vision)
+        .await;
+    let settings = json!({
+        "activeRelayId": "chat",
+        "relayProfiles": [{
+            "id": "chat", "name": "Chat", "protocol": "chatCompletions",
+            "baseUrl": primary.uri(), "upstreamBaseUrl": primary.uri(), "apiKey": "fixture",
+            "modelList": "plain\ntext-only\nreview", "autoReviewModel": "review",
+            "modelVlm": {"text-only": "strip", "review": "vlm"},
+            "vlmBaseUrl": vision.uri(), "vlmModel": "vision", "vlmApiKey": "fixture"
+        }]
+    });
+    std::fs::write(path, serde_json::to_vec(&settings).unwrap()).unwrap();
+
+    let url = "data:image/png;base64,ZGlyZWN0LWNoYXQ=";
+    let messages = json!([{"role": "user", "content": [
+        {"type": "text", "text": "describe"},
+        {"type": "image_url", "image_url": {"url": url, "detail": "high"}}
+    ]}]);
+    for model in ["plain", "text-only", "codex-auto-review"] {
+        let body = json!({"model": model, "messages": messages, "temperature": 0.5});
+        let upstream = open_chat_completions_proxy_request(&body.to_string(), None)
+            .await
+            .unwrap();
+        assert_eq!(upstream.status_code, 200);
+    }
+    let requests = primary.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3);
+    let plain: Value = requests[0].body_json().unwrap();
+    assert_eq!(plain["messages"], messages);
+    let stripped: Value = requests[1].body_json().unwrap();
+    assert_eq!(
+        stripped["messages"][0]["content"][1],
+        json!({"type": "text", "text": "[图片已省略]"})
+    );
+    let review: Value = requests[2].body_json().unwrap();
+    assert_eq!(review["model"], "review");
+    assert!(
+        review["messages"]
+            .to_string()
+            .contains("direct chat caption")
+    );
+    for request in [stripped, review] {
+        assert_eq!(request["temperature"], 0.5);
+        assert_eq!(request["messages"][0]["content"][0]["text"], "describe");
+        assert!(!request.to_string().contains("ZGlyZWN0LWNoYXQ="));
+    }
+    let vision_calls = vision.received_requests().await.unwrap();
+    assert_eq!(vision_calls.len(), 1);
+    let sent: Value = vision_calls[0].body_json().unwrap();
+    assert_eq!(sent["messages"][0]["content"][0]["image_url"]["url"], url);
+
+    // 换图避开缓存。识图失败时直连也应中止，不能带着原图回退到主模型。
+    let failed = json!({"model": "review", "messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,Y2hhdC1mYWls"}}
+    ]}]});
+    let error = open_chat_completions_proxy_request(&failed.to_string(), None)
+        .await
+        .err()
+        .expect("VLM 403 应中止直连");
+    assert!(error.is::<codex_plus_core::vision::VlmPreprocessError>());
+    assert_eq!(vision.received_requests().await.unwrap().len(), 2);
+    assert_eq!(primary.received_requests().await.unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn chat_completions_proxy_uses_configured_user_agent() {
     let _lock = settings_path_test_lock();
     let temp = tempfile::tempdir().unwrap();
