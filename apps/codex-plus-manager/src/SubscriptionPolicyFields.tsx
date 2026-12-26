@@ -79,6 +79,9 @@ export function SubscriptionPolicyFields({ value, onChange, onRefreshQuota, quot
           {ageValid(ageText) ? null : <small className="pf-error">{t("填 1 到 86400 之间的整数，离开输入框时不合法的会还原。")}</small>}
         </label>
       </div>
+      {policy.onLimit === "stop" && (
+        <p className="pf-hint">{t("达到上限时，自动组也会停止查找后续成员。如需自动换号，请选择「下一个订阅账号」。")}</p>
+      )}
       <p className="pf-hint">{t("上限按官方累计已用比例计算，100 或留空表示不设上限。同一真实账号的供应商共享官方额度，原生客户端等其他来源的使用也计入。")}</p>
       <p className="pf-hint">{t("策略约束经本地服务的新请求；用量更新存在延迟，进行中的请求可能超过阈值。")}</p>
     </section>

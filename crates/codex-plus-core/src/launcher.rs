@@ -3884,7 +3884,14 @@ async fn handle_protocol_proxy_connection_inner(
                     request_log.record_error("503 Service Unavailable", error_chain);
                     return Ok(());
                 }
-                let status = if unsupported.is_some() || search_unsupported.is_some() || file_unsupported.is_some()
+                // 订阅策略已在选路或发送前拒绝请求。502 会让 Codex 把额度耗尽当成临时故障反复重连。
+                let blocked = error.downcast_ref::<crate::gateway::quota::SubscriptionBlocked>();
+                let subscription_status;
+                let status = if let Some(blocked) = blocked {
+                    request_log.entry.locally_rejected = true;
+                    subscription_status = crate::protocol_proxy::http_status_line(blocked.status);
+                    subscription_status.as_str()
+                } else if unsupported.is_some() || search_unsupported.is_some() || file_unsupported.is_some()
                     || retired_model.is_some()
                     || matches!(
                         vlm_failure,
@@ -3905,8 +3912,18 @@ async fn handle_protocol_proxy_connection_inner(
                 // 502 响应与诊断日志都带上完整错误链，便于直接看到真实失败原因。
                 let error_chain = crate::protocol_proxy::error_chain(&error);
                 let body = serde_json::to_vec(
-                    &unsupported
-                        .map(|error| error.response_body())
+                    &blocked
+                        .map(|blocked| {
+                            let code = match blocked.status {
+                                429 => "usage_limit_reached",
+                                403 => "subscription_fallback_forbidden",
+                                _ => "subscription_usage_unavailable",
+                            };
+                            serde_json::json!({
+                                "error": { "type": code, "code": code, "message": blocked.message }
+                            })
+                        })
+                        .or_else(|| unsupported.map(|error| error.response_body()))
                         .or_else(|| search_unsupported.map(|error| error.response_body()))
                         .or_else(|| file_unsupported.map(|error| error.response_body()))
                         .or_else(|| vlm_failure.map(|error| error.response_body()))

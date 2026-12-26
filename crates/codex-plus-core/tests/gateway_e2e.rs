@@ -1546,6 +1546,29 @@ fn gateway_end_to_end() {
         ..codex_plus_core::settings::RelayProfile::default()
     };
     chatgpt.model = "gpt-6.1-sol".into();
+    // HTTP Responses 在订阅额度策略拦截时应保留 429，不能给 Codex 返回可重试的 502。
+    let mut limited = GatewaySettings {
+        providers: providers(vec![chatgpt.clone()]),
+        ..Default::default()
+    };
+    limited.providers[0].subscription_policy = Some(codex_plus_core::gateway::store::SubscriptionPolicy {
+        default_used_percent_limit: Some(0),
+        ..Default::default()
+    });
+    let quota_token = "cpx-gw-codex-quota";
+    limited.bindings.insert("codex".into(), binding("gpt-6.1-sol", quota_token));
+    save(&limited);
+    let denied = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/gw/codex/v1/responses"))
+        .bearer_auth(quota_token)
+        .json(&json!({"model": "gpt-6.1-sol", "input": "test", "stream": true}))
+        .send().await.unwrap();
+    assert_eq!(denied.status(), 429);
+    let body: Value = denied.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "usage_limit_reached");
+    assert_eq!(body["error"]["code"], "usage_limit_reached");
+    assert!(official_seen.lock().unwrap().is_empty());
+
     gateway.providers = providers(vec![chatgpt]);
     gateway
         .bindings

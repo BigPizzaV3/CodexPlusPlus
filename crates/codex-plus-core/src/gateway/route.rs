@@ -3469,7 +3469,10 @@ fn resolve_plan_with(
                     &error.action,
                     &crate::gateway::store::SubscriptionLimitAction::Stop
                 );
-                blocked = Some(error);
+                // NextPermitted 跳过 API 时的 403 只是候选过滤，不能盖掉实际的订阅拦截原因。
+                if error.status != 403 || blocked.is_none() {
+                    blocked = Some(error);
+                }
                 if stop {
                     break;
                 }
@@ -6243,6 +6246,33 @@ mod tests {
         assert!(plan(&settings, "codex-auto-review").is_err(), "显式停用仍生效");
         key_pool::reset(id);
         quota::forget(id);
+    }
+
+    #[test]
+    fn auto_group_subscription_limit_skips_sticky_account_and_keeps_quota_error() {
+        use crate::gateway::quota::SubscriptionBlocked;
+        use crate::gateway::store::{SubscriptionLimitAction, SubscriptionPolicy};
+
+        let model = "auto-quota-switch";
+        let mut gw = reset_gateway(model, vec![
+            reset_subscription("quota-first", model, 100_000),
+            reset_subscription("quota-second", model, 200_000),
+            provider("quota-paid-api", model),
+        ]);
+        gw.bindings.get_mut("codex").unwrap().subscription_reset_priority = false;
+        let plan = |gw: &GatewaySettings| resolve_plan(gw, &ToolId::Codex, model, Some("quota-switch"));
+        let initial = plan(&gw).unwrap();
+        remember_answer(&initial, &initial.candidates[0]);
+        let limit = SubscriptionPolicy {
+            default_used_percent_limit: Some(0),
+            on_limit: SubscriptionLimitAction::NextPermitted,
+            ..Default::default()
+        };
+        gw.providers[0].subscription_policy = Some(limit.clone());
+        assert_eq!(reset_ids(&plan(&gw).unwrap()), ["quota-second"]);
+        gw.providers[1].subscription_policy = Some(limit);
+        let error = plan(&gw).unwrap_err();
+        assert_eq!(error.downcast_ref::<SubscriptionBlocked>().unwrap().status, 429);
     }
 
     #[test]

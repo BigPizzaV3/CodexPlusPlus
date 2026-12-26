@@ -5755,6 +5755,7 @@ export const EN_PLAIN: Record<string, string> = {
   "每周已用上限（%）": "Weekly usage cap (%)",
   "达到上限后": "When cap is reached",
   "停止请求": "Stop requests",
+  "达到上限时，自动组也会停止查找后续成员。如需自动换号，请选择「下一个订阅账号」。": "At the limit, even auto groups stop checking subsequent members. To switch accounts automatically, choose “Next subscription account”.",
   "回退到 API 供应商": "Fall back to API provider",
   "用量未知或过期时": "When usage is unknown or stale",
   "阻止请求": "Block requests",
