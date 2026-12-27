@@ -117,6 +117,30 @@
     let attempts = 0;
     let active = null;
     let disposed = false;
+    let profile, channel;
+    let compact = false;
+
+    const profileKey = options => JSON.stringify([options?.source, api.state.settings?.nativePredictionsProvider]);
+
+    function configure() {
+      const options = host.options?.();
+      const nextProfile = profileKey(options);
+      const nextCompact = options?.compact === true;
+      if (profile === nextProfile && compact === nextCompact) return;
+      compact = nextCompact;
+      detach();
+      profile = nextProfile;
+      channel?.close();
+      channel = null;
+      if (compact && root.BroadcastChannel) {
+        try {
+          channel = new root.BroadcastChannel("cpp:predictions:" + profile);
+          channel.onmessage = ({ data }) => {
+            if (active && data?.id === active.id && data.turn) active.requested = data.turn;
+          };
+        } catch { /* 仍可使用 Web Locks */ }
+      }
+    }
 
     function enabled() {
       return !disposed && api.runtime.relax("local") && !!api.state.settings?.nativePredictionsProvider
@@ -126,6 +150,7 @@
     function clear(a) {
       a.abort?.abort();
       a.abort = null;
+      a.busy = false;
       a.pending = null;
       const unmount = a.unmount;
       a.plugin = a.unmount = null;
@@ -149,14 +174,16 @@
 
     function valid(a, turn) {
       if (active !== a || !enabled() || !native.enabled(a.scope) || !editorAvailable(a) || !a.controller.view.editable) return false;
+      // 设置可能先于下一次扫描或切换通知更新。发请求和显示结果都须确认仍属当前档案。
+      const options = host.options?.();
+      if (profileKey(options) !== profile || compact !== (options?.compact === true)) return false;
       const here = current();
       const target = native.target(a.scope);
       return here?.editor === a.editor && here.id === a.id && target?.hostId === "local"
         && target.threadId === a.id && target.latestTurnId === turn;
     }
 
-    async function predict(a, turn) {
-      const abort = a.abort = new AbortController();
+    async function predict(a, turn, abort) {
       const live = () => !abort.signal.aborted && valid(a, turn);
       try {
         const client = await root.__codexPlusResolveLocalHostClient?.();
@@ -164,7 +191,26 @@
         const requestClient = native.requestClient ? native.requestClient(a.scope, client) : client;
         if (!requestClient) return api.diagnostic("rspack_unavailable");
         const target = { hostId: "local", threadId: a.id, latestTurnId: turn, generationTrigger: "live" };
-        const result = await api.sampleLocal(client, target, abort.signal, live, requestClient);
+        const opts = {};
+        if (compact) {
+          const route = { ...host.options() };
+          const provider = api.state.settings.nativePredictionsProvider;
+          if (!route.managed || !route.source || !route.compact || !ctx.llm?.complete ||
+              !root.__codexPlusCompactPrediction) {
+            return api.diagnostic("compact_unavailable");
+          }
+          opts.compact = ({ thread, current }) => root.__codexPlusCompactPrediction({
+            thread, target, client, current: () => current() && live(),
+            complete(params) {
+              const next = host.options();
+              if (!current() || !next?.compact || !next.managed || next.source !== route.source) return null;
+              return ctx.llm.complete({ ...params, nativePredictionRoute: {
+                source: route.source, provider, model: thread.model,
+              } });
+            },
+          });
+        }
+        const result = await api.sampleLocal(client, target, abort.signal, live, requestClient, opts);
         if (!result?.text || !live() || result.sourceThreadId !== a.id || result.sourceTurnId !== turn) return;
         // 原生插件持有灰字和 Tab 行为。已有原生插件时不接管，也不直接写入文档或发送消息。
         const view = a.controller.view;
@@ -180,6 +226,29 @@
           clear(a);
           api.diagnostic("renderer_failed");
         }
+      }
+    }
+
+    // 跨窗口只通知已请求的回合，不传正文。已在生成时不排队补发。
+    async function request(a, turn) {
+      if (a.busy) return;
+      const abort = a.abort = new AbortController();
+      a.busy = true;
+      const run = () => {
+        if (abort.signal.aborted || !valid(a, turn) || a.requested === turn) return;
+        a.requested = turn;
+        channel?.postMessage({ id: a.id, turn });
+        return predict(a, turn, abort);
+      };
+      try {
+        if (compact && root.navigator?.locks?.request) {
+          await root.navigator.locks.request("cpp:prediction:" + a.id + ":" + turn, { ifAvailable: true },
+            lock => lock ? run() : api.diagnostic("prediction_busy"));
+        } else await run();
+      } catch {
+        api.diagnostic("prediction_lock_failed");
+      } finally {
+        if (active === a && a.abort === abort) a.busy = false;
       }
     }
 
@@ -222,6 +291,7 @@
     function scan() {
       try {
         if (!enabled()) return detach();
+        configure();
         const here = current();
         if (!here) return detach();
         if (!native) return void discover();
@@ -242,7 +312,7 @@
         if (!valid(a, turn)) return;
         a.pending = null;
         if (api.state.samples.has(a.id + "\u0000" + turn)) return;
-        void predict(a, turn);
+        void request(a, turn);
       } catch {
         detach();
         api.diagnostic("scan_failed");
@@ -252,6 +322,7 @@
     api.state.detachComposer = detach;
     ctx.on("dispose", () => {
       disposed = true;
+      channel?.close();
       detach();
       if (api.state.detachComposer === detach) delete api.state.detachComposer;
     });

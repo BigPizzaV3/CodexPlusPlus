@@ -2694,6 +2694,8 @@ export const EN_PLAIN: Record<string, string> = {
   "没有找到 Codex 应用，请先安装 Codex": "Codex app not found. Install Codex first.",
   "Codex 暂未接入，无法从这里启动": "Codex isn't set up yet, so it can't be launched from here",
   "原生输入预测（实验）": "Native composer predictions (experimental)",
+  "使用精简上下文预测": "Predict with shorter context",
+  "默认关闭。新版输入框改用会话模型，将最近 32 轮内过滤后的问答摘录（最多 32,000 字）另发给当前供应商，可能计费，过滤无法保证完全脱敏。限 Codex++ 管理的单一 Responses 供应商，校验失败时不发请求。": "Off by default. In the new composer, resend filtered excerpts from up to 32 turns (32,000 characters) to the current provider and conversation model. Charges may apply. Filtering may miss sensitive data. Requires one verified Codex++ managed Responses provider.",
   "实验功能，默认关闭。开启客户端的建议显示偏好后，按 Tab 可将灰字填入可编辑草稿。仅适用于使用 API Key / 自定义供应商的本机对话。混合登录需为当前会话使用的自定义 Responses 供应商配置独立认证。每次自动预测会消耗一次该供应商的请求额度。重新启动 Codex 后生效。": "Experimental, off by default. Enable suggestions in Codex and press Tab to accept a prediction as an editable draft. Supports local conversations with an API key or a custom provider. With ChatGPT sign-in, the conversation must use a custom Responses provider with separate credentials. Each prediction consumes one request from that provider’s quota. Restart Codex to apply.",
   "第三方模型回答完自动折叠过程": "Collapse third-party model work after the answer",
   "拿不到远程开关时补开「替我审批」": "Restore \"Approve for me\" when remote flags are unavailable",

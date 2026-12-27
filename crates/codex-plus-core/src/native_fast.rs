@@ -26,6 +26,8 @@ pub(crate) fn runtime_settings(settings: &BackendSettings, api: &LocalApiModes) 
 pub(crate) struct LocalApiModes {
     pub fast: bool,
     pub predictions_provider: Option<String>,
+    // 仅后端校验精简请求的连接，不投影到运行时。
+    pub endpoint: String,
 }
 
 pub(crate) fn local_api_modes(home: &Path) -> LocalApiModes {
@@ -92,6 +94,7 @@ fn parse_local_api_modes(contents: &str) -> Option<LocalApiModes> {
     });
     Some(LocalApiModes {
         fast: !login,
+        endpoint: url.to_string(),
         predictions_provider: (!login || independent_auth).then(|| provider_id.to_owned()),
     })
 }

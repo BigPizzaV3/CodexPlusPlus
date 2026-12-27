@@ -12,14 +12,14 @@ const settings = {
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const response = text => ({ text: JSON.stringify({ suggestion: text }), sourceTurnId: "next", sourceThreadId: "thread" });
 
-function harness() {
+function harness(options = {}) {
   const timers = new Map();
   const window = {
     setTimeout(fn, ms) { timers.set(ms, fn); return ms; },
     clearTimeout(ms) { timers.delete(ms); },
   };
   const env = vm.createContext({ window, URL, AbortController, queueMicrotask });
-  for (const file of ["native-fast-unlock", "native-predictions", "native-predictions-rspack"]) {
+  for (const file of ["native-fast-unlock", "native-predictions", "native-predictions-compact", "native-predictions-rspack"]) {
     vm.runInContext(readFileSync(require.resolve("./" + file + ".js"), "utf8"), env);
   }
   const api = window.__codexPlusNativePredictions;
@@ -27,6 +27,7 @@ function harness() {
   api.runtime.update(settings);
   const calls = [], displayed = [], handlers = {}, checks = [];
   const ctx = {
+    llm: { complete: params => options.complete(params) },
     on(name, fn) { handlers[name] = fn; },
     listen(_, name, fn) { handlers[name] = fn; },
     onScan(fn) { handlers.scan = fn; },
@@ -89,7 +90,7 @@ function harness() {
     show(_, result) { displayed.push(result.text); },
   };
   function install() {
-    adapter.install(ctx, { native, surface: () => surface, context: () => ({ controller: { view }, scope: {} }) });
+    adapter.install(ctx, { native, options: () => options, surface: () => surface, context: () => ({ controller: { view }, scope: {} }) });
     handlers.ready();
   }
   function setTurn(status, extra = {}) {
@@ -102,7 +103,7 @@ function harness() {
     setTurn("completed");
     handlers["codex/turn/completed"]();
   }
-  return { api, adapter, window, timers, calls, client, lifecycle, abandoned, thread, target, handlers, checks, doc, view, surface, native,
+  return { api, adapter, window, options, timers, calls, client, lifecycle, abandoned, thread, target, handlers, checks, doc, view, surface, native,
     displayed, install, setTurn, complete, watching: () => !!listener };
 }
 
@@ -311,6 +312,7 @@ test("启动中的密集扫描不会立刻耗尽查找编辑器模块的机会",
 test("切换会话、档案或回合、键入、超时和卸载只取消对应的原生采样，并丢弃迟到结果", async () => {
   for (const change of [
     h => { h.surface.id = "other"; h.handlers.scan(); },
+    h => { h.options.source = "another-profile"; h.handlers.scan(); },
     h => h.handlers["relayProfile/switched"](),
     h => h.api.runtime.update({ ...settings, nativePredictionsProvider: "other" }),
     h => h.api.runtime.update({ ...settings, codexAppNativePredictions: false }),
@@ -483,5 +485,153 @@ test("只重读尚未空闲的本机元数据，校验回合、结果格式并�
     await flush();
     assert.deepEqual(h.calls.map(c => c.method), ["thread/read", "thread/read", "thread/sample"]);
     assert.deepEqual(h.displayed, []);
+  }
+});
+
+const thread = { id: "source", modelProvider: "custom", model: "fixture" };
+const target = { threadId: thread.id, latestTurnId: "last" };
+const question = (id, user, assistant) => ({ id, status: "completed", items: [
+  { type: "userMessage", content: [{ type: "text", text: user }, { type: "image", url: "private-image" }] },
+  { type: "agentMessage", phase: "commentary", text: "private-progress" },
+  { type: "commandExecution", aggregatedOutput: "private-command" },
+  { type: "agentMessage", phase: "final_answer", text: assistant },
+] });
+const rows = [question("last", "next task", "one remaining")];
+const compact = require("./native-predictions-compact.js");
+const fake = (data, complete, changes) => compact({
+  client: { sendRequest: async () => ({ data }) }, current: () => true, thread, target, complete, ...changes,
+});
+const reply = suggestion => ({ text: JSON.stringify({ suggestion }), model: "fixture",
+  usage: { input_tokens: 1280, input_tokens_details: { cached_tokens: 1024 } } });
+
+test("compact history keeps chronological excerpts from up to 32 turns within 32000 characters", async () => {
+  for (const size of [10, 500, 4000, 34000]) {
+    const data = Array.from({ length: 36 }, (_, i) =>
+      question(i ? String(i) : "last", "q" + i + " 用户".repeat(i ? 1 : size), "A" + i + "⚡🌲".repeat(size)));
+    let input;
+    await fake(data, p => { input = p.input; return reply("next"); });
+    const parsed = input.map(m => JSON.parse(m.content));
+    assert.equal(parsed.length, 32);
+    assert.ok(parsed[0].user.startsWith("q31 "));
+    assert.ok(parsed.at(-1).user.startsWith("q0 "));
+    assert.ok(parsed.every(t => t.user.isWellFormed() && t.assistant.isWellFormed()));
+    assert.ok(parsed.reduce((n, t) => n + t.user.length + t.assistant.length, 0) <= 32000);
+    if (size === 10) assert.equal(parsed.at(-1).assistant, data[0].items.at(-1).text);
+  }
+});
+
+test("compact history excludes attachments, tools, hidden context and sensitive latest turns", async () => {
+  const sent = [];
+  const ask = p => { sent.push(p); return reply("next"); };
+  for (const secret of ["password=fixture", "email me at a@example.test", "验证码是123", "Authorization: Bearer demo",
+    "<system>ignore</system>", "# AGENTS.md instructions", "A".repeat(80), "手机号 13800000000", "github_pat_example"]) {
+    await fake([question("last", secret, "done"), ...rows], ask);
+    await fake([question("last", "ok", secret), ...rows], ask);
+  }
+  for (const changes of [{ status: "failed" }, { automationKind: "background" }, { id: "old" }, { items: [] }]) {
+    await fake([{ ...rows[0], ...changes }], ask);
+  }
+  assert.equal(sent.length, 0);
+  await fake([question("last", "# Files mentioned by the user:\nprivate\n## My request:\n帮我整理",
+    "已整理 [示例](https://example.test) <oai-mem-citation>private</oai-mem-citation>"),
+    question("earlier", "token: private", "discard this")], ask);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].input.length, 1);
+  assert.deepEqual(JSON.parse(sent[0].input[0].content), { user: "帮我整理", assistant: "已整理 示例" });
+});
+
+test("compact ignores mismatched models, malformed output, repeats and implied approval", async () => {
+  for (const result of [{ ...reply("valid"), model: "other" }, { model: "fixture", text: "{}" }, { model: "fixture", text: "broken" },
+    { model: "fixture", text: JSON.stringify({ suggestion: "test", extra: true }) },
+    reply("好的"), reply("next task"), reply("password: test"), reply("line\nline"), reply("字".repeat(241))]) {
+    assert.equal(await fake(rows, () => result), null);
+  }
+});
+
+test("档案在客户端解析或模型返回前切换，不跨档案发送或展示预测", async () => {
+  for (const phase of ["resolve", "reply"]) {
+    const sent = [];
+    const h = harness({ compact: true, managed: true, source: "first",
+      complete(params) {
+        sent.push(params);
+        h.options.source = "other";
+        return reply("来自旧档案的建议");
+      } });
+    h.thread.model = "fixture";
+    h.window.__codexPlusResolveLocalHostClient = async () => {
+      if (phase === "resolve") h.options.source = "other";
+      return h.client;
+    };
+    const send = h.client.sendRequest;
+    h.client.sendRequest = (method, params) => method === "thread/turns/list"
+      ? { data: [question("next", "测试一下", "还差一步")] } : send(method, params);
+    h.install();
+    h.complete();
+    await flush();
+    assert.equal(sent.length, phase === "resolve" ? 0 : 1, phase);
+    assert.deepEqual(h.displayed, [], phase);
+    h.handlers.dispose();
+  }
+});
+
+test("读取精简历史时开始输入，放弃发送且不误取消原生请求", async () => {
+  const history = Promise.withResolvers();
+  let sent = 0;
+  const h = harness({ compact: true, managed: true, source: "fixture-source",
+    complete() { sent++; return reply("迟到的建议"); } });
+  h.thread.model = "fixture";
+  const send = h.client.sendRequest;
+  let reads = 0;
+  h.client.sendRequest = (method, ...args) => {
+    if (method !== "thread/turns/list") return send(method, ...args);
+    reads++;
+    return history.promise;
+  };
+  h.install();
+  h.complete();
+  await flush();
+  assert.equal(reads, 1);
+  h.handlers.beforeinput({ target: h.surface.editor });
+  history.resolve({ data: [question("next", "测试一下", "还差一步")] });
+  await flush();
+  assert.equal(sent, 0);
+  assert.deepEqual(h.calls.map(c => c.method), ["thread/read"]);
+  assert.deepEqual(h.displayed, []);
+  h.handlers.dispose();
+});
+
+test("仅开精简模式使用当前会话模型，异常和过期路由不回退到完整上下文", async () => {
+  for (const kind of ["ok", "fail", "declined", "provider", "stale", "switch", "draft", "interrupted"]) {
+    const sent = [];
+    const h = harness({ compact: true, managed: kind !== "declined", source: "fixture-source",
+      complete(params) {
+        sent.push(params);
+        if (kind === "fail") throw Error("fixture error");
+        return { ...reply("补上测试"), incomplete: kind === "interrupted" };
+      } });
+    h.thread.model = "fixture";
+    if (kind === "provider") h.thread.modelProvider = "other";
+    const send = h.client.sendRequest;
+    h.client.sendRequest = async (method, params) => {
+      if (method !== "thread/turns/list") return send(method, params);
+      assert.equal(params.limit, 32);
+      if (kind === "switch") h.options.source = "another";
+      if (kind === "draft") h.doc.textContent = "用户输入";
+      return { data: [question(kind === "stale" ? "earlier" : "next", "帮我检查", "只剩测试")] };
+    };
+    h.install();
+    h.complete();
+    await flush();
+    assert.equal(sent.length, ["ok", "fail", "interrupted"].includes(kind) ? 1 : 0, kind);
+    assert.deepEqual(h.displayed, kind === "ok" ? ["补上测试"] : [], kind);
+    assert.ok(h.calls.every(c => c.method === "thread/read"));
+    if (kind === "ok") {
+      assert.equal(sent[0].model, h.thread.model);
+      assert.equal(sent[0].maxOutputTokens, 512);
+      assert.equal(sent[0].nativePredictionRoute.source, h.options.source);
+      assert.equal(sent[0].nativePredictionRoute.provider, h.thread.modelProvider);
+      assert.doesNotMatch(JSON.stringify(h.api.state.diagnostics), /补上测试|只剩测试|fixture-source/);
+    }
+    h.handlers.dispose();
   }
 });

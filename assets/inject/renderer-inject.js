@@ -4935,6 +4935,7 @@
     "使用当前供应商继续？": "使用當前供應商繼續？",
     "使用所选的 ChatGPT 账号登录。": "使用所選的 ChatGPT 帳號登入。",
     "使用更严格隔离的图片解码管线处理用户与工具图片。": "使用更嚴格隔離的圖片解碼管線處理使用者與工具圖片。",
+    "使用精简上下文预测": "使用精簡上下文預測",
     "使用系统选择器": "使用系統選擇器",
     "使用要求": "使用要求",
     "使用说明": "使用說明",
@@ -63862,7 +63863,20 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       { id: "model-whitelist-unlock", name: "模型白名单解锁" },
       { id: "native-fast-unlock", name: "原生 Fast 强制解锁" },
       { id: "native-predictions", name: "原生输入预测", apply(ctx) {
-        window.__codexPlusNativePredictionsRspack?.install(ctx, { resolveRuntime: codexRspackRuntime });
+        window.__codexPlusNativePredictionsRspack?.install(ctx, {
+          resolveRuntime: codexRspackRuntime,
+          options() {
+            const s = codexPlusBackendSettings;
+            const profile = s.activeRelayProfilePublic;
+            return {
+              source: s.modelCatalogSourceIdentity,
+              compact: s.codexAppPredictionCompact === true,
+              managed: s.relayProfilesEnabled === true && profile?.aggregate === false &&
+                ["pureApi", "mixedApi"].includes(profile.relayMode) && profile.protocol === "responses" &&
+                s.activeRelayCodexProvider === s.nativePredictionsProvider,
+            };
+          },
+        });
       } },
       { id: "reported-usage-compaction", name: "按上报用量判断压缩（实验）" },
       { id: "reasoning-collapse", name: "第三方模型回答完自动折叠过程" },
