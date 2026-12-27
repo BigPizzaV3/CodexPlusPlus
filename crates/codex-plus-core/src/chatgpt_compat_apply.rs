@@ -180,7 +180,15 @@ fn recorded_token<'a>(stash: &'a FileStash, field: &str) -> Option<&'a str> {
 fn legacy_token_matches(stash: &FileStash, current: &Value) -> bool {
     ["id_token", "access_token"].iter().any(|field| {
         recorded_token(stash, field)
-            .is_some_and(|token| !token.is_empty() && current["tokens"][*field].as_str() == Some(token))
+            .is_some_and(|recorded| {
+                !recorded.is_empty()
+                    && crate::official_login::jwt_account_id(recorded).as_deref() == Some(ACCOUNT_ID)
+                    && current["tokens"][*field]
+                        .as_str()
+                        .is_some_and(|live| {
+                            crate::official_login::jwt_account_id(live).as_deref() == Some(ACCOUNT_ID)
+                        })
+            })
     })
 }
 
@@ -1131,6 +1139,34 @@ mod tests {
             std::fs::read_to_string(original.path().join("auth.json")).unwrap(),
             SAVED_AUTH
         );
+    }
+
+    #[test]
+    fn legacy_stashes_accept_a_rotated_local_token() {
+        let _state = StateGuard::new();
+        let original = home();
+        enable_files(original.path());
+        for name in [CONFIG_STASH, AUTH_STASH] {
+            let legacy = restore::load_stash::<FileStash>(&stash_path(name)).unwrap();
+            restore::save_stash(&stash_path(name), &legacy).unwrap();
+        }
+
+        let auth_path = original.path().join("auth.json");
+        let mut current: Value =
+            serde_json::from_str(&std::fs::read_to_string(&auth_path).unwrap()).unwrap();
+        let tokens = current["tokens"].as_object_mut().unwrap();
+        // Codex 的本地刷新可能同时轮换 token 并省略 account_id。JWT 中的本地账号 id
+        // 仍然足以确认这份旧存档属于当前 CODEX_HOME。
+        tokens.remove("account_id");
+        for field in ["id_token", "access_token"] {
+            let token = tokens[field].as_str().unwrap();
+            tokens.insert(field.to_string(), Value::String(format!("{token}.rotated")));
+        }
+        std::fs::write(&auth_path, current.to_string()).unwrap();
+
+        release(original.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(auth_path).unwrap(), SAVED_AUTH);
+        assert!(!written());
     }
 
     #[test]
