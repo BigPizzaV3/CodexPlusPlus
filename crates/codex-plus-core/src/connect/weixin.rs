@@ -158,9 +158,20 @@ impl WeixinClient {
         context_token: &str,
         permit: &super::outbound::OutboundPermit,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(!context_token.trim().is_empty(), "微信附件发送缺少 context_token");
-        let item = self.upload_media(to_user_id, MediaSource::Model(path.to_owned(), kind), permit).await?;
-        self.send_uploaded(to_user_id, &item, context_token, permit).await?.check_status()
+        anyhow::ensure!(
+            !context_token.trim().is_empty(),
+            "微信附件发送缺少 context_token"
+        );
+        let item = self
+            .upload_media(
+                to_user_id,
+                MediaSource::Model(path.to_owned(), kind),
+                permit,
+            )
+            .await?;
+        self.send_uploaded(to_user_id, &item, context_token, permit)
+            .await?
+            .check_status()
     }
 
     pub(super) async fn upload_media(
@@ -225,18 +236,27 @@ impl WeixinClient {
         permit: &super::outbound::OutboundPermit,
     ) -> anyhow::Result<media::MediaApiResponse> {
         permit.check_peer(to_user_id)?;
-        anyhow::ensure!(!context_token.trim().is_empty(), "微信附件发送缺少 context_token");
-        permit.guard(async {
-            self.post_media_api("ilink/bot/sendmessage", &json!({
-                "msg": {
-                    "from_user_id": "", "to_user_id": to_user_id,
-                    "client_id": Uuid::new_v4().to_string(),
-                    "message_type": 2, "message_state": 2,
-                    "item_list": [item], "context_token": context_token
-                },
-                "base_info": { "channel_version": CHANNEL_VERSION }
-            })).await
-        }).await
+        anyhow::ensure!(
+            !context_token.trim().is_empty(),
+            "微信附件发送缺少 context_token"
+        );
+        permit
+            .guard(async {
+                self.post_media_api(
+                    "ilink/bot/sendmessage",
+                    &json!({
+                        "msg": {
+                            "from_user_id": "", "to_user_id": to_user_id,
+                            "client_id": Uuid::new_v4().to_string(),
+                            "message_type": 2, "message_state": 2,
+                            "item_list": [item], "context_token": context_token
+                        },
+                        "base_info": { "channel_version": CHANNEL_VERSION }
+                    }),
+                )
+                .await
+            })
+            .await
     }
 
     async fn post_media_api(
@@ -402,7 +422,8 @@ impl WeixinClient {
         mut text: &str,
         context_token: &str,
     ) -> anyhow::Result<()> {
-        self.send_remaining(to_user_id, &mut text, context_token).await
+        self.send_remaining(to_user_id, &mut text, context_token)
+            .await
     }
 
     /// 只在网关确认成功后推进，失败时调用方可直接保存尚未送达的后缀。
@@ -416,7 +437,13 @@ impl WeixinClient {
             bail!("微信回复缺少 context_token");
         }
         for chunk in chunk_text(text, MAX_REPLY_CHARS) {
-            self.send_text(to_user_id, &chunk, context_token, &Uuid::new_v4().to_string()).await?;
+            self.send_text(
+                to_user_id,
+                &chunk,
+                context_token,
+                &Uuid::new_v4().to_string(),
+            )
+            .await?;
             *text = &text[chunk.len()..];
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -442,8 +469,8 @@ impl WeixinClient {
                 "获取微信输入状态配置",
             )
             .await?;
-        let result: WeixinTypingConfigResponse = serde_json::from_slice(&response)
-            .context("微信输入状态配置响应格式无效")?;
+        let result: WeixinTypingConfigResponse =
+            serde_json::from_slice(&response).context("微信输入状态配置响应格式无效")?;
         if result.ret != 0 || result.errcode != 0 {
             bail!(
                 "获取微信输入状态配置被拒绝：ret={} errcode={} {}",
@@ -466,8 +493,7 @@ impl WeixinClient {
         to_user_id: &str,
         typing_ticket: &str,
     ) -> anyhow::Result<()> {
-        self.send_typing_status(to_user_id, typing_ticket, 2)
-            .await
+        self.send_typing_status(to_user_id, typing_ticket, 2).await
     }
 
     async fn send_typing_status(

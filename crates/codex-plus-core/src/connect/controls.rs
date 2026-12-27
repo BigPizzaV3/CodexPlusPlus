@@ -512,7 +512,12 @@ impl SessionOptions {
     }
 
     pub(super) fn model_line(settings: &Value) -> String {
-        let value = |key: &str| settings[key].as_str().filter(|s| !s.is_empty()).unwrap_or("默认");
+        let value = |key: &str| {
+            settings[key]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("默认")
+        };
         format!("模型：{}\n推理强度：{}", value("model"), value("effort"))
     }
 
@@ -521,8 +526,16 @@ impl SessionOptions {
     }
 
     pub(super) fn display_model(&self) -> String {
-        let model = if self.model.is_empty() { "默认" } else { &self.model };
-        let effort = if self.reasoning_effort.is_empty() { "默认" } else { &self.reasoning_effort };
+        let model = if self.model.is_empty() {
+            "默认"
+        } else {
+            &self.model
+        };
+        let effort = if self.reasoning_effort.is_empty() {
+            "默认"
+        } else {
+            &self.reasoning_effort
+        };
         format!("模型：{model}\n推理强度：{effort}")
     }
 
@@ -737,7 +750,9 @@ pub(super) fn validate_effort(catalog: &Value, options: &SessionOptions) -> anyh
     if !options.model.is_empty() {
         if let Some(levels) = supported_efforts(catalog, &options.model) {
             if !options.reasoning_effort.is_empty()
-                && !levels.iter().any(|level| level == &options.reasoning_effort)
+                && !levels
+                    .iter()
+                    .any(|level| level == &options.reasoning_effort)
             {
                 if levels.is_empty() {
                     bail!("当前模型不支持该推理强度");
@@ -776,19 +791,41 @@ mod tests {
 
     #[test]
     fn effort_only_preserves_a_native_model_but_cannot_select_an_unknown_model() {
-        let catalog = json!({"models":[], "modelMetadata":{"native":{"supportedReasoningEfforts":["low"]}}});
+        let catalog =
+            json!({"models":[], "modelMetadata":{"native":{"supportedReasoningEfforts":["low"]}}});
         let current = json!({"model":"native"});
         let change = json!({"effort":"low"});
-        let resolved = checked_model_change(&catalog, &current, &change).unwrap().options;
+        let resolved = checked_model_change(&catalog, &current, &change)
+            .unwrap()
+            .options;
         assert_eq!(resolved.model, "native");
-        let err = checked_model_change(&catalog, &current, &json!({"effort":"high"})).unwrap_err().to_string();
+        let err = checked_model_change(&catalog, &current, &json!({"effort":"high"}))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("low"), "不支持的档位应提示可用档位：{err}");
         assert!(checked_model_change(&catalog, &current, &json!({"model":"unknown"})).is_err());
-        let overrides = SessionOptions { reasoning_effort: "low".into(), ..Default::default() };
-        assert_eq!(overrides.resolve_for_turn(&resolved, &catalog), (resolved, false));
+        let overrides = SessionOptions {
+            reasoning_effort: "low".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            overrides.resolve_for_turn(&resolved, &catalog),
+            (resolved, false)
+        );
         let args = json!({"reasoningEffort":"low"});
-        assert_eq!(updated_options(&catalog, &SessionOptions { model: "native".into(), ..Default::default() },
-            &SessionOptions::default(), args.as_object().unwrap()).unwrap(), overrides);
+        assert_eq!(
+            updated_options(
+                &catalog,
+                &SessionOptions {
+                    model: "native".into(),
+                    ..Default::default()
+                },
+                &SessionOptions::default(),
+                args.as_object().unwrap()
+            )
+            .unwrap(),
+            overrides
+        );
     }
 
     #[test]
@@ -796,11 +833,23 @@ mod tests {
         let cmd = model_command("模型切换到6.3astra，持续 档位（最高档）").unwrap();
         assert!(!cmd.slash);
         let mut catalog = json!({"models":["cpx-a/gpt-6.3-astra"]});
-        assert_eq!(model_change(cmd.key, cmd.arg, &catalog).unwrap(), json!({"model":"cpx-a/gpt-6.3-astra","effort":"persistent"}));
-        catalog["models"].as_array_mut().unwrap().push(json!("cpx-b/gpt-6.3-astra"));
+        assert_eq!(
+            model_change(cmd.key, cmd.arg, &catalog).unwrap(),
+            json!({"model":"cpx-a/gpt-6.3-astra","effort":"persistent"})
+        );
+        catalog["models"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("cpx-b/gpt-6.3-astra"));
         assert!(model_change(cmd.key, cmd.arg, &catalog).is_err());
-        assert_eq!(model_change("model", "5mini", &json!({"models":["a/gpt-5-mini"]})).unwrap()["model"], "a/gpt-5-mini");
-        assert_eq!(model_change("effort", "高", &catalog).unwrap(), json!({"effort":"high"}));
+        assert_eq!(
+            model_change("model", "5mini", &json!({"models":["a/gpt-5-mini"]})).unwrap()["model"],
+            "a/gpt-5-mini"
+        );
+        assert_eq!(
+            model_change("effort", "高", &catalog).unwrap(),
+            json!({"effort":"high"})
+        );
         assert!(model_command("解释一下模型切换到6.3astra").is_none());
     }
 
@@ -815,46 +864,100 @@ mod tests {
             "把模型切换到 nonexistent-model",
             "把推理强度调到高之后还是慢",
         ] {
-            let resolved = model_command(sentence).and_then(|cmd| resolve_model_command(cmd, &catalog));
+            let resolved =
+                model_command(sentence).and_then(|cmd| resolve_model_command(cmd, &catalog));
             assert!(resolved.is_none(), "应放行普通消息：{sentence}");
         }
         // 单行完整设置应被拦截并正确解析
-        let ok = model_command("把模型切换到 gpt-5，高。").and_then(|cmd| resolve_model_command(cmd, &catalog)).unwrap().unwrap();
+        let ok = model_command("把模型切换到 gpt-5，高。")
+            .and_then(|cmd| resolve_model_command(cmd, &catalog))
+            .unwrap()
+            .unwrap();
         assert_eq!(ok, json!({"model": "cpx-a/gpt-5", "effort": "high"}));
         // 斜杠命令忽略 ASCII 大小写，且非法参数仍明确报错
-        for slash in ["/Model gpt-5", "／MODEL gpt-5", "/Effort high", "／EFFORT 高"] {
+        for slash in [
+            "/Model gpt-5",
+            "／MODEL gpt-5",
+            "/Effort high",
+            "／EFFORT 高",
+        ] {
             let cmd = model_command(slash).unwrap();
             assert!(cmd.slash, "{slash}");
-            assert!(resolve_model_command(cmd, &catalog).unwrap().is_ok(), "{slash}");
+            assert!(
+                resolve_model_command(cmd, &catalog).unwrap().is_ok(),
+                "{slash}"
+            );
         }
-        for bad_slash in ["/Model", "/Effort", "/Model unknown", "/Model gpt-5 bogus", "/Effort bogus"] {
+        for bad_slash in [
+            "/Model",
+            "/Effort",
+            "/Model unknown",
+            "/Model gpt-5 bogus",
+            "/Effort bogus",
+        ] {
             let cmd = model_command(bad_slash).unwrap();
             assert!(cmd.slash, "{bad_slash}");
-            assert!(resolve_model_command(cmd, &catalog).unwrap().is_err(), "{bad_slash}");
+            assert!(
+                resolve_model_command(cmd, &catalog).unwrap().is_err(),
+                "{bad_slash}"
+            );
         }
     }
 
     #[test]
     fn model_change_matches_by_priority_layers_without_guessing_provider() {
         // 1. 精确完整名（含空格与档位词）
-        let spaced = json!({"models":["provider/My Model high", "provider/My Model", "OpenAI GPT 5"]});
-        assert_eq!(model_change("model", "provider/My Model high", &spaced).unwrap(), json!({"model": "provider/My Model high"}));
+        let spaced =
+            json!({"models":["provider/My Model high", "provider/My Model", "OpenAI GPT 5"]});
+        assert_eq!(
+            model_change("model", "provider/My Model high", &spaced).unwrap(),
+            json!({"model": "provider/My Model high"})
+        );
         // 2. 忽略大小写匹配完整名（支持空格与末尾档位剥离）
-        assert_eq!(model_change("model", "openai gpt 5", &spaced).unwrap(), json!({"model": "OpenAI GPT 5"}));
-        assert_eq!(model_change("model", "openai gpt 5 high", &spaced).unwrap(), json!({"model": "OpenAI GPT 5", "effort": "high"}));
+        assert_eq!(
+            model_change("model", "openai gpt 5", &spaced).unwrap(),
+            json!({"model": "OpenAI GPT 5"})
+        );
+        assert_eq!(
+            model_change("model", "openai gpt 5 high", &spaced).unwrap(),
+            json!({"model": "OpenAI GPT 5", "effort": "high"})
+        );
         // 3. 去掉供应商保留 [..] 后缀
         let suffixed = json!({"models":["cpx-a/gpt-5[1M]", "cpx-b/gpt-5[256k]"]});
-        assert_eq!(model_change("model", "gpt-5[1M]", &suffixed).unwrap(), json!({"model": "cpx-a/gpt-5[1M]"}));
+        assert_eq!(
+            model_change("model", "gpt-5[1M]", &suffixed).unwrap(),
+            json!({"model": "cpx-a/gpt-5[1M]"})
+        );
         let dup_suffix = json!({"models":["cpx-a/gpt-5[1M]", "cpx-b/gpt-5[1M]"]});
-        assert!(model_change("model", "gpt-5[1M]", &dup_suffix).is_err(), "同后缀多供应商不猜");
+        assert!(
+            model_change("model", "gpt-5[1M]", &dup_suffix).is_err(),
+            "同后缀多供应商不猜"
+        );
         // 4. 保留供应商去掉 [..] 后缀
-        assert_eq!(model_change("model", "cpx-a/gpt-5", &dup_suffix).unwrap(), json!({"model": "cpx-a/gpt-5[1M]"}));
+        assert_eq!(
+            model_change("model", "cpx-a/gpt-5", &dup_suffix).unwrap(),
+            json!({"model": "cpx-a/gpt-5[1M]"})
+        );
         let same_provider_multi = json!({"models":["cpx-a/gpt-5[1M]", "cpx-a/gpt-5[256k]"]});
-        assert!(model_change("model", "cpx-a/gpt-5", &same_provider_multi).is_err(), "同供应商多窗口应提示选择");
+        assert!(
+            model_change("model", "cpx-a/gpt-5", &same_provider_multi).is_err(),
+            "同供应商多窗口应提示选择"
+        );
         // 5. 裸名与 gpt- 简写（多供应商时提示选择，唯一时命中）
         assert!(model_change("model", "gpt-5", &dup_suffix).is_err());
-        assert_eq!(model_change("model", "5[1M]", &json!({"models":["cpx-a/gpt-5"]})).is_err(), true);
-        assert_eq!(model_change("model", "5mini", &json!({"models":["cpx-a/gpt-5-mini[1M]"]})).unwrap(), json!({"model": "cpx-a/gpt-5-mini[1M]"}));
+        assert_eq!(
+            model_change("model", "5[1M]", &json!({"models":["cpx-a/gpt-5"]})).is_err(),
+            true
+        );
+        assert_eq!(
+            model_change(
+                "model",
+                "5mini",
+                &json!({"models":["cpx-a/gpt-5-mini[1M]"]})
+            )
+            .unwrap(),
+            json!({"model": "cpx-a/gpt-5-mini[1M]"})
+        );
     }
 
     #[test]
@@ -869,24 +972,41 @@ mod tests {
         });
         let current = json!({"model": "m-astra", "effort": "persistent"});
         // 只换模型且旧档位不被支持：回退到新模型默认档位
-        let checked = checked_model_change(&catalog, &current, &json!({"model": "m-basic"})).unwrap();
+        let checked =
+            checked_model_change(&catalog, &current, &json!({"model": "m-basic"})).unwrap();
         assert_eq!(checked.options.model, "m-basic");
         assert_eq!(checked.options.reasoning_effort, "medium");
-        assert_eq!(checked.change, json!({"model": "m-basic", "effort": "medium"}));
+        assert_eq!(
+            checked.change,
+            json!({"model": "m-basic", "effort": "medium"})
+        );
         assert_eq!(checked.reset_effort_from.as_deref(), Some("persistent"));
-        let reply = checked.options.model_reply_with_note("直连", checked.reset_effort_from.as_deref());
-        assert!(reply.contains("persistent") && reply.contains("medium"), "{reply}");
+        let reply = checked
+            .options
+            .model_reply_with_note("直连", checked.reset_effort_from.as_deref());
+        assert!(
+            reply.contains("persistent") && reply.contains("medium"),
+            "{reply}"
+        );
 
         // 新模型未声明默认档位时回退为 null / 默认
-        let checked = checked_model_change(&catalog, &current, &json!({"model": "m-no-default"})).unwrap();
+        let checked =
+            checked_model_change(&catalog, &current, &json!({"model": "m-no-default"})).unwrap();
         assert_eq!(checked.options.reasoning_effort, "");
-        assert_eq!(checked.change, json!({"model": "m-no-default", "effort": null}));
+        assert_eq!(
+            checked.change,
+            json!({"model": "m-no-default", "effort": null})
+        );
         assert_eq!(checked.reset_effort_from.as_deref(), Some("persistent"));
 
         // 明确指定不支持的档位：报错并提示可用档位
-        let err = checked_model_change(&catalog, &current, &json!({"model": "m-basic", "effort": "persistent"}))
-            .unwrap_err()
-            .to_string();
+        let err = checked_model_change(
+            &catalog,
+            &current,
+            &json!({"model": "m-basic", "effort": "persistent"}),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("low / medium / high"), "{err}");
     }
 

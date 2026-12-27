@@ -147,7 +147,9 @@ fn resolve_startup_executable(configured: &str) -> String {
             let settings = crate::settings::SettingsStore::default().load().ok();
             let app_dir = crate::app_paths::resolve_codex_app_dir_with_saved(
                 None,
-                settings.as_ref().map(|settings| settings.codex_app_path.as_str()),
+                settings
+                    .as_ref()
+                    .map(|settings| settings.codex_app_path.as_str()),
             );
             return macos_startup_executable(app_dir.as_deref());
         }
@@ -560,7 +562,9 @@ impl CodexAppServer {
                 calls.turn = extract_turn_id(&result);
                 turn_id = calls.turn.clone().unwrap_or_default();
                 if !turn_id.is_empty()
-                    && let Some(on_started) = reply_channel.as_mut().and_then(|channel| channel.on_started.as_mut())
+                    && let Some(on_started) = reply_channel
+                        .as_mut()
+                        .and_then(|channel| channel.on_started.as_mut())
                 {
                     on_started(&turn_id)?;
                 }
@@ -1489,31 +1493,61 @@ mod tests {
                 match message["method"].as_str() {
                     Some("project/read") if mode == "cwd-new" => {
                         assert_eq!(params["projectId"], "project-1");
-                        emit(json!({"id":id,"result":{"project":{"id":"project-1","roots":[{"path":selected}]}}}));
+                        emit(
+                            json!({"id":id,"result":{"project":{"id":"project-1","roots":[{"path":selected}]}}}),
+                        );
                         continue;
                     }
                     Some("thread/read") => {
                         assert_eq!(params, &json!({"threadId":"original","includeTurns":false}));
-                        let thread = if mode == "cwd-mismatch" { "other" } else { "original" };
-                        let cwd = if mode == "cwd-restored" { fallback } else { selected };
+                        let thread = if mode == "cwd-mismatch" {
+                            "other"
+                        } else {
+                            "original"
+                        };
+                        let cwd = if mode == "cwd-restored" {
+                            fallback
+                        } else {
+                            selected
+                        };
                         emit(json!({"id":id,"result":{"thread":{"id":thread,"cwd":cwd}}}));
                         continue;
                     }
-                    Some("config/read" | "permissionProfile/list" | "thread/start" | "thread/resume" | "turn/start") => {
+                    Some(
+                        "config/read"
+                        | "permissionProfile/list"
+                        | "thread/start"
+                        | "thread/resume"
+                        | "turn/start",
+                    ) => {
                         assert_eq!(params["cwd"], json!(selected));
                         if message["method"] == "config/read" {
                             emit(json!({"id":id,"result":{"config":{}}}));
                             continue;
                         }
-                        if message["method"] == "thread/start" || message["method"] == "thread/resume" {
-                            assert_eq!(message["method"] == "thread/start",
-                                matches!(mode.as_str(), "cwd-new" | "cwd-fallback" | "cwd-restored"));
+                        if message["method"] == "thread/start"
+                            || message["method"] == "thread/resume"
+                        {
+                            assert_eq!(
+                                message["method"] == "thread/start",
+                                matches!(
+                                    mode.as_str(),
+                                    "cwd-new" | "cwd-fallback" | "cwd-restored"
+                                )
+                            );
                             assert_eq!(params["runtimeWorkspaceRoots"], json!([selected]));
                             if matches!(mode.as_str(), "cwd-fallback" | "cwd-restored") {
                                 assert!(params.get("projectId").is_none());
                                 let tools = params["dynamicTools"].as_array().unwrap();
-                                assert_eq!(tools.iter().any(|tool| tool["name"] == "weixin_send_attachment"), mode == "cwd-restored");
-                                emit(json!({"id":id,"result":{"thread":{"id":"original"},"sandbox":{"type":"readOnly"}}}));
+                                assert_eq!(
+                                    tools
+                                        .iter()
+                                        .any(|tool| tool["name"] == "weixin_send_attachment"),
+                                    mode == "cwd-restored"
+                                );
+                                emit(
+                                    json!({"id":id,"result":{"thread":{"id":"original"},"sandbox":{"type":"readOnly"}}}),
+                                );
                                 continue;
                             }
                         }
@@ -1531,14 +1565,26 @@ mod tests {
                 Some("permissionProfile/list") => {
                     if let Some(case) = mode.strip_prefix("optional-permissions-") {
                         let error = match case {
-                            "unknown-variant" => "Invalid request: unknown variant `permissionProfile/list`, expected one of `initialize`, `thread/start`, `thread/resume`, `turn/start`",
-                            "unknown-method" => "Invalid request: unknown method `permissionProfile/list`",
-                            "unknown-method-unprefixed" => "unknown method \"permissionProfile/list\"",
+                            "unknown-variant" => {
+                                "Invalid request: unknown variant `permissionProfile/list`, expected one of `initialize`, `thread/start`, `thread/resume`, `turn/start`"
+                            }
+                            "unknown-method" => {
+                                "Invalid request: unknown method `permissionProfile/list`"
+                            }
+                            "unknown-method-unprefixed" => {
+                                "unknown method \"permissionProfile/list\""
+                            }
                             "invalid-request" => "Invalid request: missing field `cwd`",
-                            "invalid-variant" => "Invalid request: unknown variant `invalid`, expected `read-only` or `workspace-write`",
+                            "invalid-variant" => {
+                                "Invalid request: unknown variant `invalid`, expected `read-only` or `workspace-write`"
+                            }
                             "invalid-method" => "Invalid request: unknown method `another/method`",
-                            "invalid-nested-message" => "Invalid request: invalid cwd: unknown method `permissionProfile/list`",
-                            "invalid-active-writer" => "thread original already has an active writer",
+                            "invalid-nested-message" => {
+                                "Invalid request: invalid cwd: unknown method `permissionProfile/list`"
+                            }
+                            "invalid-active-writer" => {
+                                "thread original already has an active writer"
+                            }
                             _ => panic!("Unexpected permission fixture: {case}"),
                         };
                         emit(json!({"id":id,"error":{"code":-32600,"message":error}}));
@@ -1875,7 +1921,11 @@ mod tests {
             }
             let api = MockServer::start().await;
             let cdn = MockServer::start().await;
-            let count = if enabled && !mode.starts_with("missing-turn") { 1 } else { 0 };
+            let count = if enabled && !mode.starts_with("missing-turn") {
+                1
+            } else {
+                0
+            };
             Mock::given(method("POST"))
                 .and(path("/ilink/bot/getuploadurl"))
                 .respond_with(
@@ -2045,7 +2095,10 @@ mod tests {
     async fn optional_permissions_invalid_requests_are_not_downgraded() {
         let root = tempfile::tempdir().unwrap();
         for (mode, expected) in [
-            ("optional-permissions-invalid-request", "missing field `cwd`"),
+            (
+                "optional-permissions-invalid-request",
+                "missing field `cwd`",
+            ),
             (
                 "optional-permissions-invalid-variant",
                 "unknown variant `invalid`",
@@ -2077,8 +2130,11 @@ mod tests {
     #[tokio::test]
     async fn direct_turns_bind_the_project_directory_and_recover_legacy_threads() {
         use super::super::{
-            WeixinConnectConfig, outbound::OutboundPolicy, process_weixin_message,
-            session_store::ConnectSessionStore, weixin::{WeixinClient, WeixinMessage},
+            WeixinConnectConfig,
+            outbound::OutboundPolicy,
+            process_weixin_message,
+            session_store::ConnectSessionStore,
+            weixin::{WeixinClient, WeixinMessage},
         };
         use std::sync::atomic::AtomicBool;
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
@@ -2098,7 +2154,8 @@ mod tests {
         let client = WeixinClient::new(&api.uri(), "fixture", "").unwrap();
         let mut message: WeixinMessage = serde_json::from_value(json!({
             "from_user_id":"peer", "context_token":"fixture"
-        })).unwrap();
+        }))
+        .unwrap();
         let policy = OutboundPolicy::new(false, "peer", "");
         let mut connection = WeixinConnectConfig {
             account_id: format!("cwd-{}", root.path().file_name().unwrap().to_string_lossy()),
@@ -2106,7 +2163,14 @@ mod tests {
             project_id: "project-1".into(),
             ..Default::default()
         };
-        for mode in ["cwd-new", "cwd-resume", "cwd-relocated", "cwd-mismatch", "cwd-legacy", "cwd-missing"] {
+        for mode in [
+            "cwd-new",
+            "cwd-resume",
+            "cwd-relocated",
+            "cwd-mismatch",
+            "cwd-legacy",
+            "cwd-missing",
+        ] {
             message.seq += 1;
             if mode == "cwd-mismatch" {
                 // 已发布的旧记录没有工作目录。读到别的线程时保留原映射，下一次仍可重试。
@@ -2121,9 +2185,18 @@ mod tests {
             let config = server.config.clone();
             let mut server = Some(server);
             let result = process_weixin_message(
-                &client, &config, &mut server, &mut state, &message, "hello",
-                &AtomicBool::new(false), &policy, &connection, &store,
-            ).await;
+                &client,
+                &config,
+                &mut server,
+                &mut state,
+                &message,
+                "hello",
+                &AtomicBool::new(false),
+                &policy,
+                &connection,
+                &store,
+            )
+            .await;
             server.as_mut().unwrap().close().await;
             if matches!(mode, "cwd-mismatch" | "cwd-missing") {
                 let reason = result.unwrap_err().to_string();
@@ -2135,12 +2208,24 @@ mod tests {
             result.unwrap();
             let saved = store.load().unwrap();
             assert_eq!(saved.thread_ids["peer"], "original");
-            let expected = if mode == "cwd-relocated" { &destination } else { &selected };
+            let expected = if mode == "cwd-relocated" {
+                &destination
+            } else {
+                &selected
+            };
             assert_eq!(&saved.thread_work_dirs["original"], expected);
             assert!(saved.pending_direct.contains_key(&message.dedup_key()));
             super::super::direct_delivery::deliver(
-                &client, &mut state, &store, &message.dedup_key(), &AtomicBool::new(false), &policy, &mut connection,
-            ).await.unwrap();
+                &client,
+                &mut state,
+                &store,
+                &message.dedup_key(),
+                &AtomicBool::new(false),
+                &policy,
+                &mut connection,
+            )
+            .await
+            .unwrap();
             // 后续连接默认项目与显式工作目录都变了，已有线程仍应使用原目录。
             connection.project_id = "other".into();
             connection.work_dir = root.path().display().to_string();
@@ -2151,8 +2236,11 @@ mod tests {
     #[tokio::test]
     async fn direct_turn_persists_the_receipt_or_explicit_failure_before_delivery() {
         use super::super::{
-            WeixinConnectConfig, outbound::OutboundPolicy, process_weixin_message,
-            session_store::{ConnectSessionStore, DirectProgress}, weixin::{WeixinClient, WeixinMessage},
+            WeixinConnectConfig,
+            outbound::OutboundPolicy,
+            process_weixin_message,
+            session_store::{ConnectSessionStore, DirectProgress},
+            weixin::{WeixinClient, WeixinMessage},
         };
         use std::sync::atomic::AtomicBool;
 
@@ -2162,14 +2250,18 @@ mod tests {
         let client = WeixinClient::new("http://127.0.0.1:1", "fixture", "").unwrap();
         let policy = OutboundPolicy::new(false, "peer", "");
         let connection = WeixinConnectConfig {
-            account_id: format!("receipt-{}", root.path().file_name().unwrap().to_string_lossy()),
+            account_id: format!(
+                "receipt-{}",
+                root.path().file_name().unwrap().to_string_lossy()
+            ),
             allow_from: "peer".into(),
             ..Default::default()
         };
         for mode in ["cwd-turn-rejected", "cwd-turn-disconnected"] {
             let message: WeixinMessage = serde_json::from_value(json!({
                 "from_user_id":"peer", "context_token":"fixture", "client_id":mode,
-            })).unwrap();
+            }))
+            .unwrap();
             let store = ConnectSessionStore::new(root.path().join(mode));
             let mut state = store.load().unwrap();
             state.bind_thread("peer", "original", &selected);
@@ -2178,9 +2270,19 @@ mod tests {
             let config = server.config.clone();
             let mut server = Some(server);
             let error = process_weixin_message(
-                &client, &config, &mut server, &mut state, &message, "hello",
-                &AtomicBool::new(false), &policy, &connection, &store,
-            ).await.unwrap_err();
+                &client,
+                &config,
+                &mut server,
+                &mut state,
+                &message,
+                "hello",
+                &AtomicBool::new(false),
+                &policy,
+                &connection,
+                &store,
+            )
+            .await
+            .unwrap_err();
             server.as_mut().unwrap().close().await;
             let saved = store.load().unwrap();
             let key = message.dedup_key();
@@ -2188,10 +2290,14 @@ mod tests {
             let progress = &saved.pending_direct[&key].progress;
             if mode == "cwd-turn-rejected" {
                 assert!(error.is::<TurnFailed>());
-                assert!(matches!(progress, DirectProgress::Reply { remaining, .. } if remaining.contains("fixture rejected")));
+                assert!(
+                    matches!(progress, DirectProgress::Reply { remaining, .. } if remaining.contains("fixture rejected"))
+                );
             } else {
-                assert!(matches!(progress, DirectProgress::Dispatched { thread_id, turn_id: Some(id), .. }
-                    if thread_id == "original" && id == "t1"));
+                assert!(
+                    matches!(progress, DirectProgress::Dispatched { thread_id, turn_id: Some(id), .. }
+                    if thread_id == "original" && id == "t1")
+                );
             }
         }
     }
@@ -2199,8 +2305,11 @@ mod tests {
     #[tokio::test]
     async fn temporary_direct_thread_returns_to_restored_workspace_with_attachment_tools() {
         use super::super::{
-            WeixinConnectConfig, connection_work_dir, outbound::OutboundPolicy, process_weixin_message,
-            session_store::ConnectSessionStore, weixin::{WeixinClient, WeixinMessage},
+            WeixinConnectConfig, connection_work_dir,
+            outbound::OutboundPolicy,
+            process_weixin_message,
+            session_store::ConnectSessionStore,
+            weixin::{WeixinClient, WeixinMessage},
         };
         use std::sync::atomic::AtomicBool;
 
@@ -2209,7 +2318,10 @@ mod tests {
         let store = ConnectSessionStore::new(root.path().join("state.json"));
         let client = WeixinClient::new("http://127.0.0.1:1", "fixture", "").unwrap();
         let mut connection = WeixinConnectConfig {
-            account_id: format!("restore-{}", root.path().file_name().unwrap().to_string_lossy()),
+            account_id: format!(
+                "restore-{}",
+                root.path().file_name().unwrap().to_string_lossy()
+            ),
             allow_from: "peer".into(),
             work_dir: selected.display().to_string(),
             ..Default::default()
@@ -2223,17 +2335,29 @@ mod tests {
             }
             let message: WeixinMessage = serde_json::from_value(json!({
                 "from_user_id":"peer", "context_token":"fixture", "client_id":mode,
-            })).unwrap();
+            }))
+            .unwrap();
             let mut state = store.load().unwrap();
             let mut server = fixture_server(root.path(), mode);
             server.initialize().await.unwrap();
             let mut config = server.config.clone();
-            config.work_dir = connection_work_dir(&connection, &crate::paths::default_app_state_dir()).unwrap();
+            config.work_dir =
+                connection_work_dir(&connection, &crate::paths::default_app_state_dir()).unwrap();
             let mut server = Some(server);
             process_weixin_message(
-                &client, &config, &mut server, &mut state, &message, "hello",
-                &AtomicBool::new(false), &policy, &connection, &store,
-            ).await.unwrap();
+                &client,
+                &config,
+                &mut server,
+                &mut state,
+                &message,
+                "hello",
+                &AtomicBool::new(false),
+                &policy,
+                &connection,
+                &store,
+            )
+            .await
+            .unwrap();
             server.as_mut().unwrap().close().await;
             let saved = store.load().unwrap();
             if mode == "cwd-fallback" {
@@ -2300,8 +2424,14 @@ mod tests {
         server.as_mut().unwrap().close().await;
 
         let error = result.unwrap_err();
-        assert!(error.to_string().contains("读取所选工作项目失败"), "{error:#}");
-        assert_eq!(error.root_cause().to_string(), "Codex app-server 不支持 project/read");
+        assert!(
+            error.to_string().contains("读取所选工作项目失败"),
+            "{error:#}"
+        );
+        assert_eq!(
+            error.root_cause().to_string(),
+            "Codex app-server 不支持 project/read"
+        );
         assert_eq!(state, original);
         assert_eq!(store.load().unwrap(), original);
         assert!(api.received_requests().await.unwrap().is_empty());

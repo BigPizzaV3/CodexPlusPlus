@@ -96,6 +96,39 @@ test("多项置顶只占一个横幅，其余有效项在普通列表各出现�
   assert.equal(page.timers.size, 0);
 });
 
+test("生产官网跳过结构非法的主赞助源并回退到第二源", async () => {
+  const fallback = sponsor("结构校验后的备用源");
+  const page = await render({
+    respond: (_, attempt) => attempt === 1
+      ? { ok: true, json: async () => ({ unexpected: true }) }
+      : { ok: true, json: async () => ({ ads: [fallback] }) },
+  });
+  assert.equal(page.top.children.length, 0);
+  assert.deepEqual(page.grid.children.map((card) => card.href), [new URL(fallback.url).href]);
+  assert.equal(page.requests.length, 2);
+  assert.equal(page.timers.size, 0);
+});
+
+test("生产官网把空 ads 数组视为合法数据并显示空状态", async () => {
+  const page = await render({
+    respond: () => ({ ok: true, json: async () => ({ ads: [] }) }),
+  });
+  assert.equal(page.requests.length, 1);
+  assert.equal(page.top.children.length, 0);
+  assert.equal(page.grid.children.length, 0);
+  assert.equal(page.status.textContent, "暂无有效赞助商。");
+  assert.equal(page.timers.size, 0);
+});
+
+test("生产官网在所有来源结构非法时显示加载失败", async () => {
+  const page = await render({
+    respond: () => ({ ok: true, json: async () => ({ unexpected: true }) }),
+  });
+  assert.equal(page.requests.length, 3);
+  assert.match(page.status.textContent, /暂时无法加载/);
+  assert.equal(page.timers.size, 0);
+});
+
 test("赞助商正文读取超时后切换来源，所有来源超时后显示失败提示并释放定时器", async () => {
   const stalled = (signal) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(Error("timeout"))));
   for (const recover of [true, false]) {
