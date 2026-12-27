@@ -390,7 +390,7 @@ pub(crate) fn protocol_proxy_client_for_relay(
             user_agent,
             &proxy,
             ClientOptions {
-                connect_timeout: Some(crate::settings::configured_upstream_connect_timeout()),
+                connect_timeout: crate::settings::configured_upstream_connect_timeout(),
                 ..ClientOptions::default()
             },
         );
