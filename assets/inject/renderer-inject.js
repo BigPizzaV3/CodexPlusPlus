@@ -5375,6 +5375,7 @@
     "在左边列表里点一个任务，或用 ↑ ↓ 切换。": "在左邊列表裡點一個任務，或用 ↑ ↓ 切換。",
     "在手机上用": "在手機上用",
     "在本地实时语音/视觉会话中推送本地画面帧。": "在本機即時語音/視覺會話中推送本機畫面幀。",
+    "在本机保留未采纳的预测": "在本機保留未採納的預測",
     "在本机按计划起会话。": "在本機按計劃起會話。",
     "在本机运行这条命令？": "在本機執行這條命令？",
     "在浏览器或手机上查看 Codex 的会话、发消息、停止，处理命令审批和模型提问，切换模型、权限和计划模式。{0}": "在瀏覽器或手機上檢視 Codex 的會話、發訊息、停止，處理命令審批和模型提問，切換模型、權限和計劃模式。{0}",
@@ -63862,7 +63863,16 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       { id: "model-whitelist-unlock", name: "模型白名单解锁" },
       { id: "native-fast-unlock", name: "原生 Fast 强制解锁" },
       { id: "native-predictions", name: "原生输入预测", apply(ctx) {
-        window.__codexPlusNativePredictionsRspack?.install(ctx, { resolveRuntime: codexRspackRuntime });
+        window.__codexPlusNativePredictionsRspack?.install(ctx, {
+          resolveRuntime: codexRspackRuntime,
+          options() {
+            const s = codexPlusBackendSettings;
+            return {
+              cache: s.codexAppPredictionCache === true,
+              source: s.modelCatalogSourceIdentity,
+            };
+          },
+        });
       } },
       { id: "reported-usage-compaction", name: "按上报用量判断压缩（实验）" },
       { id: "reasoning-collapse", name: "第三方模型回答完自动折叠过程" },

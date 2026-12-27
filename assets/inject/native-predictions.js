@@ -656,7 +656,7 @@
   }
 
   // Rspack 只走已核实的本机客户端。完成通知可能早于 host 空闲，短暂重读元数据，采样只发一次。
-  async function sampleLocal(client, target, signal, isCurrent, requestClient = client) {
+  async function sampleLocal(client, target, signal, isCurrent, requestClient = client, { restore } = {}) {
     const provider = state.settings?.nativePredictionsProvider;
     const valid = () => runtime.relax(target.hostId) && state.settings?.nativePredictionsProvider === provider
       && requestClient?.hostId === "local" && requestClient.disposed !== true
@@ -668,7 +668,17 @@
       if (!valid()) return null;
       const { thread } = await client.sendRequest("thread/read", { threadId: target.threadId, includeTurns: false }, { timeoutMs: 5000 });
       if (!valid() || thread?.id !== target.threadId || thread.modelProvider !== provider || thread.ephemeral) return null;
-      if (thread.status?.type === "idle") return sample(target, signal, { client: requestClient, model: thread.model });
+      if (thread.status?.type === "idle") {
+        // 恢复只校验本机元数据，不能触发采样，也不占用付费请求的去重记录。
+        if (restore !== undefined) {
+          if (typeof restore !== "string" || !restore.trim() || restore.length > maxSuggestionLength ||
+              /^[\/@!]|[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(restore)) return null;
+          return { text: restore, hostKind: "local", sourceThreadId: thread.id, sourceTurnId: target.latestTurnId,
+            model: thread.model, generationTrigger: "catch_up", requestedAt: new Date().toISOString(),
+            responseId: nextId("restore"), promptVersion };
+        }
+        return sample(target, signal, { client: requestClient, model: thread.model });
+      }
       if (thread.status?.type !== "active" || thread.status.activeFlags?.length !== 0) break;
     }
     diagnostic("host_not_idle");

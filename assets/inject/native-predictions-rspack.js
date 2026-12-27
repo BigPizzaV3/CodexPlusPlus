@@ -117,6 +117,45 @@
     let attempts = 0;
     let active = null;
     let disposed = false;
+    let profile, channel;
+    let keep = false, listening = false;
+    let cache;
+
+    const profileKey = options => JSON.stringify([options?.source, api.state.settings?.nativePredictionsProvider]);
+
+    function configure() {
+      const options = host.options?.();
+      const nextProfile = profileKey(options);
+      const nextKeep = options?.cache === true && !!options.source;
+      if (profile === nextProfile && keep === nextKeep) return;
+      detach();
+      keep = nextKeep;
+      cache = keep ? root.__codexPlusCreatePredictionCache?.(root, nextProfile,
+        () => api.diagnostic("cache_memory_only")) : null;
+      if (keep && !listening) {
+        listening = true;
+        ctx.listen(root, "keydown", onKey, true);
+        ctx.listen(root, "storage", event => {
+          if (!cache || !active || (event.key !== null && cache.changed(event.key) !== active.id)) return;
+          if (event.key !== null && event.newValue !== undefined && event.newValue !== cache.snapshot(active.id)) return;
+          // 另一窗口清理上一轮时，本窗口可能已在生成下一轮。
+          if (event.newValue === null && !active.revision && (active.pending || active.busy)) return;
+          clear(active);
+          scan();
+        });
+      }
+      profile = nextProfile;
+      channel?.close();
+      channel = null;
+      if (keep && root.BroadcastChannel) {
+        try {
+          channel = new root.BroadcastChannel("cpp:predictions:" + profile);
+          channel.onmessage = ({ data }) => {
+            if (active && data?.id === active.id && data.turn) active.requested = data.turn;
+          };
+        } catch { /* 仍可使用 Web Locks */ }
+      }
+    }
 
     function enabled() {
       return !disposed && api.runtime.relax("local") && !!api.state.settings?.nativePredictionsProvider
@@ -126,6 +165,10 @@
     function clear(a) {
       a.abort?.abort();
       a.abort = null;
+      a.busy = false;
+      a.shown = null;
+      a.checked = a.restoring = false;
+      a.revision = null;
       a.pending = null;
       const unmount = a.unmount;
       a.plugin = a.unmount = null;
@@ -149,14 +192,62 @@
 
     function valid(a, turn) {
       if (active !== a || !enabled() || !native.enabled(a.scope) || !editorAvailable(a) || !a.controller.view.editable) return false;
+      // 设置可能先于下一次扫描或切换通知更新。发请求和显示结果都须确认仍属当前档案。
+      const options = host.options?.();
+      if (profileKey(options) !== profile || keep !== (options?.cache === true && !!options.source)) return false;
       const here = current();
       const target = native.target(a.scope);
       return here?.editor === a.editor && here.id === a.id && target?.hostId === "local"
         && target.threadId === a.id && target.latestTurnId === turn;
     }
 
-    async function predict(a, turn) {
+    function paint(a, result) {
+      const view = a.controller.view;
+      if (!a.plugin) {
+        if (native.pluginKey.get(view.state)) return;
+        const plugin = native.create(a.scope, a.controller, { canRecord: () => false });
+        a.plugin = plugin.plugin;
+        a.unmount = native.mount(view, plugin);
+      }
+      if (!valid(a, result.sourceTurnId) || native.pluginKey.get(view.state) !== a.plugin) return clear(a);
+      native.show(a.controller, result, "local");
+      a.shown = result;
+      api.diagnostic("painted");
+    }
+
+    async function restore(a, turn, revision) {
+      const storage = cache;
       const abort = a.abort = new AbortController();
+      const live = () => !abort.signal.aborted && storage === cache && valid(a, turn) && storage.snapshot(a.id) === revision;
+      a.restoring = true;
+      try {
+        const text = await storage.read(a.id, turn, revision);
+        if (!text || !live()) return;
+        // 命中后只读取本机元数据，校验失败也不自动补发预测。
+        a.pending = null;
+        const client = await root.__codexPlusResolveLocalHostClient?.();
+        if (!client || !live()) return;
+        const target = { hostId: "local", threadId: a.id, latestTurnId: turn };
+        const result = await api.sampleLocal(client, target, abort.signal, live, client, { restore: text });
+        if (result && live()) {
+          a.revision = revision;
+          paint(a, result);
+          api.diagnostic("cache_restored");
+        }
+      } catch {
+        api.diagnostic("cache_read_failed");
+      } finally {
+        if (active === a && a.abort === abort) {
+          a.restoring = false;
+          if (!valid(a, turn)) a.checked = false;
+          if (a.pending && !a.shown) scan();
+        }
+      }
+    }
+
+    async function predict(a, turn, abort) {
+      const storage = cache;
+      const revision = a.revision = storage?.snapshot(a.id);
       const live = () => !abort.signal.aborted && valid(a, turn);
       try {
         const client = await root.__codexPlusResolveLocalHostClient?.();
@@ -166,15 +257,11 @@
         const target = { hostId: "local", threadId: a.id, latestTurnId: turn, generationTrigger: "live" };
         const result = await api.sampleLocal(client, target, abort.signal, live, requestClient);
         if (!result?.text || !live() || result.sourceThreadId !== a.id || result.sourceTurnId !== turn) return;
-        // 原生插件持有灰字和 Tab 行为。已有原生插件时不接管，也不直接写入文档或发送消息。
-        const view = a.controller.view;
-        if (native.pluginKey.get(view.state)) return;
-        const plugin = native.create(a.scope, a.controller, { canRecord: () => false });
-        a.plugin = plugin.plugin;
-        a.unmount = native.mount(view, plugin);
-        if (!live() || native.pluginKey.get(view.state) !== a.plugin) return clear(a);
-        native.show(a.controller, result, "local");
-        api.diagnostic("painted");
+        paint(a, result);
+        if (storage && await storage.write(a.id, turn, result.text, revision, live)) {
+          a.revision = storage.snapshot(a.id);
+          api.diagnostic("cache_saved");
+        }
       } catch {
         if (!abort.signal.aborted) {
           clear(a);
@@ -183,11 +270,35 @@
       }
     }
 
+    // 跨窗口只通知已请求的回合，不传正文。已在生成时不排队补发。
+    async function request(a, turn) {
+      if (a.busy) return;
+      const abort = a.abort = new AbortController();
+      a.busy = true;
+      const run = () => {
+        if (abort.signal.aborted || !valid(a, turn) || a.requested === turn) return;
+        a.requested = turn;
+        channel?.postMessage({ id: a.id, turn });
+        return predict(a, turn, abort);
+      };
+      try {
+        if (keep && root.navigator?.locks?.request) {
+          await root.navigator.locks.request("cpp:prediction:" + a.id + ":" + turn, { ifAvailable: true },
+            lock => lock ? run() : api.diagnostic("prediction_busy"));
+        } else await run();
+      } catch {
+        api.diagnostic("prediction_lock_failed");
+      } finally {
+        if (active === a && a.abort === abort) a.busy = false;
+      }
+    }
+
     // 只有当前编辑器观察到的新回合才有资格触发采样，浏览已完成的历史会话不花额度。
     function observe(a, last) {
       if (a !== active || !last?.id) return;
       const prior = a.last;
       if (prior?.id === last.id && prior.status === last.status) return;
+      if (cache && prior?.status === "completed" && prior.id !== last.id) cache.dropTurn(a.id, prior.id);
       a.last = last;
       clear(a);
       if (last.status !== "completed" || last.automationKind != null || !prior || !editorAvailable(a)) return;
@@ -222,6 +333,7 @@
     function scan() {
       try {
         if (!enabled()) return detach();
+        configure();
         const here = current();
         if (!here) return detach();
         if (!native) return void discover();
@@ -235,6 +347,13 @@
         const a = active;
         observe(a, native.lastTurn(a.scope, a.id));
         if (a.abort && !valid(a, a.last?.id)) clear(a);
+        if (cache && !a.checked && !a.busy && !a.shown &&
+            a.last?.status === "completed" && !a.last.automationKind && valid(a, a.last.id)) {
+          a.checked = true;
+          const revision = cache.snapshot(a.id);
+          if (revision) void restore(a, a.last.id, revision);
+        }
+        if (a.restoring || a.shown) return;
         const turn = a.pending;
         if (!turn) return;
         // 只等原生目标就绪，已有草稿、正在组字或官方插件接管时放弃本轮。
@@ -242,7 +361,7 @@
         if (!valid(a, turn)) return;
         a.pending = null;
         if (api.state.samples.has(a.id + "\u0000" + turn)) return;
-        void predict(a, turn);
+        void request(a, turn);
       } catch {
         detach();
         api.diagnostic("scan_failed");
@@ -252,6 +371,7 @@
     api.state.detachComposer = detach;
     ctx.on("dispose", () => {
       disposed = true;
+      channel?.close();
       detach();
       if (api.state.detachComposer === detach) delete api.state.detachComposer;
     });
@@ -264,6 +384,24 @@
       ctx.listen(root, event, e => {
         if (active?.editor.contains(e.target)) clear(active);
       }, true);
+    }
+    function onKey(event) {
+      const a = active;
+      if (!a?.shown || event.defaultPrevented || event.isComposing || event.repeat ||
+          event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
+          event.keyCode === 229 || !a.editor.contains(event.target) || !valid(a, a.last.id) ||
+          a.editor.getAttribute?.("aria-expanded") === "true" ||
+          document.querySelector?.('[role="dialog"][aria-modal="true"],[role="listbox"],[role="menu"]')) return;
+      if (cache && ["Tab", "ArrowRight", "Enter"].includes(event.key)) {
+        // 捕获阶段之后可能先执行微任务。等原生插件确实把这条建议写成草稿，再作废缓存。
+        const shown = a.shown, storage = cache, revision = a.revision;
+        ctx.setTimeout(() => {
+          if (cache !== storage || !event.defaultPrevented || a.controller.view.isDestroyed ||
+              a.controller.view.state.doc.textContent !== shown.text) return;
+          storage.drop(a.id, a.shown === shown ? a.revision : revision);
+          if (active === a && a.shown === shown) clear(a);
+        }, 0);
+      }
     }
     ctx.onScan(scan);
     ctx.on("ready", scan);

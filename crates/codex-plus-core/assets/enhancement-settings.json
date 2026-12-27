@@ -175,6 +175,20 @@
       "descriptionTw": "實驗功能，預設關閉。開啟用戶端的建議顯示偏好後，按 Tab 可將灰字填入可編輯草稿。僅適用於使用 API Key / 自訂供應商的本機對話。混合登入需為目前對話使用的自訂 Responses 供應商設定獨立驗證。每次自動預測會消耗一次該供應商的請求額度。重新啟動 Codex 後生效。"
     },
     {
+      "key": "codexAppPredictionCache",
+      "parent": "native-predictions",
+      "group": "input",
+      "control": "bool",
+      "title": "在本机保留未采纳的预测",
+      "description": "默认关闭。新版输入框按供应商和对话在本机加密保留一条建议，无固定过期时间。采纳或新回合后失效，恢复不消耗额度。关闭后停止读写，已有记录保留。",
+      "surfaces": [
+        "codex"
+      ],
+      "titleEn": "Keep unused predictions on this device",
+      "descriptionEn": "Off by default. The new composer encrypts one unused suggestion per provider and conversation locally without a fixed expiry. Acceptance or a new turn invalidates it. Restoring uses no quota. Disabling leaves existing records on this device.",
+      "descriptionTw": "預設關閉。新版輸入框依供應商和對話在本機加密保留一則建議，無固定到期時間。採納或新回合後失效，還原不消耗額度。關閉後停止讀寫，已有記錄保留。"
+    },
+    {
       "key": "codexAppThirdPartyReasoningCollapse",
       "builtin": "reasoning-collapse",
       "group": "appearance",
