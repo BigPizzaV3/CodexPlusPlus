@@ -1556,10 +1556,22 @@ async fn send_pipeline(
         } else if let Some(prompt) = chatgpt_prompt {
             body["model"] = Value::String(candidate.upstream_model.clone());
             // WS 增量续接要保留续接 ID 与跨响应的工具配对（#3151）。
-            crate::gateway::chatgpt_backend::adapt_request_for_transport(
+            // 稳定的客户端会话头优先用于缓存键，避免历史首条消息变化造成整段前缀失效（#3989）。
+            let session_id = request
+                .session_headers
+                .thread_id
+                .filter(|id| !id.trim().is_empty())
+                .or_else(|| {
+                    request
+                        .session_headers
+                        .session_id
+                        .filter(|id| !id.trim().is_empty())
+                });
+            crate::gateway::chatgpt_backend::adapt_request_for_transport_with_session_id(
                 &mut body,
                 prompt.as_deref(),
                 crate::responses_websocket::active(),
+                session_id,
             );
             cache_key = body
                 .get("prompt_cache_key")

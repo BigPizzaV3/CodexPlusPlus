@@ -30,6 +30,26 @@ pub fn adapt_request(body: &mut Value, codex_prompt: Option<&str>) {
     adapt_request_for_transport(body, codex_prompt, false);
 }
 
+/// 在已有对话头时用稳定会话身份命名缓存，避免客户端改写历史首条消息后换缓存分区。
+/// 客户端显式给出的缓存键优先，缺少会话身份时仍沿用内容派生键。
+pub fn adapt_request_for_transport_with_session_id(
+    body: &mut Value,
+    codex_prompt: Option<&str>,
+    websocket: bool,
+    session_id: Option<&str>,
+) {
+    if let Some(object) = body.as_object_mut() {
+        let has_cache_key = object
+            .get("prompt_cache_key")
+            .and_then(Value::as_str)
+            .is_some_and(|key| !key.trim().is_empty());
+        if !has_cache_key && let Some(key) = session_cache_key(session_id.unwrap_or_default()) {
+            object.insert("prompt_cache_key".to_string(), Value::String(key));
+        }
+    }
+    adapt_request_for_transport(body, codex_prompt, websocket);
+}
+
 /// WS 请求带 `previous_response_id` 时是增量续接：上游按同一连接上的上一响应接前文，
 /// 本次 input 只有新增项（常见的只有工具结果）。这类请求必须保留续接 ID，
 /// 也不能把「调用在上一响应里」的工具输出当成孤立输出改写（#3151 / #3155）。
@@ -320,19 +340,31 @@ pub fn conversation_key(instructions: &str, input: &[Value]) -> Option<String> {
     if !seen_user {
         return None;
     }
-    let hex: String = hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    Some(format!(
+    Some(format_prompt_cache_key(hasher.finalize().into()))
+}
+
+/// 不把上游会话头写进请求体，使用带命名空间的摘要作为稳定缓存键。
+pub fn session_cache_key(session_id: &str) -> Option<String> {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"codex-plus-chatgpt-session\0");
+    hasher.update(session_id.as_bytes());
+    Some(format_prompt_cache_key(hasher.finalize().into()))
+}
+
+fn format_prompt_cache_key(digest: [u8; 32]) -> String {
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!(
         "{}-{}-{}-{}-{}",
         &hex[..8],
         &hex[8..12],
         &hex[12..16],
         &hex[16..20],
         &hex[20..32]
-    ))
+    )
 }
 
 fn first_line(text: &str) -> &str {
@@ -887,6 +919,49 @@ mod tests {
                 .unwrap()
                 .contains("data")
         );
+    }
+
+    #[test]
+    fn official_prompt_cache_key_uses_session_identity_when_item_metadata_changes() {
+        let mut first = json!({
+            "model":"gpt-6.3-astra",
+            "input":[{"id":"msg_first","status":"completed","type":"message","role":"user","content":[{"type":"input_text","text":"first prompt"}]}]
+        });
+        let mut regenerated = json!({
+            "model":"gpt-6.3-astra",
+            "input":[{"id":"msg_regenerated","status":"in_progress","type":"message","role":"user","content":[{"type":"input_text","text":"first prompt"}]}]
+        });
+        let first_item = first["input"].as_array().unwrap().clone();
+        let regenerated_item = regenerated["input"].as_array().unwrap().clone();
+        assert_ne!(
+            conversation_key("", &first_item),
+            conversation_key("", &regenerated_item)
+        );
+        adapt_request_for_transport_with_session_id(&mut first, None, false, Some("thread-1"));
+        adapt_request_for_transport_with_session_id(
+            &mut regenerated,
+            None,
+            false,
+            Some("thread-1"),
+        );
+
+        let first_key = first["prompt_cache_key"].as_str().unwrap();
+        assert_eq!(first_key.len(), 36);
+        assert_eq!(regenerated["prompt_cache_key"], first["prompt_cache_key"]);
+        assert_eq!(regenerated["input"], first["input"]);
+        assert_ne!(session_cache_key("thread-2").as_deref(), Some(first_key));
+        assert!(!first.to_string().contains("thread-1"));
+    }
+
+    #[test]
+    fn explicit_prompt_cache_key_takes_precedence_over_session_identity() {
+        let mut body = json!({
+            "model":"gpt-6.3-astra",
+            "prompt_cache_key":"client-cache-key",
+            "input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]
+        });
+        adapt_request_for_transport_with_session_id(&mut body, None, false, Some("thread-1"));
+        assert_eq!(body["prompt_cache_key"], "client-cache-key");
     }
 
     #[test]
