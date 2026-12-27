@@ -5864,6 +5864,7 @@
     "扇出": "扇出",
     "手动": "手動",
     "手动刷新": "手動重新整理",
+    "手动生成或刷新预测": "手動產生或重新整理預測",
     "手动请求当前 Statsig 客户端重新评估远程配置，并显示 enable_i18n 的结果。": "手動請求當前 Statsig 客戶端重新評估遠端組態，並顯示 enable_i18n 的結果。",
     "手动：只发给选中的那个成员，它答不了也不换；在成员列表里点一下就换成它。": "手動：只發給選中的那個成員，它答不了也不換；在成員列表裡點一下就換成它。",
     "手机上的操作都落到这个 Codex 里。没打开的会话，手机发消息时会自动在这里打开。": "手機上的操作都落到這個 Codex 裡。沒開啟的會話，手機發訊息時會自動在這裡開啟。",
@@ -63862,7 +63863,16 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       { id: "model-whitelist-unlock", name: "模型白名单解锁" },
       { id: "native-fast-unlock", name: "原生 Fast 强制解锁" },
       { id: "native-predictions", name: "原生输入预测", apply(ctx) {
-        window.__codexPlusNativePredictionsRspack?.install(ctx, { resolveRuntime: codexRspackRuntime });
+        window.__codexPlusNativePredictionsRspack?.install(ctx, {
+          resolveRuntime: codexRspackRuntime,
+          options() {
+            const s = codexPlusBackendSettings;
+            return {
+              manual: s.codexAppPredictionManual === true,
+              source: s.modelCatalogSourceIdentity,
+            };
+          },
+        });
       } },
       { id: "reported-usage-compaction", name: "按上报用量判断压缩（实验）" },
       { id: "reasoning-collapse", name: "第三方模型回答完自动折叠过程" },

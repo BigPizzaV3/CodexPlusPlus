@@ -69,7 +69,16 @@
       { id: "model-whitelist-unlock", name: "模型白名单解锁" },
       { id: "native-fast-unlock", name: "原生 Fast 强制解锁" },
       { id: "native-predictions", name: "原生输入预测", apply(ctx) {
-        window.__codexPlusNativePredictionsRspack?.install(ctx, { resolveRuntime: codexRspackRuntime });
+        window.__codexPlusNativePredictionsRspack?.install(ctx, {
+          resolveRuntime: codexRspackRuntime,
+          options() {
+            const s = codexPlusBackendSettings;
+            return {
+              manual: s.codexAppPredictionManual === true,
+              source: s.modelCatalogSourceIdentity,
+            };
+          },
+        });
       } },
       { id: "reported-usage-compaction", name: "按上报用量判断压缩（实验）" },
       { id: "reasoning-collapse", name: "第三方模型回答完自动折叠过程" },

@@ -95,7 +95,58 @@
     const editor = card.querySelector('.ProseMirror[contenteditable="true"]');
     const id = card.querySelector("[data-above-composer-conversation-id]")?.dataset.aboveComposerConversationId;
     if (!editor || !id || !editor.offsetWidth) return null;
-    return { id, editor };
+    return { id, editor, anchor: card.querySelector('[data-composer-navigation-target="add-context"]') };
+  }
+
+  function button(anchor, run) {
+    const el = document.createElement("button");
+    el.type = "button";
+    el.className = anchor.className;
+    el.dataset.codexPlusExt = "native-predictions";
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", "17");
+    svg.setAttribute("height", "17");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.7");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("aria-hidden", "true");
+    svg.append(document.createElementNS(svg.namespaceURI, "path"));
+    el.append(svg);
+    el.onmousedown = e => e.preventDefault();
+    el.onclick = e => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!el.disabled && e.detail < 2) run();
+    };
+    anchor.after(el);
+    return el;
+  }
+
+  function render(el, busy, refresh, disabled, restore = false, failed = false) {
+    const mode = busy ? "pending" : restore ? "restore" : failed ? "retry" : refresh ? "refresh" : "generate";
+    if (el.dataset.prediction === mode && el.disabled === (disabled || busy)) return;
+    el.disabled = disabled || busy;
+    el.dataset.prediction = mode;
+    const zh = (document.documentElement.lang || root.navigator?.language || "zh").startsWith("zh");
+    el.title = zh ? busy ? "正在预测…" : restore ? "恢复上次预测 · 不消耗额度" :
+      (failed ? "上次没有新预测，点击重试" : refresh ? "重新预测" : "预测下一句") + " · 消耗供应商额度"
+      : busy ? "Predicting…" : restore ? "Restore prediction · No extra request" :
+        (failed ? "No new prediction. Retry" : refresh ? "Refresh prediction" : "Predict next message") + " · Uses provider quota";
+    el.setAttribute("aria-label", el.title);
+    el.setAttribute("aria-busy", String(busy));
+    if (busy && !root.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+      el.querySelector("svg")?.animate?.([{ transform: "rotate(0deg)" }, { transform: "rotate(360deg)" }],
+        { duration: 950, iterations: Infinity });
+    } else {
+      el.querySelector("svg")?.getAnimations?.().forEach(animation => animation.cancel());
+    }
+    el.querySelector("path").setAttribute("d", busy ? "M12 4a8 8 0 1 1-8 8" :
+      restore ? "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 7v5l3 2" :
+      failed || refresh ? "M20 5v6h-6M4 19v-6h6M20 11a8 8 0 0 0-14-4M4 13a8 8 0 0 0 14 4" :
+        "M10 3c.8 6.5 2.5 8.2 9 9-6.5.8-8.2 2.5-9 9-.8-6.5-2.5-8.2-8-9 5.5-.8 7.2-2.5 8-9ZM19 2v6m-3-3h6");
   }
 
   function install(ctx, host) {
@@ -108,6 +159,34 @@
     let attempts = 0;
     let active = null;
     let disposed = false;
+    let profile, channel;
+    let manual = false, listening = false;
+
+    const profileKey = options => JSON.stringify([options?.source, api.state.settings?.nativePredictionsProvider]);
+
+    function configure() {
+      const options = host.options?.();
+      const nextManual = options?.manual === true;
+      const nextProfile = profileKey(options);
+      if (profile === nextProfile && manual === nextManual) return;
+      detach();
+      manual = nextManual;
+      if (manual && !listening) {
+        listening = true;
+        ctx.listen(root, "keydown", onKey, true);
+      }
+      profile = nextProfile;
+      channel?.close();
+      channel = null;
+      if (manual && root.BroadcastChannel) {
+        try {
+          channel = new root.BroadcastChannel("cpp:predictions:" + profile);
+          channel.onmessage = ({ data }) => {
+            if (active && data?.id === active.id && data.turn) active.requested = data.turn;
+          };
+        } catch { /* 仍可使用 Web Locks */ }
+      }
+    }
 
     function enabled() {
       return !disposed && api.runtime.relax("local") && !!api.state.settings?.nativePredictionsProvider
@@ -117,6 +196,9 @@
     function clear(a) {
       a.abort?.abort();
       a.abort = null;
+      a.button?.remove();
+      a.button = a.shown = a.hiddenResult = null;
+      a.hidden = a.busy = a.failed = false;
       a.pending = null;
       const unmount = a.unmount;
       a.plugin = a.unmount = null;
@@ -140,34 +222,99 @@
 
     function valid(a, turn) {
       if (active !== a || !enabled() || !native.enabled(a.scope) || !editorAvailable(a) || !a.controller.view.editable) return false;
+      // 设置可能先于下一次扫描或切换通知更新。发请求和显示结果都须确认仍属当前档案。
+      const options = host.options?.();
+      if (profileKey(options) !== profile || manual !== (options?.manual === true)) return false;
       const here = current();
       const target = native.target(a.scope);
       return here?.editor === a.editor && here.id === a.id && target?.hostId === "local"
         && target.threadId === a.id && target.latestTurnId === turn;
     }
 
-    async function predict(a, turn) {
-      const abort = a.abort = new AbortController();
-      const live = () => !abort.signal.aborted && valid(a, turn);
-      try {
-        const client = await root.__codexPlusResolveLocalHostClient?.();
-        if (!client || !live()) return;
-        const target = { hostId: "local", threadId: a.id, latestTurnId: turn, generationTrigger: "live" };
-        const result = await api.sampleLocal(client, target, abort.signal, live);
-        if (!result?.text || !live() || result.sourceThreadId !== a.id || result.sourceTurnId !== turn) return;
-        // 原生插件持有灰字和 Tab 行为。已有原生插件时不接管，也不直接写入文档或发送消息。
-        const view = a.controller.view;
+    function paint(a, result) {
+      const view = a.controller.view;
+      if (!a.plugin) {
         if (native.pluginKey.get(view.state)) return;
         const plugin = native.create(a.scope, a.controller, { canRecord: () => false });
         a.plugin = plugin.plugin;
         a.unmount = native.mount(view, plugin);
-        if (!live() || native.pluginKey.get(view.state) !== a.plugin) return clear(a);
-        native.show(a.controller, result, "local");
-        api.diagnostic("painted");
+      }
+      if (!valid(a, result.sourceTurnId) || native.pluginKey.get(view.state) !== a.plugin) return clear(a);
+      native.show(a.controller, result, "local");
+      a.shown = result;
+      api.diagnostic("painted");
+    }
+
+    function controls(a) {
+      const anchor = a.anchor;
+      const turn = a.last;
+      if (!manual || !anchor || turn?.status !== "completed" || turn.automationKind != null || !valid(a, turn.id)) {
+        a.button?.remove();
+        a.button = null;
+        return;
+      }
+      if (!a.button?.isConnected) {
+        a.button = button(anchor, () => {
+          if (!manual || a.last !== turn || !valid(a, turn.id) || a.busy || a.pending) return;
+          if (a.hidden) {
+            a.hidden = false;
+            paint(a, a.hiddenResult);
+            a.hiddenResult = null;
+            controls(a);
+          } else request(a, turn.id, true);
+        });
+      }
+      render(a.button, a.busy, !!a.shown, !!a.pending, a.hidden, a.failed);
+    }
+
+    async function predict(a, turn, refresh, abort) {
+      const live = () => !abort.signal.aborted && valid(a, turn);
+      try {
+        const client = await root.__codexPlusResolveLocalHostClient?.();
+        if (!client || !live()) return;
+        const target = { hostId: "local", threadId: a.id, latestTurnId: turn, generationTrigger: refresh ? "catch_up" : "live" };
+        const result = await api.sampleLocal(client, target, abort.signal, live, { refresh });
+        if (!live()) return;
+        if (!result?.text || result.sourceThreadId !== a.id || result.sourceTurnId !== turn ||
+            result.text === (a.shown ?? a.hiddenResult)?.text) {
+          a.failed = true;
+          return;
+        }
+        if (a.hidden) a.hiddenResult = result;
+        else paint(a, result);
       } catch {
         if (!abort.signal.aborted) {
-          clear(a);
+          if (!refresh) clear(a);
+          else a.failed = true;
           api.diagnostic("renderer_failed");
+        }
+      }
+    }
+
+    // 手动和自动共用互斥锁，不排队补发。跨窗口只通知已请求的回合，不传正文。
+    async function request(a, turn, refresh = false) {
+      if (a.busy) return;
+      const abort = a.abort = new AbortController();
+      a.busy = true;
+      a.failed = false;
+      controls(a);
+      const run = () => {
+        if (abort.signal.aborted || !valid(a, turn) || (!refresh && a.requested === turn)) return;
+        a.requested = turn;
+        channel?.postMessage({ id: a.id, turn });
+        return predict(a, turn, refresh, abort);
+      };
+      try {
+        if (manual && root.navigator?.locks?.request) {
+          await root.navigator.locks.request("cpp:prediction:" + a.id + ":" + turn, { ifAvailable: true },
+            lock => lock ? run() : api.diagnostic("prediction_busy"));
+        } else await run();
+      } catch {
+        api.diagnostic("prediction_lock_failed");
+      } finally {
+        if (active === a && a.abort === abort) {
+          a.busy = false;
+          controls(a);
         }
       }
     }
@@ -211,6 +358,7 @@
     function scan() {
       try {
         if (!enabled()) return detach();
+        configure();
         const here = current();
         if (!here) return detach();
         if (!native) return void discover();
@@ -224,6 +372,13 @@
         const a = active;
         observe(a, native.lastTurn(a.scope, a.id));
         if (a.abort && !valid(a, a.last?.id)) clear(a);
+        if (a.anchor !== here.anchor) {
+          a.button?.remove();
+          a.button = null;
+          a.anchor = here.anchor;
+        }
+        controls(a);
+        if (a.shown || a.hidden) return;
         const turn = a.pending;
         if (!turn) return;
         // 只等原生目标就绪，已有草稿、正在组字或官方插件接管时放弃本轮。
@@ -231,7 +386,7 @@
         if (!valid(a, turn)) return;
         a.pending = null;
         if (api.state.samples.has(a.id + "\u0000" + turn)) return;
-        void predict(a, turn);
+        void request(a, turn);
       } catch {
         detach();
         api.diagnostic("scan_failed");
@@ -241,6 +396,7 @@
     api.state.detachComposer = detach;
     ctx.on("dispose", () => {
       disposed = true;
+      channel?.close();
       detach();
       if (api.state.detachComposer === detach) delete api.state.detachComposer;
     });
@@ -253,6 +409,22 @@
       ctx.listen(root, event, e => {
         if (active?.editor.contains(e.target)) clear(active);
       }, true);
+    }
+    function onKey(event) {
+      const a = active;
+      if (!a?.shown || event.defaultPrevented || event.isComposing || event.repeat ||
+          event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
+          event.keyCode === 229 || !a.editor.contains(event.target) || !valid(a, a.last.id) ||
+          a.editor.getAttribute?.("aria-expanded") === "true" ||
+          document.querySelector?.('[role="dialog"][aria-modal="true"],[role="listbox"],[role="menu"]')) return;
+      if (!manual || event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      a.hidden = true;
+      a.hiddenResult = a.shown;
+      a.shown = null;
+      native.show(a.controller, null, "local");
+      controls(a);
     }
     ctx.onScan(scan);
     ctx.on("ready", scan);

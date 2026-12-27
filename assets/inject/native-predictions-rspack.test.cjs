@@ -12,13 +12,21 @@ const settings = {
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const response = text => ({ text: JSON.stringify({ suggestion: text }), sourceTurnId: "next", sourceThreadId: "thread" });
 
-function harness() {
+function harness(options = {}) {
+  const nodes = new Set();
+  const node = () => ({
+    dataset: {}, setAttribute() {}, append() {}, querySelector: () => ({ setAttribute() {} }),
+    remove() { nodes.delete(this); this.isConnected = false; },
+    after(el) { nodes.add(el); el.isConnected = true; },
+  });
+  const document = { createElement: node, createElementNS: node, documentElement: { lang: "zh" } };
+  const click = () => [...nodes][0]?.onclick({ detail: 1, preventDefault() {}, stopPropagation() {} });
   const timers = new Map();
   const window = {
     setTimeout(fn, ms) { timers.set(ms, fn); return ms; },
     clearTimeout(ms) { timers.delete(ms); },
   };
-  const env = vm.createContext({ window, URL, AbortController, queueMicrotask });
+  const env = vm.createContext({ window, document, URL, AbortController, queueMicrotask });
   for (const file of ["native-fast-unlock", "native-predictions", "native-predictions-rspack"]) {
     vm.runInContext(readFileSync(require.resolve("./" + file + ".js"), "utf8"), env);
   }
@@ -67,10 +75,10 @@ function harness() {
       view.state.installed = plugin.plugin;
       return () => { delete view.state.installed; };
     },
-    show(_, result) { displayed.push(result.text); },
+    show(_, result) { displayed.push(result?.text); },
   };
   function install() {
-    adapter.install(ctx, { native, surface: () => surface, context: () => ({ controller: { view }, scope: {} }) });
+    adapter.install(ctx, { native, options: () => options, surface: () => surface, context: () => ({ controller: { view }, scope: {} }) });
     handlers.ready();
   }
   function setTurn(status, extra = {}) {
@@ -83,7 +91,7 @@ function harness() {
     setTurn("completed");
     handlers["codex/turn/completed"]();
   }
-  return { api, adapter, window, timers, calls, client, thread, target, handlers, checks, doc, view, surface, native,
+  return { api, adapter, window, options, node, nodes, click, timers, calls, client, thread, target, handlers, checks, doc, view, surface, native,
     displayed, install, setTurn, complete, watching: () => !!listener };
 }
 
@@ -271,6 +279,7 @@ test("启动中的密集扫描不会立刻耗尽查找编辑器模块的机会",
 test("切换会话、档案或回合、键入、超时和卸载时丢弃迟到结果", async () => {
   for (const change of [
     h => { h.surface.id = "other"; },
+    h => { h.options.source = "another-profile"; },
     h => h.api.runtime.update({ ...settings, nativePredictionsProvider: "other" }),
     h => h.api.runtime.update({ ...settings, codexAppNativePredictions: false }),
     h => h.setTurn("inProgress", { id: "another" }),
@@ -310,4 +319,61 @@ test("只重读尚未空闲的本机元数据，校验回合、结果格式并�
     assert.deepEqual(h.calls.map(c => c.method), ["thread/read", "thread/read", "thread/sample"]);
     assert.deepEqual(h.displayed, []);
   }
+});
+
+test("手动开关独立，旧对话只在点击时采样，失败保留上一条，Esc 后免费恢复", async () => {
+  const h = harness();
+  h.surface.anchor = h.node();
+  h.install();
+  h.setTurn("completed");
+  assert.equal(h.nodes.size, 0);
+  h.options.manual = true;
+  h.handlers.scan();
+  assert.equal(h.nodes.size, 1);
+  assert.equal(h.calls.length, 0);
+  h.click();
+  h.click();
+  await flush();
+  assert.deepEqual(h.displayed, ["请补充边界测试"]);
+  h.client.sample = () => response(null);
+  h.click();
+  await flush();
+  assert.deepEqual(h.displayed, ["请补充边界测试"]);
+  h.handlers.keydown({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  h.click();
+  assert.deepEqual(h.displayed, ["请补充边界测试", undefined, "请补充边界测试"]);
+  assert.equal(h.calls.filter(c => c.method === "thread/sample").length, 2);
+  h.client.sample = () => response("做一下对照");
+  h.click();
+  await flush();
+  assert.equal(h.displayed.at(-1), "做一下对照");
+  h.options.manual = false;
+  h.handlers.scan();
+  assert.equal(h.nodes.size, 0);
+});
+
+test("自动完成与手动共享锁，遇到忙碌窗口不排队，切换时丢弃迟到结果", async () => {
+  const h = harness({ manual: true });
+  h.surface.anchor = h.node();
+  const locks = [];
+  h.window.navigator = { locks: { request(key, opts, fn) {
+    locks.push([key, opts.ifAvailable]);
+    return fn(locks.length === 1 ? null : {});
+  } } };
+  h.install();
+  h.complete();
+  await flush();
+  assert.equal(h.calls.length, 0);
+  const { promise, resolve } = Promise.withResolvers();
+  h.client.sample = () => promise;
+  h.click();
+  await flush();
+  assert.equal(locks.length, 2);
+  assert.deepEqual(locks[0], locks[1]);
+  assert.equal(locks[0][1], true);
+  h.handlers.beforeinput({ target: h.surface.editor });
+  resolve(response("旧回复"));
+  await flush();
+  assert.deepEqual(h.displayed, []);
+  assert.equal(h.calls.length, 2);
 });
