@@ -402,18 +402,53 @@
     entry.done = true;
     if (entry.timer != null) root.clearTimeout?.(entry.timer);
     entry.timer = null;
+    entry.hostRequest?.unsubscribe?.();
+    entry.hostRequest = null;
     state.pending.delete(entry.requestId);
     entry.resolve(value);
+  }
+
+  async function sendHostSample(entry, params) {
+    const { hostRequest: host, requestId } = entry;
+    const options = { timeoutMs: sampleDeadlineMs, coalesce: false };
+    if (typeof host.client.addRequestLifecycleListener === "function") {
+      // clientUserMessageId 只标识本次派发。取消必须用 started 事件里的实际 RPC ID。
+      options.clientUserMessageId = requestId;
+      host.unsubscribe = host.client.addRequestLifecycleListener(event => {
+        if (event.hostId !== "local" || event.method !== "thread/sample" || event.clientUserMessageId !== requestId) return;
+        if (event.type === "started") host.id ??= event.id;
+        if (event.type === "timed-out" && host.id != null && event.id === host.id) cancelEntry(entry, "deadline");
+      });
+    } else {
+      // 直接传入的本地客户端可能只接受选项中的信号。
+      options.signal = host.controller.signal;
+    }
+    return host.client.sendRequest("thread/sample", {
+      ...params, threadSource: "composer_predictions", interruptOnCancel: true,
+    }, options, host.controller.signal);
+  }
+
+  async function cancelHostSample(host, reason) {
+    // 第四个参数的信号负责撤出原生队列。已派发的采样还要用客户端报告的 ID 停止生成。
+    host.controller?.abort();
+    if (host.id == null) return;
+    try {
+      await host.client.sendRequest("thread/sample/cancel", { requestId: host.id }, { timeoutMs: 10_000 });
+      diagnostic("sample_cancel_acknowledged", { reason });
+    } catch {
+      diagnostic("sample_cancel_failed", { reason });
+    }
   }
 
   function cancelEntry(entry, reason) {
     if (entry.done) return;
     // 先结束本地请求（迟到回包从此被丢弃），再清理主进程里仍在排队的请求，
     // 最后用原始请求 ID 调用 thread/sample/cancel 停掉已经开始的采样。
+    const host = entry.hostRequest;
     settle(entry, null);
-    if (entry.hostRequest) {
-      // 新版客户端自行分配 RPC ID。仅丢弃迟到结果，不能用页面的 ID 去取消别的请求。
-      diagnostic(reason === "deadline" ? "sample_timed_out" : "sample_detached", { reason });
+    if (host) {
+      void cancelHostSample(host, reason);
+      diagnostic(reason === "deadline" ? "sample_timed_out" : "sample_canceled", { reason });
       return;
     }
     send({ type: "mcp-request-abandon", hostId: "local", requestId: entry.requestId });
@@ -448,7 +483,7 @@
       key: `${target.threadId}\u0000${target.latestTurnId}`,
       threadId: target.threadId,
       turnId: target.latestTurnId,
-      hostRequest: !!details?.client,
+      hostRequest: details?.client ? { client: details.client, controller: new AbortController() } : null,
       requestId,
       done: false,
       waiters: 0,
@@ -516,10 +551,8 @@
     if (entry.hostRequest) {
       entry.timer = root.setTimeout(() => cancelEntry(entry, "deadline"), sampleDeadlineMs);
       diagnostic("sample_started", { trigger: target.generationTrigger });
-      Promise.resolve().then(() => {
-        if (entry.done || !details.isCurrent()) return null;
-        return details.client.sendRequest("thread/sample", { ...params, threadSource: "composer_predictions" }, { timeoutMs: sampleDeadlineMs });
-      }).then(result => finish({ result }), error => finish({ error: error ?? {} }));
+      // sampleLocal 刚核验过当前回合。共享采样由所有等待方共同持有，不再依赖首个调用方的信号。
+      sendHostSample(entry, params).then(result => finish({ result }), error => finish({ error: error ?? {} }));
       return entry;
     }
     state.pending.set(requestId, finish);
@@ -623,9 +656,10 @@
   }
 
   // Rspack 只走已核实的本机客户端。完成通知可能早于 host 空闲，短暂重读元数据，采样只发一次。
-  async function sampleLocal(client, target, signal, isCurrent) {
+  async function sampleLocal(client, target, signal, isCurrent, requestClient = client) {
     const provider = state.settings?.nativePredictionsProvider;
     const valid = () => runtime.relax(target.hostId) && state.settings?.nativePredictionsProvider === provider
+      && requestClient?.hostId === "local" && requestClient.disposed !== true
       && state.preference === true && !signal.aborted && isCurrent();
     if (!provider || client?.hostId !== "local" || typeof client.sendRequest !== "function" ||
         !target?.threadId || !target.latestTurnId) return null;
@@ -634,7 +668,7 @@
       if (!valid()) return null;
       const { thread } = await client.sendRequest("thread/read", { threadId: target.threadId, includeTurns: false }, { timeoutMs: 5000 });
       if (!valid() || thread?.id !== target.threadId || thread.modelProvider !== provider || thread.ephemeral) return null;
-      if (thread.status?.type === "idle") return sample(target, signal, { client, model: thread.model, isCurrent: valid });
+      if (thread.status?.type === "idle") return sample(target, signal, { client: requestClient, model: thread.model });
       if (thread.status?.type !== "active" || thread.status.activeFlags?.length !== 0) break;
     }
     diagnostic("host_not_idle");

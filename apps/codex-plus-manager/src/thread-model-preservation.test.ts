@@ -379,8 +379,8 @@ describe("nullable restoration through existing upstream wrappers", () => {
       const sent: any[] = [];
       class Client {
         hostId = "local";
-        async sendRequest(method: string, params: any, options: any) {
-          sent.push({ method, params, options, hostId: this.hostId });
+        async sendRequest(method: string, params: any, options: any, signal?: AbortSignal) {
+          sent.push({ method, params, options, signal, hostId: this.hostId });
           return { thread: { id: "a" } };
         }
       }
@@ -428,6 +428,9 @@ describe("nullable restoration through existing upstream wrappers", () => {
         assert.equal(call.options, options);
         assert.equal(call.hostId, "local");
       }
+      const { signal } = new AbortController();
+      await client.sendRequest("thread/sample", { threadId: "a" }, { timeoutMs: 45_000 }, signal);
+      assert.equal(sent.at(-1).signal, signal, "预测的取消信号须穿过已安装的请求包装层");
     });
   }
 

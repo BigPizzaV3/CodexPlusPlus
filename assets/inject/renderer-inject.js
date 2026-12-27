@@ -541,7 +541,7 @@
   const codexPlusSettingsKey = "codexPlusSettings";
   const codexThreadScrollKey = "codexThreadScroll";
   const codexServiceTierRequestOverrideVersion = "10";
-  const codexAppServerModelRequestPatchVersion = "52";
+  const codexAppServerModelRequestPatchVersion = "53";
   const codexAppServerClientCaptureMarker = "AppServerRequestClient is missing a message dispatcher";
   const codexAppServerClientCaptureAnchor = "async sendRequest(";
   const codexRemoteSessionRecoveryVersion = "8";
@@ -38781,9 +38781,9 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
     const originalSendRequest = (client.__codexPlusModelOriginalSendRequest || client.sendRequest).bind(client);
     client.__codexPlusModelOriginalSendRequest = originalSendRequest;
     client.__codexPlusThreadModels = client.__codexPlusThreadModels || new Map();
-    client.sendRequest = async function codexPlusModelPatchedSendRequest(method, params, options) {
+    client.sendRequest = async function codexPlusModelPatchedSendRequest(method, params, options, ...rest) {
       const managed = codexPlusPluginNativeInterceptClient(method, params, options,
-        (nextOptions) => originalSendRequest(method, params, nextOptions), client.hostId);
+        (nextOptions) => originalSendRequest(method, params, nextOptions, ...rest), client.hostId);
       if (managed) return await managed;
       const requestMethod = appServerModelRequestMethod(String(method || ""), params);
       if (requestMethod === "account/logout"
@@ -38828,7 +38828,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
         String(method || ""), nextParams, options, modelContextRefresh);
       if (managedTurn) return managedTurn.result;
       const result = await sendAppServerRequestThroughExchange(client, method, nextParams,
-        () => originalSendRequest(method, nextParams, options));
+        () => originalSendRequest(method, nextParams, options, ...rest));
       noteCodexGatewayThreadStart(String(method || ""), nextParams, result, client.hostId, gatewayGeneration);
       verifyCodexPureApiResumeResult(String(method || ""), nextParams, result, client.hostId);
       noteCodexManagedSessionStart(String(method || ""), nextParams, result, client.hostId);
@@ -39042,11 +39042,11 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
     const originalSendRequest = proto.__codexPlusModelOriginalSendRequest || proto.sendRequest;
     proto.__codexPlusModelOriginalSendRequest = originalSendRequest;
     proto.__codexPlusThreadModels = proto.__codexPlusThreadModels || new Map();
-    proto.sendRequest = async function codexPlusModelPatchedSendRequest(method, params, options) {
+    proto.sendRequest = async function codexPlusModelPatchedSendRequest(method, params, options, ...rest) {
       const client = this;
       registerNativeHostClient(client);
       const managed = codexPlusPluginNativeInterceptClient(method, params, options,
-        (nextOptions) => originalSendRequest.call(client, method, params, nextOptions), client.hostId);
+        (nextOptions) => originalSendRequest.call(client, method, params, nextOptions, ...rest), client.hostId);
       if (managed) return await managed;
       const requestMethod = appServerModelRequestMethod(String(method || ""), params);
       if (requestMethod === "account/logout"
@@ -39093,7 +39093,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
         String(method || ""), nextParams, options, modelContextRefresh);
       if (managedTurn) return managedTurn.result;
       const result = await sendAppServerRequestThroughExchange(client, method, nextParams,
-        () => originalSendRequest.call(client, method, nextParams, options));
+        () => originalSendRequest.call(client, method, nextParams, options, ...rest));
       noteCodexGatewayThreadStart(String(method || ""), nextParams, result, client.hostId, gatewayGeneration);
       verifyCodexPureApiResumeResult(String(method || ""), nextParams, result, client.hostId);
       noteCodexManagedSessionStart(String(method || ""), nextParams, result, client.hostId);
@@ -49826,7 +49826,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       // 新版跨进程代理的属性也是代理。只暴露已核实归属的请求入口，保留原方法的接收者。
       if (typeof client.getHostId !== "function" ||
           await client.getHostId() !== "local") return null;
-      return { hostId: "local", sendRequest: (method, params) => client.sendRequest(method, params) };
+      return { hostId: "local", sendRequest: (...args) => client.sendRequest(...args) };
     };
     // 后台、工具、钩子经 CDP 调：window.__codexPlusUiCall("ask", 参数)。
     window.__codexPlusUiCall = (name, params) => {
