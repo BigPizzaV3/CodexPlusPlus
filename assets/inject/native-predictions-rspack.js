@@ -11,16 +11,21 @@
       const original = factory.__codexPlusNativeFastOriginal ?? factory;
       if (typeof original !== "function" || !runtime.c[key]?.exports) continue;
       const source = Function.prototype.toString.call(original);
-      const kind = source.includes("composer.prediction.pressTabToAccept") && source.includes("cumberbatch-composition")
-        ? "editor" : source.includes("cumberbatch-has-accepted-prediction") && source.includes("latestTurnId")
-          ? "atoms" : source.includes("requestUserMessagePrediction") && source.includes("cacheTarget:")
-            ? "query" : null;
+      let kind;
+      if (source.includes("composer.prediction.pressTabToAccept") && source.includes("cumberbatch-composition")) kind = "editor";
+      else if (source.includes("cumberbatch-has-accepted-prediction") && source.includes("latestTurnId")) kind = "atoms";
+      else if (source.includes("requestUserMessagePrediction") && source.includes("cacheTarget:")) kind = "query";
+      else if (source.includes("AppServerRequestClient is missing a message dispatcher") &&
+          source.includes("addRequestLifecycleListener")) kind = "requests";
       if (!kind) continue;
       if (found[kind]) return null;
       found[kind] = { source, key, exports: runtime.c[key].exports };
     }
-    const { editor, atoms, query } = found;
+    const { editor, atoms, query, requests } = found;
     if (!editor || !atoms || !query) return null;
+    // manager 的跨进程代理不公开请求 ID，也不能传 AbortSignal。原生请求客户端
+    // 与编辑器共用 AppScope，按主机读取，派发时会报告真正的 JSON-RPC ID。
+    const requestAtoms = Object.values(requests?.exports ?? {}).filter(value => value && typeof value === "object");
     const values = Object.values(editor.exports);
     const one = pattern => {
       const fns = values.filter(v => typeof v === "function" && pattern.test(Function.prototype.toString.call(v)));
@@ -55,6 +60,10 @@
     };
     return {
       create, mount, show, pluginKey,
+      requestClient(scope, fallback) {
+        const client = requestAtoms.length === 1 ? scope.get(requestAtoms[0], "local") : fallback;
+        return typeof client?.addRequestLifecycleListener === "function" ? client : null;
+      },
       lastTurn: (scope, id) => lastTurn(scope.get.bind(scope), id),
       watch: (scope, id, emit) => scope.watch?.(({ get }) => emit(lastTurn(get, id))),
       enabled(scope) {
@@ -232,6 +241,7 @@
     }
 
     function paint(a, result) {
+      // 原生插件持有灰字和 Tab 行为。已有原生插件时不接管，也不直接写入文档或发送消息。
       const view = a.controller.view;
       if (!a.plugin) {
         if (native.pluginKey.get(view.state)) return;
@@ -272,8 +282,10 @@
       try {
         const client = await root.__codexPlusResolveLocalHostClient?.();
         if (!client || !live()) return;
+        const requestClient = native.requestClient ? native.requestClient(a.scope, client) : client;
+        if (!requestClient) return api.diagnostic("rspack_unavailable");
         const target = { hostId: "local", threadId: a.id, latestTurnId: turn, generationTrigger: refresh ? "catch_up" : "live" };
-        const result = await api.sampleLocal(client, target, abort.signal, live, { refresh });
+        const result = await api.sampleLocal(client, target, abort.signal, live, requestClient, { refresh });
         if (!live()) return;
         if (!result?.text || result.sourceThreadId !== a.id || result.sourceTurnId !== turn ||
             result.text === (a.shown ?? a.hiddenResult)?.text) {

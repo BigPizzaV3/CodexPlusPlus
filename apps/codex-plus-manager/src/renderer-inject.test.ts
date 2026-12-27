@@ -4532,16 +4532,21 @@ return {
  * waterfall 的短路、出错跳过语义是宿主后续挂协议中间件的基础，都要守住。
  */
 describe("拓展运行时内核", () => {
-  it("组装产物的 MCP 刷新入口核实本机 RPC 代理，拒绝远程或已断开的连接", async () => {
+  it("组装产物核实本机 RPC 代理，保留请求参数、超时与接收者，拒绝远程或已断开的连接", async () => {
     const source = await readFile(new URL("../../../assets/inject/renderer-inject.js", import.meta.url), "utf8");
     const start = source.indexOf("  function installCodexPlusBuiltinServices()");
     const end = source.indexOf("\n  }", start);
     assert.ok(start > 0 && end > start);
+    const calls: unknown[][] = [];
     const client = {
       hostId: () => {}, disposed: false, getHostId: async () => "local",
-      sendRequest(method: string) { assert.equal(this, client); return method; },
+      sendRequest(method: string, ...args: unknown[]) {
+        assert.equal(this, client);
+        calls.push([method, ...args]);
+        return method;
+      },
     };
-    const page = {} as { __codexPlusResolveLocalHostClient: () => Promise<{ hostId: string; sendRequest(method: string): string } | null> };
+    const page = {} as { __codexPlusResolveLocalHostClient: () => Promise<{ hostId: string; sendRequest: typeof client.sendRequest } | null> };
     new Function("window", "codexPlusAppServerClient", "codexPlusSessionsCall", "codexPlusServices",
       "installCodexPlusLocaleWatcher", "syncCodexPlusBackendServices",
       `${source.slice(start, end + 4)}\ninstallCodexPlusBuiltinServices();`)(
@@ -4549,8 +4554,17 @@ describe("拓展运行时内核", () => {
         () => {}, { has: () => true }, () => {}, () => {},
       );
     const local = await page.__codexPlusResolveLocalHostClient();
-    assert.equal(local?.hostId, "local");
-    assert.equal(local?.sendRequest("mcpServerStatus/list"), "mcpServerStatus/list");
+    assert.ok(local);
+    assert.equal(local.hostId, "local");
+    assert.equal(local.sendRequest("mcpServerStatus/list"), "mcpServerStatus/list");
+    assert.deepEqual(calls[0], ["mcpServerStatus/list"]);
+    for (const [method, timeoutMs] of [["thread/read", 5000], ["thread/sample", 45_000]] as const) {
+      const params = { threadId: "thread" };
+      const options = { timeoutMs };
+      assert.equal(local.sendRequest(method, params, options), method);
+      assert.equal(calls.at(-1)?.[1], params);
+      assert.equal(calls.at(-1)?.[2], options);
+    }
     client.getHostId = async () => "ssh:remote";
     assert.equal(await page.__codexPlusResolveLocalHostClient(), null);
     client.getHostId = async () => "local";
