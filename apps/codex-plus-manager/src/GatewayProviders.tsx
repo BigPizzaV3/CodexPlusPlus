@@ -1315,7 +1315,8 @@ function PoolRow({
                     {t("复制导入链接")}
                   </button>
                 ) : null}
-                {entry.account ? (
+                {/* 引用直连供应商的账号由那边管理，在这里登录会被拒绝。 */}
+                {entry.account && !linked && entry.source !== "native:external" ? (
                   <button className="gw-text-button" disabled={busy !== null || loggingIn} onClick={onRelogin} type="button">
                     {loggingIn ? t("登录中…") : t("重新登录")}
                     <ChevronRight className="h-3.5 w-3.5" />
