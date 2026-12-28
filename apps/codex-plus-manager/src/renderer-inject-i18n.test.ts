@@ -186,6 +186,30 @@ describe("renderer-inject i18n", () => {
     assert.ok(h.codexPlusInjectEnPatterns.length > 200, "模式表应涵盖动态模板与后端消息模式");
   });
 
+  it("供应商页的 Key 临时启停和草稿保存提示能翻成英文", async () => {
+    const h = await createI18nHarness("en-US");
+    // 43-provider-page.js / 44-provider-gateway.js 运行时实际显示的文本，含状态栏拼上的后半句。
+    const samples = [
+      "重新启用",
+      "重新启用这个 Key",
+      "已临时停用该 Key（重启后自动恢复）。",
+      "已重新启用该 Key。",
+      "已临时停用该 Key（重启后自动恢复）。 已打开的对话下一条请求就用新的共享供应商。",
+      "上次提交已保存，后续修改仍待保存。",
+      "上次提交已保存，后续修改仍待保存。 新对话立即生效，已打开的对话在下一次发送时切换。",
+      "供应商配置已在别处被修改，请核对保留的草稿后再保存。",
+    ];
+    const untranslated = samples
+      .map((text) => [text, h.codexPlusT(text)])
+      .filter(([, out]) => /[\u4e00-\u9fff]/.test(out))
+      .map(([text, out]) => `${text} => ${out}`);
+    assert.deepEqual(untranslated, [], `发现未翻译文案：\n${untranslated.join("\n")}`);
+    assert.equal(
+      h.codexPlusT("已重新启用该 Key。 已打开的对话下一条请求就用新的共享供应商。"),
+      "Key re-enabled. Open chats will use the new shared provider on the next request.",
+    );
+  });
+
   it("任务面板的关联会话、草稿冲突和提示文案能翻成英文", async () => {
     const h = await createI18nHarness("en-US");
     // 都是 47-task-board-page.js 运行时实际拼出来的文本。
