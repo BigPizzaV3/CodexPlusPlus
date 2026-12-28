@@ -3726,6 +3726,7 @@ fn sync_codex_wsl_endpoint_locked(ctx: &ApplyContext) -> anyhow::Result<bool> {
 }
 
 /// 网关端口变了（例如 Windows 端口被占后换了新端口）：重写所有开着的 Agent 配置。
+/// 旧版写错了配置位置的 Agent 端口没变也重写一次。
 /// 某个 Agent 失败时继续其它的，只记录成功项的端口，最后返回第一个错误。
 pub fn reapply_if_port_changed(ctx: &ApplyContext) -> anyhow::Result<usize> {
     let _guard = AGENT_CONFIG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
@@ -3735,7 +3736,12 @@ pub fn reapply_if_port_changed(ctx: &ApplyContext) -> anyhow::Result<usize> {
     let agents = gateway
         .bindings
         .iter()
-        .filter(|(_, binding)| binding.enabled && binding.restore.applied_port != Some(ctx.port))
+        .filter(|(agent, binding)| {
+            binding.enabled
+                && (binding.restore.applied_port != Some(ctx.port)
+                    || agents::spec(agent)
+                        .is_some_and(|spec| agents::connect::config_moved(ctx, spec)))
+        })
         .map(|(agent, _)| ToolId::parse(agent))
         .collect::<Vec<_>>();
     for agent in agents {

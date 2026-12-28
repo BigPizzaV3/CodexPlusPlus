@@ -939,16 +939,38 @@ pub const ZOO_CODE: AgentSpec = AgentSpec {
 
 // ---------------------------------------------------------------- JetBrains Air
 
-/// Air 的配置目录：macOS `~/Library/Application Support/JetBrains/Air`，Windows `%APPDATA%`，Linux XDG。
+/// 自定义 ACP Agent 的配置目录，三个系统都是 `~/.jetbrains`（JetBrains 文档「Air in IDEs → Manage agents」）。
+/// IDE 里的 Air 和 AI Assistant 共用其中的 `acp.json`；独立的 Air 应用不支持自定义 Agent，
+/// 它的数据目录 `JetBrains/Air` 里的 `acp.json` 没有程序会读（#4004）。
 fn air_dir(env: &AgentEnv) -> PathBuf {
-    env.app_config().join("JetBrains").join("Air")
+    env.home_path(".jetbrains")
+}
+
+/// 本机有 2026.2 及以后的 JetBrains IDE（配置目录名形如 `IntelliJIdea2026.3`），或已经配过自定义 Agent。
+fn air_detect(env: &AgentEnv) -> bool {
+    if air_dir(env).join("acp.json").is_file() {
+        return true;
+    }
+    std::fs::read_dir(env.app_config().join("JetBrains")).is_ok_and(|dirs| {
+        dirs.flatten().any(|dir| {
+            let name = dir.file_name().to_string_lossy().into_owned();
+            let version = name.trim_start_matches(|ch: char| !ch.is_ascii_digit());
+            version
+                .split_once('.')
+                .and_then(|(year, minor)| {
+                    Some((year.parse::<u32>().ok()?, minor.parse::<u32>().ok()?))
+                })
+                .is_some_and(|version| version >= (2026, 2))
+                && dir.path().is_dir()
+        })
+    })
 }
 
 fn air_opencode_config(env: &AgentEnv) -> PathBuf {
     air_dir(env).join("codexplus-opencode.json")
 }
 
-/// Air 自己的 Agent 没有可改的地址，但它接受任何 ACP Agent（`acp.json` 的 `agent_servers`）。
+/// Air 自带的 Agent 没有可改的地址，但它接受任何 ACP Agent（`acp.json` 的 `agent_servers`）。
 /// 这里加一个跑 `opencode acp` 的「Codex++」Agent，用 `OPENCODE_CONFIG` 指向一份只开 Codex++
 /// 供应商的 OpenCode 配置，Air 的模型菜单里就是网关的模型。
 fn air_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Result<()> {
@@ -989,10 +1011,10 @@ pub const JETBRAINS_AIR: AgentSpec = AgentSpec {
     name: "JetBrains Air",
     binary: "",
     wire: AgentWire::Chat,
-    detect: |env| air_dir(env).is_dir(),
+    detect: air_detect,
     config_path: |env| air_dir(env).join("acp.json"),
     write: air_write,
-    hint: "在 Air 新建任务时从 Agent 菜单选 Codex++，模型菜单里是本地服务的模型；需要本机装有 OpenCode",
+    hint: "重启 IDE，在 Air 或 AI Chat 新建会话时从 Agent 菜单选 Codex++，模型菜单里是本地服务的模型；需要本机装有 OpenCode，独立的 Air 应用不支持自定义 Agent",
 };
 
 // ---------------------------------------------------------------- Copilot (JetBrains)
@@ -2316,8 +2338,7 @@ mod tests {
     fn air_runs_opencode_on_gateway_config() {
         let temp = tempfile::tempdir().unwrap();
         let env = AgentEnv::at(temp.path()).with_os(Os::Linux);
-        // 逐段拼：Windows 上 join(".config/JetBrains/Air") 会留下混用的分隔符，和实现拼出的字符串对不上。
-        let dir = temp.path().join(".config").join("JetBrains").join("Air");
+        let dir = temp.path().join(".jetbrains");
         write_file(
             &dir.join("acp.json"),
             r#"{"agent_servers":{"Mine":{"command":"x"}}}"#,
@@ -2336,6 +2357,28 @@ mod tests {
         let config = json_of(&files[&dir.join("codexplus-opencode.json")]);
         assert_eq!(config["enabled_providers"][0], "codexplus");
         assert_eq!(config["model"], "codexplus/ds/deepseek-chat");
+    }
+
+    #[test]
+    fn air_uses_the_shared_acp_file_and_detects_recent_ides() {
+        for os in [Os::Mac, Os::Windows, Os::Linux] {
+            let temp = tempfile::tempdir().unwrap();
+            let env = AgentEnv::at(temp.path()).with_os(os);
+            let expected = temp.path().join(".jetbrains").join("acp.json");
+            assert_eq!((JETBRAINS_AIR.config_path)(&env), expected);
+            let installed = || crate::gateway::agents::installed(&JETBRAINS_AIR, &env);
+            let ides = env.app_config().join("JetBrains");
+            for unsupported in ["Air", "consentOptions", "IntelliJIdea2025.1", "PyCharm2026.1"] {
+                std::fs::create_dir_all(ides.join(unsupported)).unwrap();
+            }
+            assert!(!installed(), "独立 Air 应用和旧版 IDE 读不到 acp.json");
+            std::fs::create_dir_all(ides.join("IntelliJIdea2026.3")).unwrap();
+            assert!(installed());
+            std::fs::remove_dir_all(&ides).unwrap();
+            assert!(!installed());
+            write_file(&expected, "{}");
+            assert!(installed());
+        }
     }
 
     /// 已有用户配置时接入再断开：每个改过的文件都逐字节回到接入前（带注释的原文也一样）。

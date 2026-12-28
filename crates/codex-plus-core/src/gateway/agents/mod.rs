@@ -229,7 +229,8 @@ pub fn installed(spec: &AgentSpec, env: &AgentEnv) -> bool {
     if !(spec.detect)(env) {
         return false;
     }
-    if env.has_binary(spec.binary) {
+    // JetBrains Air 的探测认的是 IDE 本身，`~/.jetbrains` 要到第一次加自定义 Agent 才会建。
+    if env.has_binary(spec.binary) || spec.id == "jetbrains-air" {
         return true;
     }
     let config = (spec.config_path)(env);

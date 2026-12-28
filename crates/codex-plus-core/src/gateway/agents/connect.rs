@@ -103,6 +103,10 @@ pub fn write(
     gateway: &GatewaySettings,
     binding: &AgentBinding,
 ) -> anyhow::Result<()> {
+    // 旧版写错了位置：先把那边还原，再写到现在的位置。
+    if config_moved(ctx, spec) {
+        restore(ctx, spec)?;
+    }
     let wiring = wiring(gateway, binding, spec.id, ctx.port);
     let mut set = FileSet::new();
     (spec.write)(&ctx.agent_env, &wiring, &mut set)?;
@@ -121,6 +125,15 @@ pub fn write(
         files::write_file(&change.path, change.after.as_deref())?;
     }
     Ok(())
+}
+
+/// 旧版把 JetBrains Air 接到了没有程序会读的目录（#4004）：存档里没有现在的配置文件，就是还没挪过来。
+/// 只看这一个 Agent，别的 Agent 改到的文件不一定包含 `config_path`。
+pub fn config_moved(ctx: &ApplyContext, spec: &AgentSpec) -> bool {
+    spec.id == "jetbrains-air"
+        && stash::load_stash::<AgentStash>(&stash_path(ctx, spec.id)).is_some_and(|agent_stash| {
+            !agent_stash.files.contains_key(&(spec.config_path)(&ctx.agent_env))
+        })
 }
 
 /// 断开：把网关改过的键改回接入前的值，然后删掉存档。没有存档时什么都不做。
