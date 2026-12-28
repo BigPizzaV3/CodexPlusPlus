@@ -214,6 +214,14 @@ fn client_token(headers: &str) -> Option<String> {
     })
 }
 
+/// 请求带来的密钥。Gemini 客户端把 Key 放在 `x-goog-api-key` 或查询串 `?key=` 里。
+pub(super) fn request_token(headers: &str, path: &str) -> String {
+    client_token(headers)
+        .or_else(|| header_value_from_headers(headers, "x-goog-api-key"))
+        .or_else(|| query_param(path, "key"))
+        .unwrap_or_default()
+}
+
 async fn write_error(
     stream: &mut tokio::net::TcpStream,
     agent: &ToolId,
@@ -268,8 +276,8 @@ pub(crate) async fn handle(
     remote_addr_text: Option<String>,
 ) -> anyhow::Result<()> {
     let body: Vec<u8> = body.into();
-    // `path` 带查询串：取出 Gemini 的 `?key=` 后去掉，后面的日志、路由都只用路径。
-    let query_key = query_param(path, "key");
+    // `path` 带查询串：取出密钥后去掉，后面的日志、路由都只用路径。
+    let provided = request_token(headers, path);
     let path = path.split('?').next().unwrap_or(path);
     let Some((agent, tail)) = split_gateway_path(path) else {
         return write_error(stream, &ToolId::Claude, 404, "未知的本地服务路径").await;
@@ -308,12 +316,12 @@ pub(crate) async fn handle(
         stream.shutdown().await?;
         return Ok(());
     }
-    // Gemini 客户端把 Key 放在 `x-goog-api-key` 或查询串 `?key=` 里。
-    let provided = client_token(headers)
-        .or_else(|| header_value_from_headers(headers, "x-goog-api-key"))
-        .or(query_key)
-        .unwrap_or_default();
-    if !token_matches(&binding.token, provided.trim()) {
+    let authorized = if super::lan_share::is_lan_agent(&agent) {
+        super::lan_share::authorized(&gateway, &provided)
+    } else {
+        token_matches(&binding.token, provided.trim())
+    };
+    if !authorized {
         log_helper_response(
             "gateway.unauthorized",
             method,

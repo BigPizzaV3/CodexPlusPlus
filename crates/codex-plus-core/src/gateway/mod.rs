@@ -53,6 +53,7 @@ pub mod images;
 #[cfg(any(windows, test))]
 pub(crate) mod native_images;
 pub mod key_pool;
+pub mod lan_share;
 pub mod meta_sync;
 pub mod model_sync;
 pub mod native_models;

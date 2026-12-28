@@ -5,6 +5,24 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "局域网共享": "LAN sharing",
+  "开启后，同一局域网里持有设备密钥的设备可以使用你勾选的供应商，费用算在你的 Key 上。连接是未加密的 HTTP，请只在可信网络中使用。确定开启？": "Devices on the same LAN that hold a device key will be able to use the providers you select, billed to your keys. The connection is unencrypted HTTP, so use it only on a trusted network. Turn it on?",
+  "端口要在 1024 到 65535 之间": "The port must be between 1024 and 65535",
+  "共享中": "Sharing",
+  "还没有设备": "No devices yet",
+  "让其他设备使用本机的供应商": "Let other devices use this computer's providers",
+  "默认关闭。只共享下面勾选的 API Key 供应商，每台设备用单独的密钥，费用算在你的 Key 上。登录账号和订阅不能共享。": "Off by default. Shares only the API key providers selected below. Each device gets its own key, and usage is billed to your keys. Signed-in accounts and subscriptions can't be shared.",
+  "允许局域网设备连接": "Allow LAN devices to connect",
+  "和本机端口分开，只提供共享接口。系统防火墙询问时需要放行。": "Separate from the local port and serves only the sharing API. Allow it if the system firewall asks.",
+  "共享端口": "Sharing port",
+  "共享的供应商": "Shared providers",
+  "没有可以共享的供应商。先在共享供应商里添加一家用 API Key 的。": "No providers can be shared. Add one that uses an API key first.",
+  "设备": "Devices",
+  "设备名": "Device name",
+  "设备名，例如 书房电脑": "Device name, such as Study PC",
+  "复制密钥": "Copy key",
+  "其他设备填写的地址": "Address for other devices",
+  "OpenAI 兼容客户端填这个地址。Claude Code 等 Anthropic 客户端去掉末尾的 /v1。": "Use this address in OpenAI-compatible clients. For Claude Code and other Anthropic clients, drop the trailing /v1.",
   "在 Codex++ 设置页选择新任务模式、新项目目录和可见侧栏项目，收藏消息以便回看": "Choose the mode for new tasks, the folder for new projects and visible sidebar entries in Codex++ settings, and bookmark messages to revisit them.",
   "模型选择器里按供应商分组折叠": "Groups models by provider in the model picker, with collapsible groups",
   "Codex 窗口的皮肤与壁纸": "Skins and wallpapers for the Codex window",
@@ -6015,6 +6033,8 @@ export const EN_PLAIN: Record<string, string> = {
 
 // Interpolated strings: tf("前缀 {0}", [x]) -> EN_TEMPLATE["前缀 {0}"] with {0} filled.
 export const EN_TEMPLATE: Record<string, string> = {
+  "移除「{0}」后，它的密钥立即失效。确定移除？": "Removing \"{0}\" disables its key immediately. Remove it?",
+  "「{0}」的密钥只显示这一次，请现在复制：": "The key for \"{0}\" is shown only once. Copy it now:",
   "Claude Code 按钮：{0}": "Claude Code buttons: {0}",
   "Claude Code 工具：{0}": "Claude Code tools: {0}",
   "Claude Code 事件：{0}": "Claude Code events: {0}",

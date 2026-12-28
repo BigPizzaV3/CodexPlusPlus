@@ -1,0 +1,73 @@
+/* 局域网共享设置。统一带 `:root .shell .lan-share-*` 前缀，颜色只用主题变量。 */
+:root .shell .lan-share-port {
+  width: 96px;
+}
+
+:root .shell .lan-share-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid hsl(var(--cx-row-divider, var(--border)));
+  font-size: var(--fs-body);
+}
+
+:root .shell .lan-share-box strong {
+  font-weight: 500;
+}
+
+:root .shell .lan-share-box p {
+  margin: 0;
+  color: hsl(var(--muted-foreground));
+  font-size: var(--fs-small);
+}
+
+:root .shell .lan-share-providers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+}
+
+:root .shell .lan-share-providers label,
+:root .shell .lan-share-device {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+:root .shell .lan-share-device > span,
+:root .shell .lan-share-device > input {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+:root .shell .lan-share-device > small {
+  color: hsl(var(--muted-foreground));
+  font-size: var(--fs-small);
+}
+
+:root .shell .lan-share-token {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid hsl(var(--border));
+  border-radius: var(--radius-md);
+  background: hsl(var(--muted) / 0.3);
+}
+
+:root .shell .lan-share-token > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+:root .shell .lan-share-token code {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: var(--fs-small);
+}

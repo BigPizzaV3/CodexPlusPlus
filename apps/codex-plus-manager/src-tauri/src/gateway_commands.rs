@@ -5223,6 +5223,8 @@ pub fn start_from_saved_state() {
     codex_plus_core::wsl_network::start_codex_gateway_wsl_watch();
     // 「工作位置：WSL」配置同步（#3235，仅 Windows、默认关闭）：开着时把 Windows 侧配置的变化带到 WSL 侧。
     codex_plus_core::wsl_sync::start_codex_wsl_sync_watch();
+    // 局域网共享（#4011）：上次开着就恢复监听，默认关闭时什么都不做。
+    codex_plus_core::gateway::lan_share::sync();
     let Ok(gateway) = GatewayStore::default().load() else {
         return;
     };

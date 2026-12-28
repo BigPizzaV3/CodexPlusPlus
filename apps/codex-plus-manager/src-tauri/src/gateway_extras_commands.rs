@@ -5,6 +5,7 @@
 //! - `"saveToolCompression"`：保存工具输出压缩配置到 `GatewayStore`；
 //! - `"previewToolCompression"`：对样本文本执行白名单检查与压缩试跑；
 //! - `"saveOtlp"`：合并前端提交的 OTLP 配置（保留脱敏占位符对应的已存凭据）并持久化；
+//! - `"loadLanShare"` / `"saveLanShare"` / `"addLanDevice"` / `"removeLanDevice"`：局域网共享（#4011）；
 //! - `"testOtlp"`：支持未保存草稿合并凭据后直发一条测试信号，返回连通性与耗时。
 
 use std::time::Instant;
@@ -104,6 +105,25 @@ fn preview_tool_compression(
         "strategies": strategies,
         "compressedText": compressed_text,
     })
+}
+
+/// 局域网共享的读写。新设备的密钥只在添加这一次返回。
+fn lan_share_request(action: &str, payload: &Value) -> anyhow::Result<Value> {
+    use codex_plus_core::gateway::lan_share;
+    let text = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or_default();
+    let mut token = None;
+    match action {
+        "saveLanShare" => {
+            let port = payload.get("port").and_then(Value::as_u64).and_then(|port| u16::try_from(port).ok());
+            let port = port.ok_or_else(|| anyhow::anyhow!("端口要在 1024 到 65535 之间"))?;
+            let providers = serde_json::from_value(payload.get("providers").cloned().unwrap_or_default())?;
+            lan_share::save(payload.get("enabled").and_then(Value::as_bool) == Some(true), port, providers)?;
+        }
+        "addLanDevice" => token = Some(lan_share::add_device(text("name"))?),
+        "removeLanDevice" => lan_share::remove_device(text("id"))?,
+        _ => {}
+    }
+    Ok(json!({ "status": "ok", "lanShare": lan_share::status()?, "token": token }))
 }
 
 #[tauri::command]
@@ -224,6 +244,12 @@ pub async fn gateway_extras_request(
                 "result": result,
                 "otlpStatus": otlp::status(),
             }))
+        }
+        "loadLanShare" | "saveLanShare" | "addLanDevice" | "removeLanDevice" => {
+            tauri::async_runtime::spawn_blocking(move || lan_share_request(&action, &payload))
+                .await
+                .map_err(|error| format!("局域网共享任务异常：{error}"))?
+                .map_err(|error| format!("{error:#}"))
         }
         other => Err(format!("未知的本地服务扩展动作：{other}")),
     }
