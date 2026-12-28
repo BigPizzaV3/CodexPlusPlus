@@ -45,11 +45,38 @@ fn vendor_assets_cover_their_current_models() {
             true,
         ),
         (
-            "gemini-4-argon",
+            "gemini-helium",
             "Gemini",
-            &["low", "medium", "high"],
-            "medium",
-            1_000_000,
+            &["minimal", "low", "medium", "high", "xhigh"],
+            "high",
+            1_048_576,
+            Some(65_536),
+            true,
+        ),
+        (
+            "gemini-helium-cyber-permissive",
+            "Gemini",
+            &["minimal", "low", "medium", "high", "xhigh"],
+            "high",
+            1_048_576,
+            Some(65_536),
+            true,
+        ),
+        (
+            "gemini-4-neon",
+            "Gemini",
+            &["low", "medium", "high", "xhigh"],
+            "high",
+            1_048_576,
+            Some(65_536),
+            true,
+        ),
+        (
+            "gemini-4-neon-cyber-permissive",
+            "Gemini",
+            &["low", "medium", "high", "xhigh"],
+            "high",
+            1_048_576,
             Some(65_536),
             true,
         ),
@@ -58,7 +85,43 @@ fn vendor_assets_cover_their_current_models() {
             "Gemini",
             &["low", "medium", "high", "xhigh"],
             "high",
-            1_000_000,
+            1_048_576,
+            Some(65_536),
+            true,
+        ),
+        (
+            "gemini-4-carbon",
+            "Gemini",
+            &["low", "medium", "high"],
+            "medium",
+            1_048_576,
+            Some(65_536),
+            true,
+        ),
+        (
+            "gemini-4-carbon-cyber-permissive",
+            "Gemini",
+            &["low", "medium", "high"],
+            "high",
+            1_048_576,
+            Some(65_536),
+            true,
+        ),
+        (
+            "gemini-4-argon",
+            "Gemini",
+            &["low", "medium", "high"],
+            "medium",
+            1_048_576,
+            Some(65_536),
+            true,
+        ),
+        (
+            "gemini-4-argon-cyber-permissive",
+            "Gemini",
+            &["low", "medium", "high"],
+            "high",
+            1_048_576,
             Some(65_536),
             true,
         ),
@@ -146,6 +209,18 @@ fn vendor_assets_cover_their_current_models() {
             entry["input_modalities"],
             serde_json::json!(["text", "image"]),
             "{slug} 的输入模态"
+        );
+    }
+
+    for slug in ["gemini-4-argon", "gemini-4-argon-cyber-permissive"] {
+        let metadata = builtin_model_metadata(slug).unwrap();
+        assert_eq!(
+            metadata.entry["description"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("2026-12-15"),
+            slug == "gemini-4-argon",
+            "{slug} 的生命周期说明"
         );
     }
 }

@@ -10260,7 +10260,12 @@ async fn upstream_request_parts_with_meta(
             converted.body
         }
         // Responses → Gemini generateContent：模型与流式标志体现在 URL 中。
-        RelayProtocol::Gemini => crate::gemini_bridge::responses_to_gemini_request(request_json)?,
+        RelayProtocol::Gemini => {
+            crate::gemini_bridge::responses_to_gemini_request_with_streaming(
+                request_json,
+                request_is_stream,
+            )?
+        }
     };
     if request_conversion
         && relay.protocol == RelayProtocol::ChatCompletions
