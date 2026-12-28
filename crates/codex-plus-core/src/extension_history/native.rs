@@ -122,7 +122,7 @@ pub(super) struct State {
     pub turn: String,
     parent: Option<String>,
     user_seen: bool,
-    // 调用只在同一轮内关联；跨轮仅共享每名子代理的一份标签和终态指纹。
+    // 调用只在同一轮内关联。跨轮只留协作调用的 id（用来隐藏迟到结果），以及每名子代理的标签和终态指纹。
     calls: HashMap<String, Call>,
     sent: HashSet<(String, String)>,
     children: Arc<HashMap<String, Child>>,
@@ -150,7 +150,8 @@ impl State {
     pub(super) fn start(&mut self, payload: &Value) -> Option<Value> {
         let id = field(payload, "turn_id").filter(|id| *id != self.turn)?;
         self.turn = id.to_owned();
-        self.calls.clear();
+        self.calls.retain(|_, call| !matches!(call, Call::Tool));
+        self.calls.values_mut().for_each(|call| *call = Call::Consumed);
         self.sent.clear();
         let mut start = json!({"turn": id});
         for (key, src) in [("model", "model"), ("reasoningEffort", "effort")] {
@@ -206,13 +207,12 @@ impl State {
         let call = field(payload, "call_id").unwrap_or_default();
         let output = &payload["output"];
         let pending = match self.calls.get_mut(call) {
-            Some(Call::Tool) => {
+            // 没登记过的是 local_shell_call 或上一轮的普通工具，照常给出正文。
+            Some(Call::Tool) | None => {
                 let text = truncate(&output_text(output), MAX_TEXT);
                 emit("tool/result", json!({"turn":self.turn,"callId":call,"output":text}));
                 return;
             }
-            // 无法归属的结果也可能是已过期的协作调用，不回退到原始输出。
-            None => Call::Consumed,
             Some(agent) => std::mem::replace(agent, Call::Consumed),
         };
         emit("tool/result", json!({"turn":self.turn,"callId":call,"output":""}));

@@ -599,3 +599,32 @@ fn native_timing_and_usage_expose_only_recorded_metrics() -> anyhow::Result<()> 
     assert!(events[7]["data"].get("firstTokenMs").is_none());
     Ok(())
 }
+
+#[test]
+fn late_and_unregistered_tool_results_keep_text_but_collaboration_stays_hidden() -> anyhow::Result<()> {
+    let _guard = crate::common::global_state_lock();
+    let temp = home_with_threads();
+    let home = temp.path();
+    let turn = |id: &str| json!({"type":"turn_context","payload":{"turn_id":id}});
+    let call_row = |id: &str, name: &str| json!({"type":"response_item","payload":{
+        "type":"function_call","name":name,"call_id":id,"arguments":"{}"}});
+    let output = |id: &str, text: &str| json!({"type":"response_item","payload":{
+        "type":"function_call_output","call_id":id,"output":text}});
+    let rows = [
+        turn("one"),
+        json!({"type":"response_item","payload":{"type":"local_shell_call","call_id":"local","status":"completed",
+            "action":{"type":"exec","command":["ls"]}}}),
+        output("local", "a.txt"),
+        call_row("tool", "shell"),
+        call_row("agent", "spawn_agent"),
+        turn("two"),
+        output("tool", "late text"),
+        output("agent", r#"{"agent_id":"child","extra":"private"}"#),
+    ];
+    fs::write(home.join("rollout-a.jsonl"), rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"))?;
+    let events = call(home, "listEvents", &json!({"id":"t-a","types":["tool/result"]}))?;
+    let texts: Vec<_> = events.as_array().unwrap().iter().map(|e| e["data"]["output"].as_str().unwrap()).collect();
+    assert_eq!(texts, ["a.txt", "late text", ""]);
+    assert!(!events.to_string().contains("private"));
+    Ok(())
+}
