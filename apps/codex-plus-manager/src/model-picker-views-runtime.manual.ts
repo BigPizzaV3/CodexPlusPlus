@@ -988,6 +988,99 @@ if (isTestEntry) {
     let browser: any;
     before(async () => { browser = await launchPickerBrowser(); });
     after(async () => { await browser?.close(); });
+    it("keeps window settings folded and allows intermediate ticks and exact values", async () => {
+      const source = await readFile(shardPath, "utf8");
+      const fixture = await createPickerFixture(browser, { source: `
+        let chosen = null;
+        const codexDeferredContexts = new Map();
+        const codexThreadContextSignature = c => String(c.model_context_window);
+        const codexPerModelContextEnabled = () => true;
+        const codexThreadContextOverrideInRange = n => Number.isInteger(n) && n >= 8000 && n <= 2000000;
+        const codexSessionContextSelection = () => ({ threadId: "", model: "selected", label: "Sol",
+          override: chosen, config: { model_context_window: chosen || 400000 } });
+        const codexSetHomeContext = (model, n) => { chosen = n; };
+        function codexPlusIsModelGroup(slug, groupId) {
+          return groupId === "codex-plus-gateway-groups" || slug?.startsWith("group/");
+        }
+        ${source}` });
+      try {
+        const page = fixture.page;
+        const toggle = page.locator(".codex-plus-window-toggle");
+        const slider = page.getByRole("slider");
+        assert.equal(await slider.count(), 0);
+        await toggle.click();
+        if (process.env.PICKER_SCREENSHOT) await page.screenshot({ path: process.env.PICKER_SCREENSHOT });
+        const ticks = page.locator(".codex-plus-window-ticks");
+        await ticks.click({ position: { x: (await ticks.boundingBox()).width * .65, y: 10 } });
+        assert.equal(await slider.inputValue(), "650000");
+        // Marks must not intercept the immediately neighboring minor ticks.
+        await ticks.click({ position: { x: (await ticks.boundingBox()).width * .525, y: 5 } });
+        assert.equal(await slider.inputValue(), "525000");
+        const bounds = await slider.boundingBox();
+        await page.mouse.move(bounds.x + bounds.width * .525, bounds.y + 8);
+        await page.mouse.down();
+        await page.mouse.move(bounds.x + bounds.width * .65, bounds.y + 8, { steps: 5 });
+        await page.mouse.up();
+        assert.equal(await slider.inputValue(), "650000");
+        await page.locator(".codex-plus-window-apply").click();
+        assert.match(await toggle.textContent(), /650K/);
+        await toggle.click();
+        await page.getByText("1M", { exact: true }).click();
+        assert.equal(await slider.inputValue(), "1000000");
+        const value = page.locator(".codex-plus-window-value");
+        await value.fill("7999");
+        await value.press("Enter");
+        assert.equal(await value.getAttribute("aria-invalid"), "true");
+        assert.equal(await page.locator(".codex-plus-window-apply").isDisabled(), true);
+        await value.fill("612345");
+        await value.press("Enter");
+        assert.match(await toggle.textContent(), /612345/);
+        await toggle.click();
+        await page.locator(".codex-plus-window-reset").click();
+        assert.match(await toggle.textContent(), /400K/);
+        await switchToList(page);
+        await toggle.click();
+        await page.getByText("200K", { exact: true }).click();
+        await slider.press("ArrowRight");
+        assert.equal(await slider.inputValue(), "225000");
+        await slider.press("Escape");
+        assert.equal(await slider.count(), 0);
+        assert.match(await toggle.textContent(), /400K/);
+        assert.deepEqual(fixture.errors, []);
+      } finally { await fixture.close(); }
+    });
+    it("separates pending and observed context values in an existing thread", async () => {
+      const source = await readFile(shardPath, "utf8");
+      const fixture = await createPickerFixture(browser, { source: `
+        let chosen = 500000;
+        const codexDeferredContexts = new Map();
+        const codexThreadContextSignature = c => String(c.model_context_window);
+        const codexPerModelContextEnabled = () => true;
+        const codexThreadContextOverrideInRange = n => Number.isInteger(n) && n >= 8000 && n <= 2000000;
+        const codexSessionContextSelection = () => ({threadId:"local-id", model:"selected", label:"Sol",
+          defaultWindow:400000, override:chosen, config:{model_context_window:chosen || 400000}});
+        const codexSessionContextService = () => ({set:(_id, _model, n) => { chosen = n; }});
+        window.__codexPlusObservedContextWindows = new Map([["local-id",475000]]);
+        window.__codexPlusThreadContexts = new Map([["local-id","500000"]]);
+        window.markDelayed = () => codexDeferredContexts.set("local-id",String(chosen));
+        function codexPlusIsModelGroup(slug, groupId) {
+          return groupId === "codex-plus-gateway-groups" || slug?.startsWith("group/");
+        }
+        ${source}` });
+      try {
+        const page = fixture.page;
+        const toggle = page.locator(".codex-plus-window-toggle");
+        assert.doesNotMatch(await toggle.textContent(), /待生效/);
+        await toggle.click();
+        await page.getByText("1M", { exact: true }).click();
+        await page.locator(".codex-plus-window-apply").click();
+        assert.match(await toggle.textContent(), /1M 待生效/);
+        await page.evaluate(() => (window as any).markDelayed());
+        await toggle.click();
+        assert.match(await page.locator(".codex-plus-window-hint").textContent(), /475,000.*待重新加载/);
+        assert.deepEqual(fixture.errors, []);
+      } finally { await fixture.close(); }
+    });
     for (const scenario of pickerViewScenarios) {
       it(scenario.name, async () => {
         const fixture = await createPickerFixture(browser);
