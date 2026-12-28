@@ -1881,7 +1881,17 @@
     "新聊天中已有其他草稿，未覆盖。请先保存或清空后重试。": "The new chat already has another draft, so it was left as is. Save or clear it and try again.",
     "未能确认新聊天草稿，任务状态未改动。请展开侧栏后重试。": "Could not verify the new chat draft, so the task status was left unchanged. Expand the sidebar and try again.",
     "请先处理未保存的任务修改": "Resolve unsaved task changes first",
-    "创建任务草稿失败": "Could not create the task draft"
+    "创建任务草稿失败": "Could not create the task draft",
+    "文件已经写入。放弃后会丢弃后续编辑，并停止重试尚未完成的配置更新。": "The file was already written. Discarding drops later edits and stops retrying the unfinished configuration update.",
+    "内容又有修改，请再次保存": "The content changed again. Save once more",
+    "文件已在别处被修改，请重新读取": "The file was changed elsewhere. Reload it",
+    "文件已保存，配置更新未完成。可点“保存”重试": "The file was saved, but the configuration update did not finish. Click Save to retry",
+    "读取 hook 列表失败": "Could not read the hook list",
+    "读取 hook 配置失败": "Could not read the hook configuration",
+    "配置重载失败": "Could not reload the configuration",
+    "项目目录为空": "Project directory is empty",
+    "项目目录必须是绝对路径": "Project directory must be an absolute path",
+    "项目目录不能包含 ..": "Project directory cannot contain .."
   },
   "templates": {
     "上次余额 {0} · {1}": "Last balance {0} · {1}",
@@ -3330,6 +3340,38 @@
       "Exit code $1: Codex logs this as a hook error without blocking."
     ],
     [
+      "^已保存 (.+?)，搬迁了 (\\d+) 条开关记录，信任了 (\\d+) 条 hook。新会话立即生效，已打开的会话下一轮生效。$",
+      "Saved $1, migrated $2 toggle record(s), trusted $3 hook(s). Applies immediately to new chats and on the next turn for open chats."
+    ],
+    [
+      "^已保存 (.+?)，搬迁了 (\\d+) 条开关记录。新会话立即生效，已打开的会话下一轮生效。$",
+      "Saved $1, migrated $2 toggle record(s). Applies immediately to new chats and on the next turn for open chats."
+    ],
+    [
+      "^已保存 (.+?)，信任了 (\\d+) 条 hook。新会话立即生效，已打开的会话下一轮生效。$",
+      "Saved $1, trusted $2 hook(s). Applies immediately to new chats and on the next turn for open chats."
+    ],
+    [
+      "^已保存 (.+)。新会话立即生效，已打开的会话下一轮生效。$",
+      "Saved $1. Applies immediately to new chats and on the next turn for open chats."
+    ],
+    [
+      "^已保存 (.+?)，搬迁了 (\\d+) 条开关记录，信任了 (\\d+) 条 hook。这个项目还没被 Codex 信任，hooks 不会加载。$",
+      "Saved $1, migrated $2 toggle record(s), trusted $3 hook(s). This project is not trusted in Codex yet, so hooks will not load."
+    ],
+    [
+      "^已保存 (.+?)，搬迁了 (\\d+) 条开关记录。这个项目还没被 Codex 信任，hooks 不会加载。$",
+      "Saved $1, migrated $2 toggle record(s). This project is not trusted in Codex yet, so hooks will not load."
+    ],
+    [
+      "^已保存 (.+?)，信任了 (\\d+) 条 hook。这个项目还没被 Codex 信任，hooks 不会加载。$",
+      "Saved $1, trusted $2 hook(s). This project is not trusted in Codex yet, so hooks will not load."
+    ],
+    [
+      "^已保存 (.+)。这个项目还没被 Codex 信任，hooks 不会加载。$",
+      "Saved $1. This project is not trusted in Codex yet, so hooks will not load."
+    ],
+    [
       "^已保存 (.+?)，搬迁了 (\\d+) 条开关记录，信任了 (\\d+) 条 hook。$",
       "Saved $1, migrated $2 toggle record(s), trusted $3 hook(s)."
     ],
@@ -3528,6 +3570,26 @@
     [
       "^未能确认新聊天的工作目录，请先选择项目再重试：(.+)$",
       "Could not verify the working directory for the new chat. Choose a project and try again: $1"
+    ],
+    [
+      "^Codex\\+\\+ 用户层 hooks\\.json 里有 (\\d+) 条 hook，但当前 app-server 一条都看不到（app-server 没有读到这份用户层文件）。 请检查 hook 配置是否合法、app-server 是否加载成功；app-server 若在使用另一份 CODEX_HOME，请直接在它使用的 CODEX_HOME 里配置 hooks。$",
+      "Codex++ user-level hooks.json has $1 hook(s), but the current app-server sees none (it did not read this user-level file). Check that your Hooks config is valid and app-server loaded it. If app-server uses another CODEX_HOME, configure hooks there directly."
+    ],
+    [
+      "^Codex\\+\\+ 用户层 hooks\\.json 里有 (\\d+) 条 hook，但当前 app-server 一条都看不到。 工作位置为 WSL 时 app-server 使用 WSL 内的 ~/\\.codex，与 Codex\\+\\+ 管理的 (.+) 不是同一份 CODEX_HOME。 可在 WSL 中把 ~/\\.codex 软链到共享目录（例如 /mnt/<盘>/Codex），或在此工作位置单独配置 hooks。$",
+      "Codex++ user-level hooks.json has $1 hook(s), but the current app-server sees none. When working in WSL, app-server uses ~/.codex inside WSL, which is not the same CODEX_HOME as $2 managed by Codex++. In WSL, symlink ~/.codex to a shared folder (e.g. /mnt/<drive>/Codex), or configure hooks separately for this workspace."
+    ],
+    [
+      "^项目目录不存在：(.+)$",
+      "Project directory does not exist: $1"
+    ],
+    [
+      "^(.+)（(项目目录为空|项目目录必须是绝对路径|项目目录不能包含 \\.\\.|项目目录不存在：.+)）$",
+      "$1 ($2)"
+    ],
+    [
+      "^(\\d+) 条$",
+      "$1 hook(s)"
     ]
   ]
 }

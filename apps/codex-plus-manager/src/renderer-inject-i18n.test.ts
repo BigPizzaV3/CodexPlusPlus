@@ -210,6 +210,36 @@ describe("renderer-inject i18n", () => {
     );
   });
 
+  it("Hooks 编辑器保存后的状态、跳过原因和 CODEX_HOME 提示能翻成英文", async () => {
+    const h = await createI18nHarness("en-US");
+    // 96-hooks-editor.js 运行时拼出来的整句：保存结果后面还接着生效说明，提示由两三句拼成。
+    const samples = [
+      "已保存 C:/Users/me/.codex/hooks.json。新会话立即生效，已打开的会话下一轮生效。",
+      "已保存 C:/Users/me/.codex/hooks.json，搬迁了 2 条开关记录。新会话立即生效，已打开的会话下一轮生效。",
+      "已保存 C:/Users/me/.codex/hooks.json，信任了 1 条 hook。新会话立即生效，已打开的会话下一轮生效。",
+      "已保存 C:/Users/me/.codex/hooks.json，搬迁了 2 条开关记录，信任了 1 条 hook。新会话立即生效，已打开的会话下一轮生效。",
+      "已保存 D:/work/app/.codex/hooks.json。这个项目还没被 Codex 信任，hooks 不会加载。",
+      "已保存 D:/work/app/.codex/hooks.json，搬迁了 1 条开关记录，信任了 2 条 hook。这个项目还没被 Codex 信任，hooks 不会加载。",
+      "文件已经写入。放弃后会丢弃后续编辑，并停止重试尚未完成的配置更新。",
+      "内容又有修改，请再次保存",
+      "文件已在别处被修改，请重新读取",
+      "文件已保存，配置更新未完成。可点“保存”重试：boom",
+      "跳过的目录：D:/x（项目目录不存在：D:/x），bad（项目目录为空）",
+      "3 条",
+      "Codex++ 用户层 hooks.json 里有 3 条 hook，但当前 app-server 一条都看不到（app-server 没有读到这份用户层文件）。 请检查 hook 配置是否合法、app-server 是否加载成功；app-server 若在使用另一份 CODEX_HOME，请直接在它使用的 CODEX_HOME 里配置 hooks。",
+      "Codex++ 用户层 hooks.json 里有 3 条 hook，但当前 app-server 一条都看不到。 工作位置为 WSL 时 app-server 使用 WSL 内的 ~/.codex，与 Codex++ 管理的 C:/Users/me/.codex 不是同一份 CODEX_HOME。 可在 WSL 中把 ~/.codex 软链到共享目录（例如 /mnt/<盘>/Codex），或在此工作位置单独配置 hooks。",
+    ];
+    const untranslated = samples
+      .map((text) => [text, h.codexPlusT(text)])
+      .filter(([, out]) => /[\u4e00-\u9fff]/.test(out))
+      .map(([text, out]) => `${text} => ${out}`);
+    assert.deepEqual(untranslated, [], `发现未翻译文案：\n${untranslated.join("\n")}`);
+    assert.equal(
+      h.codexPlusT("已保存 C:/Users/me/.codex/hooks.json。新会话立即生效，已打开的会话下一轮生效。"),
+      "Saved C:/Users/me/.codex/hooks.json. Applies immediately to new chats and on the next turn for open chats.",
+    );
+  });
+
   it("任务面板的关联会话、草稿冲突和提示文案能翻成英文", async () => {
     const h = await createI18nHarness("en-US");
     // 都是 47-task-board-page.js 运行时实际拼出来的文本。

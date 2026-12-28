@@ -8,7 +8,7 @@
     {
       "name": "01-i18n-en.generated.js",
       "description": "注入页英文词典与模式表（由 assemble-inject-i18n.mjs 生成）",
-      "lines": 3410
+      "lines": 3433
     },
     {
       "name": "01-i18n-tw.generated.js",
@@ -273,7 +273,7 @@
     {
       "name": "96-hooks-editor.js",
       "description": "内置拓展 Hooks 编辑器：hooks.json 的模板新建、编辑、启停、信任与试运行",
-      "lines": 1436
+      "lines": 1437
     },
     {
       "name": "96-shell-command.js",
