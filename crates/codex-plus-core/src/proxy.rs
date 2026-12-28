@@ -1,5 +1,23 @@
 use std::collections::HashMap;
 
+/// 同时用于 Chromium 命令行和 app-server 环境变量。只接受单个代理端点，
+/// 不允许把凭据、路径或额外的 Chromium 代理规则写进进程命令行。
+pub(crate) fn codex_launch_proxy(value: &str) -> anyhow::Result<&str> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok("");
+    }
+    let endpoint = value.strip_suffix('/').unwrap_or(value);
+    let valid = endpoint.split_once("://").is_some_and(|(scheme, authority)| {
+        matches!(scheme, "http" | "https")
+            && authority.bytes().all(|c| c.is_ascii_alphanumeric() || b".-_:[]".contains(&c))
+            && authority.rsplit_once(':').is_some_and(|(_, port)| port.parse::<u16>().is_ok_and(|p| p > 0))
+            && reqwest::Url::parse(endpoint).is_ok_and(|url| url.host().is_some())
+    });
+    anyhow::ensure!(valid, "Codex 启动代理须为 http://主机:端口 或 https://主机:端口，不能含账号、密码或路径");
+    Ok(endpoint)
+}
+
 pub fn has_proxy_environment(env: &HashMap<String, String>) -> bool {
     [
         "HTTPS_PROXY",

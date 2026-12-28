@@ -1464,6 +1464,18 @@ fn launch_env_after_codex_stopped(
 /// 启动 Codex 桌面端时需要透传的额外环境变量（兼容服务 + 可选跳过云会话连接，#3435）。
 fn codex_launch_env(settings: &BackendSettings, app_dir: &Path, home: &Path) -> Vec<(&'static str, String)> {
     let mut env = chatgpt_compat_launch_env(settings, app_dir, home);
+    // app-server 不读 Chromium 参数。沿用各平台的子进程环境传递和 NO_PROXY 回环豁免。
+    if let Ok(proxy) = crate::proxy::codex_launch_proxy(&settings.codex_launch_proxy)
+        && !proxy.is_empty()
+    {
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+            env.push((key, proxy.to_owned()));
+        }
+        #[cfg(not(windows))]
+        for key in ["http_proxy", "https_proxy", "all_proxy"] {
+            env.push((key, proxy.to_owned()));
+        }
+    }
     if settings.codex_app_skip_cloud_session {
         env.push(("CODEX_APP_SERVER_FORCE_CLI", "1".to_string()));
     }
@@ -1742,6 +1754,9 @@ impl LaunchHooks for DefaultLaunchHooks {
     ) -> anyhow::Result<CodexLaunch> {
         // 远程控制开着时补上桌面镜像要的开关：Codex 窗口在后台、被挡住时照常出画面，不降帧。
         let mut launch_extra_args = crate::remote_control::with_mirror_launch_args(normalize_codex_extra_args(extra_args));
+        // 手改配置也要校验，不能在地址无效时静默直连。
+        let proxy = crate::proxy::codex_launch_proxy(&_settings.codex_launch_proxy)?;
+        apply_codex_launch_proxy(&mut launch_extra_args, proxy);
         // 兼容服务开着时，让窗口信任它的自签证书（只认这一张，不关闭证书校验）。
         let home = instance.codex_home.clone().unwrap_or_else(crate::relay_config::default_codex_home_dir);
         anyhow::ensure!(
@@ -7871,11 +7886,27 @@ pub fn build_codex_arguments(debug_port: u16, extra_args: &[String]) -> Vec<Stri
     args
 }
 
+fn apply_codex_launch_proxy(args: &mut Vec<String>, proxy: &str) {
+    if proxy.is_empty() {
+        return;
+    }
+    // 专用设置优先，避免 Electron 与 app-server 使用不同代理。留空时保留原有参数。
+    args.retain(|arg| !matches!(
+        arg.split('=').next(),
+        Some("--proxy-server" | "--no-proxy-server" | "--proxy-pac-url" | "--proxy-auto-detect")
+    ));
+    args.push(format!("--proxy-server={proxy}"));
+}
+
 pub fn build_codex_arguments_for_settings(
     debug_port: u16,
     settings: &BackendSettings,
 ) -> Vec<String> {
-    build_codex_arguments(debug_port, &settings.codex_extra_args)
+    let mut args = build_codex_arguments(debug_port, &settings.codex_extra_args);
+    if let Ok(proxy) = crate::proxy::codex_launch_proxy(&settings.codex_launch_proxy) {
+        apply_codex_launch_proxy(&mut args, proxy);
+    }
+    args
 }
 
 pub fn build_codex_command(app_dir: &Path, debug_port: u16, extra_args: &[String]) -> Vec<String> {
@@ -9837,6 +9868,28 @@ fn activate_packaged_app_blocking(app_user_model_id: &str, arguments: &str) -> a
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn codex_launch_proxy_applies_to_electron_and_app_server_only_when_configured() {
+        let mut settings = crate::settings::BackendSettings {
+            codex_extra_args: vec!["--lang=zh-CN".into(), "--no-proxy-server".into(), "--proxy-server=http://old:80".into()],
+            ..Default::default()
+        };
+        let dir = std::path::Path::new(".");
+        assert!(super::codex_launch_env(&settings, dir, dir).is_empty());
+        assert!(super::build_codex_arguments_for_settings(9229, &settings).ends_with(&settings.codex_extra_args));
+
+        settings.codex_launch_proxy = "http://proxy.example:8080".into();
+        settings.codex_app_skip_cloud_session = true;
+        let args = super::build_codex_arguments_for_settings(9229, &settings);
+        assert_eq!(&args[2..], ["--lang=zh-CN", "--proxy-server=http://proxy.example:8080"]);
+        let env = super::codex_launch_env(&settings, dir, dir);
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+            assert!(env.contains(&(key, settings.codex_launch_proxy.clone())));
+        }
+        assert!(env.contains(&("CODEX_APP_SERVER_FORCE_CLI", "1".into())));
+        assert_eq!(env.len(), if cfg!(windows) { 4 } else { 7 });
+    }
+
     #[tokio::test]
     async fn stopping_bridge_watchdog_waits_for_its_cleanup_and_is_idempotent() {
         let hooks = super::DefaultLaunchHooks::default();

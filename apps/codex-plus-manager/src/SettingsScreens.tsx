@@ -883,7 +883,14 @@ export function AboutScreen({
   );
 }
 
-/// Codex 的额外启动参数：设置模式「Codex」分类（agentSettings）里，维护页最后「高级」卡片的内容。
+function validLaunchProxy(value: string) {
+  if (!value) return true;
+  const match = /^https?:\/\/[a-zA-Z0-9._:[\]-]+:(\d+)$/.exec(value);
+  if (!match || Number(match[1]) < 1) return false;
+  return URL.canParse(value);
+}
+
+/// Codex 的启动选项：设置模式「Codex」分类（agentSettings）里，维护页最后「高级」卡片的内容。
 /// 应用级选项在整体设置里，见 [GlobalSettingsScreen]。
 export function AgentSettingsScreen({
   dirty,
@@ -897,6 +904,9 @@ export function AgentSettingsScreen({
   actions: Actions;
 }) {
   const count = form.codexExtraArgs.length;
+  // 编辑中不触发自动保存，避免暂时不完整的地址覆盖上次设置。
+  const [proxyDraft, setProxyDraft] = useState<string | null>(null);
+  const [proxyError, setProxyError] = useState(false);
   return (
     <>
       <TopbarActions><SettingsAutoSave className="cx-set-autosave" dirty={dirty} form={form} actions={actions} /></TopbarActions>
@@ -910,6 +920,38 @@ export function AgentSettingsScreen({
           onToggle={() => onFormChange({ ...form, codexAppSkipCloudSession: !form.codexAppSkipCloudSession })}
         />
       </CxRow>
+      <CxRow
+        title={t("Codex 启动代理")}
+        detail={t("仅用于从 Codex++ 启动的 Codex 及其子进程。填写可用的 HTTP(S) 代理地址，留空沿用原网络设置。完全退出并重新启动 Codex 后生效。")}
+      >
+        <Input
+          aria-label={t("Codex 启动代理")}
+          aria-invalid={proxyError}
+          className="cx-set-input"
+          placeholder="http://proxy.example:8080"
+          spellCheck={false}
+          value={proxyDraft ?? form.codexLaunchProxy ?? ""}
+          onChange={event => {
+            setProxyDraft(event.currentTarget.value);
+            setProxyError(false);
+          }}
+          onKeyDown={event => {
+            if (event.key === "Enter") event.currentTarget.blur();
+          }}
+          onBlur={event => {
+            const value = event.currentTarget.value.trim().replace(/\/$/, "");
+            if (!validLaunchProxy(value)) {
+              setProxyError(true);
+              return;
+            }
+            setProxyDraft(null);
+            if (value !== form.codexLaunchProxy) onFormChange({ ...form, codexLaunchProxy: value });
+          }}
+        />
+      </CxRow>
+      {proxyError ? <p className="field-hint cx-set-error" role="alert">
+        {t("代理未保存。请填写 http://主机:端口 或 https://主机:端口，不含账号、密码或路径。")}
+      </p> : null}
       {/* 放在「高级」卡片里，默认收起；填了参数时标题旁显示条数，不用展开也知道有没有设。 */}
       <details className="cx-set-disclosure" open={count > 0 || undefined}>
         <summary>
