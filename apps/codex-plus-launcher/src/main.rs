@@ -1453,7 +1453,7 @@ impl LaunchHooks for LauncherHooks {
         self.index_repair_due.store(true, Ordering::SeqCst);
         let started = std::time::Instant::now();
         let outcome =
-            tokio::task::spawn_blocking(|| codex_plus_data::run_provider_sync(None)).await;
+            tokio::task::spawn_blocking(codex_plus_data::provider_sync::run_startup_provider_sync).await;
         match outcome {
             Ok(result) => {
                 let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
@@ -1462,6 +1462,7 @@ impl LaunchHooks for LauncherHooks {
                         "phase": "provider_sync",
                         "elapsed_ms": started.elapsed().as_millis(),
                         "status": format!("{:?}", result.status),
+                        "skipped_rollouts": result.skipped_locked_rollout_files.len(),
                     }),
                 );
                 if let Err(error) = require_completed_provider_sync(&result.status, &result.message)

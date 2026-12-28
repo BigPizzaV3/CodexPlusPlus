@@ -603,6 +603,19 @@ pub fn run_provider_sync(codex_home: Option<&Path>) -> ProviderSyncResult {
     run_provider_sync_with_target(codex_home, None)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyncScope {
+    Startup,
+    Full,
+}
+
+/// Keep compressed history out of the launch path. Explicit repair still covers all files.
+pub fn run_startup_provider_sync() -> ProviderSyncResult {
+    run_provider_sync_with_target_in_home(
+        default_codex_home_dir(), None, true, SyncScope::Startup, || {}, |_| {},
+    )
+}
+
 /// 为原生会话续接对齐索引；调用方须先确认会话空闲，并在恢复前卸载仍使用旧供应商的运行对象。
 /// 不读取 rollout，也不覆盖原生保存的模型、推理强度或会话内容。
 pub fn prepare_thread_provider(
@@ -1278,6 +1291,7 @@ pub fn run_provider_sync_with_target_and_progress(
         home,
         explicit_target_provider,
         require_stopped_app,
+        SyncScope::Full,
         || {},
         report_progress,
     )
@@ -1287,6 +1301,7 @@ fn run_provider_sync_with_target_in_home<BeforeFirstWrite, ReportProgress>(
     home: PathBuf,
     explicit_target_provider: Option<&str>,
     require_stopped_app: bool,
+    scope: SyncScope,
     before_first_write: BeforeFirstWrite,
     mut report_progress: ReportProgress,
 ) -> ProviderSyncResult
@@ -1389,6 +1404,7 @@ where
             &thread_kinds.subagent_thread_ids,
             &thread_kinds.explicit_user_thread_ids,
             &mut report_progress,
+            scope,
         )?;
         let mut writer_locks = SessionWriterLocks::acquire(&home)?;
         let mut cwd_by_thread_id = plan_bulk_sessions(
@@ -1417,6 +1433,10 @@ where
         repair_audit.rollout_files_already_on_target = scanned_already_on_target;
         let mut subagent_thread_ids = thread_kinds.subagent_thread_ids;
         subagent_thread_ids.extend(scanned_subagent_thread_ids);
+        // Don't schedule a backup solely for rows that startup deliberately deferred.
+        if scope == SyncScope::Startup {
+            subagent_thread_ids.extend(skipped_threads.iter().cloned());
+        }
         let encrypted_content_warning =
             build_encrypted_content_warning(&encrypted_content_counts, &target_provider);
         report_provider_sync_progress(
@@ -2764,6 +2784,7 @@ fn scan_bulk_session_rewrites(
     excluded_thread_ids: &HashSet<String>,
     explicit_user_thread_ids: &HashSet<String>,
     report_progress: &mut dyn FnMut(ProviderSyncProgress),
+    scope: SyncScope,
 ) -> anyhow::Result<BulkSessionScan> {
     scan_bulk_session_rewrites_with_parser(
         home,
@@ -2773,6 +2794,7 @@ fn scan_bulk_session_rewrites(
         report_progress,
         parse_session_meta_record,
         false,
+        scope,
     )
 }
 
@@ -2785,6 +2807,11 @@ struct BulkRolloutEnvelope<'a> {
 }
 
 fn parse_session_meta_record(line: &str) -> Option<Value> {
+    // A JSON string spelling session_meta must contain the literal or a Unicode escape.
+    // Avoid parsing large tool and media records on every scan and rewrite pass.
+    if !line.contains("session_meta") && !line.contains("\\u") {
+        return None;
+    }
     // Validate JSON without materializing large response/tool payloads. Escaped keys,
     // arbitrary field order and duplicate-key last-value semantics remain supported.
     let envelope = match serde_json::from_str::<BulkRolloutEnvelope<'_>>(line) {
@@ -2937,6 +2964,7 @@ fn scan_bulk_session_rewrites_with_parser(
     report_progress: &mut dyn FnMut(ProviderSyncProgress),
     parse_record: impl Fn(&str) -> Option<Value>,
     hash_all_sources: bool,
+    scope: SyncScope,
 ) -> anyhow::Result<BulkSessionScan> {
     let paths = rollout_files(home)?;
     let mut scan = BulkSessionScan {
@@ -2975,6 +3003,22 @@ fn scan_bulk_session_rewrites_with_parser(
         let metadata = file.metadata()?;
         scan.source_stamps
             .insert(path.clone(), (metadata.len(), metadata.modified().ok()));
+        if scope == SyncScope::Startup && rollout::compressed(path) {
+            // Physical UUIDs can differ from the logical thread. Keep the whole thread
+            // and any referenced parent out of both rollout and index updates.
+            let header = rollout::header_from(rollout::reader_from(path, file)?)?
+                .ok_or_else(|| anyhow::anyhow!("Cannot identify compressed session: {}", path.display()))?;
+            if let Some(parent) = header.history_base {
+                scan.history_parents.insert(path.clone(), vec![uuid::Uuid::parse_str(&parent)?]);
+            }
+            scan.skipped_threads.insert(header.id.clone());
+            scan.source_threads.insert(path.clone(), header.id);
+            report_scan_progress(
+                report_progress, scan.total_rollout_files, scanned_rollout_files,
+                scan.skipped_locked_rollout_files.len(),
+            );
+            continue;
+        }
         let (facts, original_sha256) = if rollout::compressed(path) {
             let mut reader = BufReader::new(zstd::stream::read::Decoder::new(file)?);
             scan_bulk_rollout(&mut reader, target_provider, &parse_record, true)?
@@ -5548,7 +5592,7 @@ fn rewrite_bulk_session_plan(plan: &JournalRollout, target_provider: &str) -> an
 
     let write_result = codex_plus_core::settings::atomic_write_with(&plan.path, |file| {
         let source_sha256 = write_rollout_stream(&plan.path, file, |output| {
-            let mut writer = HashingWriter::new(BufWriter::new(output));
+            let mut writer = HashingWriter::new(BufWriter::with_capacity(64 * 1024, output));
             let (source, bytes) = stream_rewrite_rollout_session_meta_providers(
                 &plan.path,
                 target_provider,
@@ -5627,7 +5671,7 @@ fn stream_rewrite_rollout_session_meta_providers<W: Write>(
     history_offset: Option<u64>,
     writer: &mut W,
 ) -> std::io::Result<(String, u64)> {
-    let mut reader = rollout::reader(path)?;
+    let mut reader = BufReader::with_capacity(64 * 1024, rollout::reader(path)?.into_inner());
     let mut line = String::new();
     let mut hasher = Sha256::new();
     let mut total_bytes = 0u64;
@@ -8253,6 +8297,8 @@ mod startup_scan_tests {
             r#"{"type":"session_meta","payload":{"id":"t","model_provider":"old"}}"#,
             r#"{"payload":{"id":"t"},"type" : "session_meta"}"#,
             r#"{"ty\u0070e":"session\u005fmeta","payload":{"id":"t"}}"#,
+            r#"{"type":"\u0073ession_meta","payload":{"id":"t"}}"#,
+            r#"{"type":"response_item","payload":{"text":"data:image/png;base64,AAAA"}}"#,
             r#"{"type":"response_item","type":"session_meta","payload":{"id":"t"}}"#,
             r#"{"type":"session_meta","type":"response_item","payload":{"id":"t"}}"#,
             r#"{"type":"session_meta","payload":{"id":"old"},"payload":{"id":"new"}}"#,
@@ -8325,13 +8371,14 @@ mod startup_scan_tests {
             &mut |p| legacy_progress.push(p),
             |line| serde_json::from_str::<Value>(line).ok(),
             true,
+            SyncScope::Full,
         )
         .unwrap();
         let mut progress = Vec::new();
         let optimized =
             scan_bulk_session_rewrites(temp.path(), "new", &excluded, &explicit, &mut |p| {
                 progress.push(p)
-            })
+            }, SyncScope::Full)
             .unwrap();
         assert_eq!(optimized, legacy);
         assert_eq!(
@@ -8389,6 +8436,22 @@ mod startup_scan_tests {
     }
 
     #[test]
+    #[ignore = "read-only startup scan; requires CPP_PROVIDER_SCAN_HOME"]
+    fn measure_startup_scan_read_only() {
+        let home = PathBuf::from(std::env::var_os("CPP_PROVIDER_SCAN_HOME").unwrap());
+        let target = resolve_provider_sync_target_snapshot(&home.join("config.toml"), None)
+            .unwrap().target_provider;
+        let start = std::time::Instant::now();
+        let scan = scan_bulk_session_rewrites(
+            &home, &target, &HashSet::new(), &HashSet::new(), &mut |_| {}, SyncScope::Startup,
+        ).unwrap();
+        eprintln!("startup scan: {} ms, {} files, {} deferred threads, {} candidate rewrites",
+            start.elapsed().as_millis(), scan.total_rollout_files, scan.skipped_threads.len(),
+            scan.rewrite_plans.len());
+        assert!(scan.rewrite_plans.iter().all(|plan| !rollout::compressed(&plan.path)));
+    }
+
+    #[test]
     #[ignore = "read-only timing; requires CPP_PROVIDER_SCAN_HOME; never runs sync/repair"]
     fn measure_provider_scan_read_only() {
         let home = PathBuf::from(std::env::var_os("CPP_PROVIDER_SCAN_HOME").unwrap());
@@ -8405,6 +8468,7 @@ mod startup_scan_tests {
             &mut |_| {},
             |line| serde_json::from_str::<Value>(line).ok(),
             true,
+            SyncScope::Full,
         )
         .unwrap();
         let legacy_ms = start.elapsed().as_millis();
@@ -8415,6 +8479,7 @@ mod startup_scan_tests {
             &kinds.subagent_thread_ids,
             &kinds.explicit_user_thread_ids,
             &mut |_| {},
+            SyncScope::Full,
         )
         .unwrap();
         eprintln!(
@@ -8434,6 +8499,7 @@ mod startup_scan_tests {
             &mut |_| {},
             |_| None,
             false,
+            SyncScope::Full,
         )
         .unwrap();
         eprintln!(
@@ -8455,6 +8521,50 @@ mod provider_target_snapshot_tests {
             ));
         }
         fs::write(home.join("config.toml"), text).unwrap();
+    }
+
+    #[test]
+    fn startup_defers_compressed_threads_but_explicit_repair_still_syncs_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        write_config(home, "relay-alpha", &["relay-alpha"]);
+        fs::create_dir_all(home.join("sessions")).unwrap();
+        let record = |id: &str| format!("{}\n", json!({
+            "type": "session_meta", "payload": {"id": id, "model_provider": "openai"}
+        }));
+        let archive = home.join("sessions/rollout-archived.jsonl.zst");
+        let packed = zstd::stream::encode_all(record("compressed").as_bytes(), 0).unwrap();
+        fs::write(&archive, &packed).unwrap();
+        let sibling = home.join("sessions/rollout-sibling.jsonl");
+        fs::write(&sibling, record("compressed")).unwrap();
+        let db_path = home.join("state_5.sqlite");
+        Connection::open(&db_path).unwrap().execute_batch(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, model_provider TEXT, archived INTEGER,
+                has_user_event INTEGER, cwd TEXT, title TEXT, rollout_path TEXT, source TEXT,
+                created_at_ms INTEGER, updated_at_ms INTEGER, git_branch TEXT, thread_source TEXT);
+             INSERT INTO threads (id,model_provider) VALUES ('compressed','openai'),('current','openai');"
+        ).unwrap();
+        let indexed_provider = |id: &str| Connection::open(&db_path).unwrap()
+            .query_row("SELECT model_provider FROM threads WHERE id = ?1", [id], |row| row.get::<_, String>(0))
+            .unwrap();
+        let plain = home.join("sessions/rollout-current.jsonl");
+        fs::write(&plain, record("current")).unwrap();
+        let result = run_provider_sync_with_target_in_home(
+            home.to_owned(), None, false, SyncScope::Startup, || {}, |_| {},
+        );
+        assert_eq!(result.status, ProviderSyncStatus::Synced, "{}", result.message);
+        assert_eq!(fs::read(&archive).unwrap(), packed);
+        assert_eq!(fs::read_to_string(&sibling).unwrap(), record("compressed"));
+        assert_eq!(indexed_provider("compressed"), "openai");
+        assert_eq!(indexed_provider("current"), "relay-alpha");
+        assert!(result.skipped_locked_rollout_files.contains(&archive));
+        assert!(fs::read_to_string(&plain).unwrap().contains("relay-alpha"));
+        let full = run_provider_sync(Some(home));
+        assert_eq!(full.status, ProviderSyncStatus::Synced, "{}", full.message);
+        assert_eq!(indexed_provider("compressed"), "relay-alpha");
+        assert!(fs::read_to_string(&sibling).unwrap().contains("relay-alpha"));
+        let decoded = zstd::stream::decode_all(File::open(&archive).unwrap()).unwrap();
+        assert!(String::from_utf8(decoded).unwrap().contains("relay-alpha"));
     }
 
     #[test]
@@ -8483,6 +8593,7 @@ mod provider_target_snapshot_tests {
             home.clone(),
             None,
             false,
+            SyncScope::Full,
             || {
                 write_config(&home, "relay-beta", &["relay-beta"]);
             },
