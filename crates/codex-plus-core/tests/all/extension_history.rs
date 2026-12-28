@@ -454,3 +454,148 @@ fn cached_events_refresh_when_the_rollout_grows() {
     let all = call(home, "searchEvents", &json!({"query": "改好"})).unwrap();
     assert_eq!(all["items"][0]["event"]["seq"], 11, "全量搜索看到新内容");
 }
+
+#[test]
+fn native_child_metadata_and_first_message_exclude_inherited_context() -> anyhow::Result<()> {
+    let _guard = crate::common::global_state_lock();
+    let temp = home_with_threads();
+    let home = temp.path();
+    let db = rusqlite::Connection::open(home.join("state_5.sqlite"))?;
+    db.execute_batch("ALTER TABLE threads ADD COLUMN source TEXT;
+        ALTER TABLE threads ADD COLUMN agent_nickname TEXT;
+        ALTER TABLE threads ADD COLUMN reasoning_effort TEXT;
+        UPDATE threads SET source='invalid' WHERE id='t-b'")?;
+    let source = json!({"subagent":{"thread_spawn":{
+        "parent_thread_id":"t-b", "agent_nickname":"Fallback", "agent_role":"reviewer", "extra":"private"
+    }}});
+    db.execute("UPDATE threads SET source=?1,agent_nickname='Ada',reasoning_effort='high' WHERE id='t-a'", [source.to_string()])?;
+    let meta = json!({"type":"session_meta","ordinal":0,"payload":{
+        "id":"t-a","source":source,"parent_thread_id":"t-b","subagent_history_start_ordinal":2
+    }});
+    let mut rows = vec![meta];
+    for (index, text) in ["private parent", "<environment_context>private", "check", "follow up"].iter().enumerate() {
+        let mut row = message(text);
+        row["ordinal"] = json!(index + 1);
+        rows.push(row);
+    }
+    fs::write(home.join("rollout-a.jsonl"), rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"))?;
+    let read = call(home, "readSession", &json!("t-a"))?;
+    let child = &read["session"];
+    assert_eq!(child["origin"], "subagent");
+    assert_eq!(child["parentId"], "t-b");
+    assert_eq!(child["agentNickname"], "Ada");
+    assert_eq!(child["agentRole"], "reviewer");
+    assert_eq!(child["reasoningEffort"], "high");
+    let list = call(home, "listSessions", &json!({}))?;
+    assert_eq!(&list[0], child);
+    assert_eq!(list[1]["origin"], "user");
+    assert_eq!(&call(home, "filterSessions", &json!({"id":"t-a"}))?[0], child);
+    assert_eq!(read["events"][0]["data"]["source"], json!({
+        "kind":"agent-message", "senderSessionId":"t-b", "recipientSessionId":"t-a"
+    }));
+    assert!(read["events"][1]["data"].get("source").is_none());
+    assert!(!read.to_string().contains("private"));
+    Ok(())
+}
+
+#[test]
+fn native_collaboration_requires_success_and_survives_cursor_appends() -> anyhow::Result<()> {
+    use std::io::Write;
+    let _guard = crate::common::global_state_lock();
+    let temp = home_with_threads();
+    let home = temp.path();
+    let mut file = fs::OpenOptions::new().append(true).open(home.join("rollout-a.jsonl"))?;
+    let spawn = json!({"type":"response_item","payload":{
+        "type":"function_call","name":"multi_agent_v1__spawn_agent","call_id":"a",
+        "arguments":json!({"message":"review", "instructions":"private"}).to_string()
+    }});
+    writeln!(file, "{spawn}")?;
+    let cursor = call(home, "listEvents", &json!({"id":"t-a","fromEnd":true,"limit":1,"withCursor":true}))?;
+    assert_eq!(cursor["events"][0]["type"], "tool/call");
+    assert!(!cursor.to_string().contains("private"));
+    let result = json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"a",
+        "output":[{"type":"text","text":json!({"agent_id":"child","nickname":"Ada","extra":"private"}).to_string()}]}});
+    write!(file, "{result}")?;
+    let delta = || call(home, "readEventsSince", &json!({"sessionId":"t-a","seq":cursor["tail"],
+        "anchor":cursor["anchor"],"withCursor":true}));
+    let first = delta()?;
+    assert_eq!(first["events"][1]["type"], "agent/delegation");
+    assert_eq!(first["events"][1]["data"]["text"], "review");
+    writeln!(file)?;
+    let item = |id: &str, tool: &str, status: &str, state: Value| json!({"type":"event_msg","payload":{
+        "type":"item_completed","item":{"type":"CollabAgentToolCall","id":id,"tool":tool,"status":status,
+            "sender_thread_id":"t-a","receiver_thread_ids":["child"],"prompt":"continue","agents_states":{"child":state}}
+    }});
+    let mut note = message(r#"<subagent_notification>{"agent_path":"child","status":{"completed":"done"}}</subagent_notification>"#);
+    note["payload"]["internal_chat_message_metadata_passthrough"] = json!({"content_item_kinds":["multi_agent.subagent_notification"]});
+    for row in [
+        result, // 已消费的调用不能在重复结果里泄露未筛选字段。
+        item("a", "spawn_agent", "completed", json!("pending_init")),
+        item("bad", "send_input", "failed", Value::Null),
+        item("b", "send_input", "completed", json!("running")),
+        item("c", "wait", "completed", json!({"completed":"done"})),
+        note,
+        message("<subagent_notification>private</subagent_notification>"),
+    ] {
+        writeln!(file, "{row}")?;
+    }
+    let next = delta()?;
+    assert_eq!(next["reset"], false);
+    assert!(!next.to_string().contains("private"));
+    let rows = next["events"].as_array().unwrap();
+    assert_eq!(&rows[..2], first["events"].as_array().unwrap());
+    assert!(rows.iter().enumerate().all(|(i, row)| row["seq"] == cursor["tail"].as_u64().unwrap() + i as u64));
+    assert_eq!(rows.iter().filter(|r| r["type"] == "agent/delegation").count(), 1);
+    let messages: Vec<_> = rows.iter().filter(|r| r["type"] == "agent/message").collect();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["data"]["status"], "queued");
+    assert_eq!(messages[0]["data"]["callId"], "b");
+    let statuses: Vec<_> = rows.iter().filter(|r| r["type"] == "agent/status").collect();
+    assert_eq!(statuses.len(), 3);
+    assert_eq!(statuses[2]["data"], json!({"turn":"turn-2","from":"child","to":"t-a","label":"Ada",
+        "status":"completed","text":"done","callId":"c"}));
+    Ok(())
+}
+
+#[test]
+fn native_timing_and_usage_expose_only_recorded_metrics() -> anyhow::Result<()> {
+    let _guard = crate::common::global_state_lock();
+    let temp = home_with_threads();
+    let home = temp.path();
+    let event = |payload: Value| json!({"type":"event_msg","payload":payload});
+    let rows = [
+        json!({"type":"turn_context","payload":{"turn_id":"t","model":"demo","effort":"low","instructions":"private"}}),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call","call_id":"call","name":"exec","input":"{}"}}),
+        event(json!({"type":"item_completed","started_at_ms":100,"completed_at_ms":1600,"item":{
+            "type":"CommandExecution","id":"call","status":"completed","command":["private"],"exit_code":0,
+            "duration":{"secs":1,"nanos":500000000},"aggregated_output":"private"}})),
+        event(json!({"type":"item_completed","started_at_ms":1600,"item":{
+            "type":"McpToolCall","id":"other","server":"demo","tool":"check","arguments":{"auth":"private"},
+            "result":"private","duration":5}})),
+        json!({"type":"token_usage_record","payload":{"usage":{"input_tokens":30}}}),
+        event(json!({"type":"token_count","info":{"last_token_usage":{"input_tokens":30,"cached_input_tokens":10,
+            "cache_write_input_tokens":0,"output_tokens":-1,"extra":"private"},"total_token_usage":{"total_tokens":80},
+            "model_context_window":2000}})),
+        event(json!({"type":"task_complete","duration_ms":1600,"time_to_first_token_ms":25,"started_at":2,"completed_at":4})),
+        event(json!({"type":"task_complete","error":{"details":"private"},"duration_ms":50,"time_to_first_token_ms":null})),
+    ];
+    fs::write(home.join("rollout-a.jsonl"), rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"))?;
+    let events = call(home, "readEventsSince", &json!({"sessionId":"t-a"}))?;
+    assert!(!events.to_string().contains("private"));
+    assert_eq!(events[0]["data"], json!({"turn":"t","model":"demo","reasoningEffort":"low"}));
+    assert_eq!(events[2]["type"], "tool/item");
+    assert_eq!(events[2]["data"]["exitCode"], 0);
+    assert_eq!(events[3]["type"], "item/timing");
+    assert_eq!(events[3]["data"]["callId"], "call");
+    assert_eq!(events[3]["data"]["durationMs"], 1500);
+    assert_eq!(events[4]["data"]["server"], "demo");
+    assert!(events[4]["data"].get("callId").is_none());
+    assert!(events[4]["data"].get("durationMs").is_none());
+    assert_eq!(events[5]["data"], json!({"turn":"t","source":"token_count","contextWindow":2000,
+        "last":{"input_tokens":30,"cached_input_tokens":10,"cache_write_input_tokens":0},"total":{"total_tokens":80}}));
+    assert_eq!(events[6]["data"]["firstTokenMs"], 25);
+    assert_eq!(events[7]["type"], "turn/aborted");
+    assert_eq!(events[7]["data"]["durationMs"], 50);
+    assert!(events[7]["data"].get("firstTokenMs").is_none());
+    Ok(())
+}
