@@ -497,7 +497,7 @@
     const finish = (message) => {
       if (entry.done) return;
       if (message?.error) {
-        if (unsupportedError(message.error)) {
+        if (!details?.compact && unsupportedError(message.error)) {
           state.unsupported = true;
           diagnostic("sample_unsupported", { code: message.error.code ?? null });
         } else {
@@ -552,7 +552,12 @@
       entry.timer = root.setTimeout(() => cancelEntry(entry, "deadline"), sampleDeadlineMs);
       diagnostic("sample_started", { trigger: target.generationTrigger });
       // sampleLocal 刚核验过当前回合。共享采样由所有等待方共同持有，不再依赖首个调用方的信号。
-      sendHostSample(entry, params).then(result => finish({ result }), error => finish({ error: error ?? {} }));
+      const request = details.compact
+        ? Promise.resolve().then(() => entry.done ? null : details.compact({
+            thread: details.thread, current: () => !entry.done,
+          }))
+        : sendHostSample(entry, params);
+      request.then(result => finish({ result }), error => finish({ error: error ?? {} }));
       return entry;
     }
     state.pending.set(requestId, finish);
@@ -656,7 +661,7 @@
   }
 
   // Rspack 只走已核实的本机客户端。完成通知可能早于 host 空闲，短暂重读元数据，采样只发一次。
-  async function sampleLocal(client, target, signal, isCurrent, requestClient = client, { refresh = false, restore } = {}) {
+  async function sampleLocal(client, target, signal, isCurrent, requestClient = client, { refresh = false, restore, compact } = {}) {
     const provider = state.settings?.nativePredictionsProvider;
     const valid = () => runtime.relax(target.hostId) && state.settings?.nativePredictionsProvider === provider
       && requestClient?.hostId === "local" && requestClient.disposed !== true
@@ -680,7 +685,7 @@
         const key = target.threadId + "\u0000" + target.latestTurnId;
         // 只有主动刷新能替换已经结束的请求。刷新期间旧灰字仍由原生插件持有。
         if (refresh && state.samples.get(key)?.done) state.samples.delete(key);
-        return sample(target, signal, { client: requestClient, model: thread.model });
+        return sample(target, signal, { client: requestClient, thread, compact, model: thread.model });
       }
       if (thread.status?.type !== "active" || thread.status.activeFlags?.length !== 0) break;
     }

@@ -117,6 +117,7 @@ export const defaultSettings: BackendSettings = {
   codexAppNativePredictions: false,
   codexAppPredictionManual: false,
   codexAppPredictionCache: false,
+  codexAppPredictionCompact: false,
   codexAppThirdPartyReasoningCollapse: false,
   codexAppOfflineAutoReview: false,
   codexAppOfflinePersonalChat: false,

@@ -145,6 +145,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   codexAppNativePredictions: boolean;
   codexAppPredictionManual: boolean;
   codexAppPredictionCache: boolean;
+  codexAppPredictionCompact: boolean;
   /** 第三方模型回答完自动折叠过程（本地代理补阶段标记），默认关。 */
   codexAppThirdPartyReasoningCollapse: boolean;
   /** 拿不到远程功能开关（国内网络）时补开「替我审批」入口（#2817），默认关。 */

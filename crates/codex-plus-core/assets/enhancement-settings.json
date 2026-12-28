@@ -203,6 +203,20 @@
       "descriptionTw": "預設關閉。新版輸入框依供應商和對話在本機加密保留一則建議，總共最多 200 則，無固定到期時間。採納或新回合後失效，還原不消耗額度。關閉後停止讀寫，已有記錄保留。"
     },
     {
+      "key": "codexAppPredictionCompact",
+      "parent": "native-predictions",
+      "group": "input",
+      "control": "bool",
+      "title": "使用精简上下文预测",
+      "description": "默认关闭。新版输入框改用会话模型，将最近 32 轮内过滤后的问答摘录（最多 32,000 字）另发给当前供应商，可能计费，过滤无法保证完全脱敏。限 Codex++ 管理的单一 Responses 供应商，校验失败时不发请求。",
+      "surfaces": [
+        "codex"
+      ],
+      "titleEn": "Predict with shorter context",
+      "descriptionEn": "Off by default. In the new composer, resend filtered excerpts from up to 32 turns (32,000 characters) to the current provider and conversation model. Charges may apply. Filtering may miss sensitive data. Requires one verified Codex++ managed Responses provider.",
+      "descriptionTw": "預設關閉。新版輸入框改用對話模型，將最近 32 輪內過濾後的問答摘錄（最多 32,000 字）另傳給目前供應商，可能計費，過濾不保證完全去識別化。限 Codex++ 管理的單一 Responses 供應商，驗證失敗時不發送請求。"
+    },
+    {
       "key": "codexAppThirdPartyReasoningCollapse",
       "builtin": "reasoning-collapse",
       "group": "appearance",

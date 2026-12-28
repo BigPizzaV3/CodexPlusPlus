@@ -30,7 +30,7 @@ test("native predictions is an experimental opt-in shown only on the Codex setti
 });
 
 test("optional prediction controls are off by default and belong to the native switch", () => {
-  for (const key of ["codexAppPredictionManual", "codexAppPredictionCache"]) {
+  for (const key of ["codexAppPredictionManual", "codexAppPredictionCache", "codexAppPredictionCompact"]) {
     const option = catalog.items.find((entry: { key: string }) => entry.key === key);
     assert.equal(option.parent, "native-predictions");
     assert.equal(option.group, "input");

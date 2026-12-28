@@ -169,7 +169,7 @@
     let active = null;
     let disposed = false;
     let profile, channel;
-    let manual = false, keep = false, listening = false;
+    let manual = false, keep = false, compact = false, listening = false;
     let cache;
 
     const profileKey = options => JSON.stringify([options?.source, api.state.settings?.nativePredictionsProvider]);
@@ -179,10 +179,12 @@
       const nextProfile = profileKey(options);
       const nextManual = options?.manual === true;
       const nextKeep = options?.cache === true && !!options.source;
-      if (profile === nextProfile && manual === nextManual && keep === nextKeep) return;
+      const nextCompact = options?.compact === true;
+      if (profile === nextProfile && manual === nextManual && keep === nextKeep && compact === nextCompact) return;
       detach();
       manual = nextManual;
       keep = nextKeep;
+      compact = nextCompact;
       cache = keep ? root.__codexPlusCreatePredictionCache?.(root, nextProfile,
         () => api.diagnostic("cache_memory_only")) : null;
       if ((manual || keep) && !listening) {
@@ -200,7 +202,7 @@
       profile = nextProfile;
       channel?.close();
       channel = null;
-      if ((manual || keep) && root.BroadcastChannel) {
+      if ((manual || keep || compact) && root.BroadcastChannel) {
         try {
           channel = new root.BroadcastChannel("cpp:predictions:" + profile);
           channel.onmessage = ({ data }) => {
@@ -249,7 +251,8 @@
       // 设置可能先于下一次扫描或切换通知更新。发请求和显示结果都须确认仍属当前档案。
       const options = host.options?.();
       if (profileKey(options) !== profile || manual !== (options?.manual === true) ||
-          keep !== (options?.cache === true && !!options.source)) return false;
+          keep !== (options?.cache === true && !!options.source) ||
+          compact !== (options?.compact === true)) return false;
       const here = current();
       const target = native.target(a.scope);
       return here?.editor === a.editor && here.id === a.id && target?.hostId === "local"
@@ -335,7 +338,27 @@
         const requestClient = native.requestClient ? native.requestClient(a.scope, client) : client;
         if (!requestClient) return api.diagnostic("rspack_unavailable");
         const target = { hostId: "local", threadId: a.id, latestTurnId: turn, generationTrigger: refresh ? "catch_up" : "live" };
-        const result = await api.sampleLocal(client, target, abort.signal, live, requestClient, { refresh });
+        const opts = { refresh };
+        if (compact) {
+          const route = { ...host.options() };
+          const provider = api.state.settings.nativePredictionsProvider;
+          if (!route.managed || !route.source || !route.compact || !ctx.llm?.complete ||
+              !root.__codexPlusCompactPrediction) {
+            a.failed = refresh;
+            return api.diagnostic("compact_unavailable");
+          }
+          opts.compact = ({ thread, current }) => root.__codexPlusCompactPrediction({
+            thread, target, client, current: () => current() && live(),
+            complete(params) {
+              const next = host.options();
+              if (!current() || !next?.compact || !next.managed || next.source !== route.source) return null;
+              return ctx.llm.complete({ ...params, nativePredictionRoute: {
+                source: route.source, provider, model: thread.model,
+              } });
+            },
+          });
+        }
+        const result = await api.sampleLocal(client, target, abort.signal, live, requestClient, opts);
         if (!live()) return;
         if (!result?.text || result.sourceThreadId !== a.id || result.sourceTurnId !== turn ||
             result.text === (a.shown ?? a.hiddenResult)?.text) {
@@ -371,7 +394,7 @@
         return predict(a, turn, refresh, abort);
       };
       try {
-        if ((manual || keep) && root.navigator?.locks?.request) {
+        if ((manual || keep || compact) && root.navigator?.locks?.request) {
           await root.navigator.locks.request("cpp:prediction:" + a.id + ":" + turn, { ifAvailable: true },
             lock => lock ? run() : api.diagnostic("prediction_busy"));
         } else await run();

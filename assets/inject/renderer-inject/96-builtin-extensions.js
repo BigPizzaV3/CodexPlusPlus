@@ -74,10 +74,15 @@
           resolveRuntime: codexRspackRuntime,
           options() {
             const s = codexPlusBackendSettings;
+            const profile = s.activeRelayProfilePublic;
             return {
               manual: s.codexAppPredictionManual === true,
               cache: s.codexAppPredictionCache === true,
               source: s.modelCatalogSourceIdentity,
+              compact: s.codexAppPredictionCompact === true,
+              managed: s.relayProfilesEnabled === true && profile?.aggregate === false &&
+                ["pureApi", "mixedApi"].includes(profile.relayMode) && profile.protocol === "responses" &&
+                s.activeRelayCodexProvider === s.nativePredictionsProvider,
             };
           },
         });
