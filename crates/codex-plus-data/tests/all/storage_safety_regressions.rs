@@ -956,7 +956,7 @@ fn archived_rollout_and_native_paging_are_deleted_and_restored_without_scanned_c
     let home = root.path();
     let db = home.join("state_5.sqlite");
     let old = home.join("sessions/rollout-t.jsonl");
-    let archived = home.join("archived_sessions/rollout-t.jsonl.zst");
+    let archived = home.join("archived_sessions").join("rollout-t.jsonl.zst");
     fs::create_dir(archived.parent().unwrap()).unwrap();
     let meta = json!({"type":"session_meta","payload":{"id":"t"}}).to_string();
     let bytes = zstd::encode_all(meta.as_bytes(), 1).unwrap();
