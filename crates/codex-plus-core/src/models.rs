@@ -42,6 +42,8 @@ pub enum DeleteStatus {
     LocalDeleted,
     Partial,
     Failed,
+    /// 会话正被 Codex 加载着，持有写锁，本地什么都没改。可以改走 Codex 自己的删除（#4012）。
+    WriterBusy,
     Undone,
 }
 

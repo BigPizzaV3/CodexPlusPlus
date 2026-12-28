@@ -6987,6 +6987,7 @@ export const EN_TEMPLATE: Record<string, string> = {
 // at the display layer (showNotice wraps message with t()). Exact-match first,
 // then pattern-based for messages that embed dynamic values.
 export const EN_BACKEND: Record<string, string> = {
+  "Codex 还在使用这个会话，未删除。请在 Codex 里删除，或退出 Codex 后再试": "Codex is still using this chat, so it was not deleted. Delete it in Codex, or quit Codex and try again.",
   "正在安装更新，请稍候。": "Installing the update. Please wait.",
   "安装包已打开，请完成安装后重新打开 Codex++。": "The installer is open. Reopen Codex++ after installation.",
   "另一个版本正在使用同名安装包，请稍后重试。": "Another version is using the same installer file. Try again later.",

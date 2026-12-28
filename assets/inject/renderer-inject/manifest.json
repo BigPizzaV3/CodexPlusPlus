@@ -8,12 +8,12 @@
     {
       "name": "01-i18n-en.generated.js",
       "description": "注入页英文词典与模式表（由 assemble-inject-i18n.mjs 生成）",
-      "lines": 3404
+      "lines": 3410
     },
     {
       "name": "01-i18n-tw.generated.js",
       "description": "注入页繁体中文词典（由 assemble-inject-i18n-tw.mjs 生成）",
-      "lines": 3475
+      "lines": 3479
     },
     {
       "name": "01-registry.js",
@@ -143,7 +143,7 @@
     {
       "name": "60-plugin-marketplace.js",
       "description": "插件市场请求/响应补丁、本地兜底与合并",
-      "lines": 2260
+      "lines": 2282
     },
     {
       "name": "62-plugin-market-adapter.js",
@@ -163,7 +163,7 @@
     {
       "name": "80-session-share.js",
       "description": "会话运行时工具：提示条、会话删除与撤销、Markdown 导出",
-      "lines": 956
+      "lines": 961
     },
     {
       "name": "81-capacity-auto-retry.js",

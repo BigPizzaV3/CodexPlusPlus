@@ -759,12 +759,8 @@ fn manual_delete_and_undo_defer_to_a_native_writer_and_preserve_its_append() {
         .with_codex_home(home);
     let request = SessionRef::new("local:t", "fixture").unwrap();
     let blocked = adapter.delete_local(&request);
-    assert_eq!(blocked.status, DeleteStatus::Failed);
-    assert!(
-        blocked.message.contains("writer lock"),
-        "{}",
-        blocked.message
-    );
+    // 注入端靠这个状态改走 Codex 自己的删除（#4012）。
+    assert_eq!(serde_json::to_value(&blocked.status).unwrap(), "writer_busy");
     assert!(blocked.undo_token.is_none());
     assert_eq!(count(&db), 1);
     writer.write_all(b"after\n").unwrap();

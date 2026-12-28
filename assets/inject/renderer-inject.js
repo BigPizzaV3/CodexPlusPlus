@@ -1036,6 +1036,7 @@
     "Codex 插件市场暂时不可用": "Codex plugin marketplace is temporarily unavailable",
     "Codex 插件市场目前仅支持本机安装，请切换到本机。": "Codex Plugin Marketplace currently only supports local installation. Please switch to the local host.",
     "Codex 插件市场请求失败": "Codex plugin marketplace request failed",
+    "Codex 未能删除这个会话": "Codex could not delete this chat",
     "Codex 本地服务连接未启用；登录选择已保存，接入后再应用": "Codex local service connection is off. Sign-in selection is saved; connect it before applying.",
     "Codex 没有返回授权地址": "Codex did not return an authorization URL",
     "Codex 现在为直连模式。可先查看聚合列表，确认后点下方「切换到聚合」接入本地服务。": "Codex is currently in direct mode. Browse aggregate providers below, then click Switch to aggregate to connect to Local Service.",
@@ -1051,6 +1052,7 @@
     "Codex 自带、但设置里没有入口的几项。保存后新会话立即生效，已打开的会话保持原样；同时写进 Codex++ 通用配置，切换供应商不会丢。": "Built-in Codex options without native settings UI. Takes effect immediately for new chats while open chats stay unchanged; saved to Codex++ common config so switching providers won't lose them.",
     "Codex 请求使用 macOS / Windows 的系统代理设置。": "Route Codex requests through macOS / Windows system proxy settings.",
     "Codex 跑任务时让电脑不进入睡眠。": "Keep your computer awake while Codex is running tasks.",
+    "Codex 还在使用这个会话，只能由 Codex 永久删除，它的子任务也会一起删除，无法撤销。": "Codex is still using this chat, so only Codex can delete it. The chat and its subtasks will be permanently deleted and cannot be undone.",
     "Codex 还没有释放此会话，自定义上下文暂时不能生效。请重启 Codex 后再发送，或把上下文恢复默认": "Codex has not released this conversation yet, so the custom context cannot take effect. Restart Codex before sending, or reset the context to default.",
     "Codex 配置已由其他工具接管；请先恢复本地服务连接": "Another tool has taken over the Codex configuration. Restore the local service connection first.",
     "Codex 配置里新增了「Codex++ 拓展钩子」，请在 Codex 的 Hooks 设置里信任一次，新开对话生效": "Added \"Codex++ Extension Hooks\" to Codex config. Trust it once in Codex Hooks settings; it takes effect in new chats.",
@@ -2100,6 +2102,7 @@
     "已添加的项目目录": "Added project directories",
     "已生效": "Active",
     "已生效：当前 Codex 版本已适配。": "Active: compatible with this Codex version.",
+    "已由 Codex 永久删除，无法撤销": "Permanently deleted by Codex. This cannot be undone.",
     "已知开关": "Known Flags",
     "已知限制": "Known limitations",
     "已确认完成": "Confirmed complete",
@@ -2860,6 +2863,7 @@
     "没有声明任何能力。": "It declares no capabilities.",
     "没有已保存的 Key。": "No saved keys.",
     "没有找到 Codex 的 app-server 连接（Codex 版本不兼容）": "Codex app-server connection not found (incompatible Codex version)",
+    "没有找到 Codex 的删除接口，未删除。请在 Codex 的聊天菜单里删除": "Could not find Codex's delete function, so nothing was deleted. Delete the chat from its menu in Codex.",
     "没有找到 Node 运行时": "No Node runtime found",
     "没有找到 git": "Git was not found.",
     "没有找到可用的网络地址，检查一下是否连着 Wi-Fi。": "No usable network address found. Check that this computer is on Wi-Fi.",
@@ -3972,6 +3976,8 @@
     [/^选择 (.+)$/, "Select $1"],
     [/^删除“(.+)”？这将关闭尚未创建成功的会话，无法撤销。$/, "Delete \"$1\"? This will close the uncreated session and cannot be undone."],
     [/^删除“(.+)”？这将永久删除远端任务及其子任务，无法撤销。$/, "Delete \"$1\"? This will permanently delete the remote task and its subtasks and cannot be undone."],
+    [/^删除“(.+)”？Codex 还在使用这个会话，只能由 Codex 永久删除，它的子任务也会一起删除，无法撤销。$/, "Delete \"$1\"? Codex is still using this chat, so only Codex can delete it. The chat and its subtasks will be permanently deleted and cannot be undone."],
+    [/^Codex 未能删除这个会话：(.+)$/, "Codex could not delete this chat: $1"],
     [/^删除“(.+)”？$/, "Delete \"$1\"?"],
     [/^关闭待创建会话失败：(.+)$/, "Failed to close pending session: $1"],
     [/^自动重试已达上限 (\d+) 次，仍未抢到模型容量；可点浮标上的「继续」再试。$/, "Auto-retry reached the limit ($1) without securing capacity; click \"Resume\" on the floating badge to retry."],
@@ -4455,6 +4461,7 @@
     "Codex 插件市场暂时不可用": "Codex 外掛市場暫時不可用",
     "Codex 插件市场目前仅支持本机安装，请切换到本机。": "Codex 外掛市場目前僅支援本機安裝，請切換到本機。",
     "Codex 插件市场请求失败": "Codex 外掛市場請求失敗",
+    "Codex 未能删除这个会话": "Codex 未能刪除這個會話",
     "Codex 本地服务连接未启用；登录选择已保存，接入后再应用": "Codex 本機服務連線未啟用；登入選擇已儲存，接入後再應用",
     "Codex 没有返回授权地址": "Codex 沒有返回授權地址",
     "Codex 状态 API 不可用 ({0})": "Codex 狀態 API 不可用 ({0})",
@@ -4471,6 +4478,7 @@
     "Codex 请求使用 macOS / Windows 的系统代理设置。": "Codex 請求使用 macOS / Windows 的系統代理設定。",
     "Codex 读不了写入后的配置：{0}": "Codex 讀不了寫入後的組態：{0}",
     "Codex 跑任务时让电脑不进入睡眠。": "Codex 跑任務時讓電腦不進入睡眠。",
+    "Codex 还在使用这个会话，只能由 Codex 永久删除，它的子任务也会一起删除，无法撤销。": "Codex 還在使用這個會話，只能由 Codex 永久刪除，它的子任務也會一起刪除，無法撤銷。",
     "Codex 还没有释放此会话，自定义上下文暂时不能生效。请重启 Codex 后再发送，或把上下文恢复默认": "Codex 還沒有釋放此對話，自訂上下文暫時無法生效。請重新啟動 Codex 後再傳送，或將上下文恢復預設",
     "Codex 配置已由其他工具接管；请先恢复本地服务连接": "Codex 組態已由其他工具接管；請先恢復本機服務連線",
     "Codex 配置里新增了「Codex++ 拓展钩子」，请在 Codex 的 Hooks 设置里信任一次，新开对话生效": "Codex 組態裡新增了「Codex++ 擴充套件鉤子」，請在 Codex 的 Hooks 設定裡信任一次，新開對話生效",
@@ -5711,6 +5719,7 @@
     "已添加的项目目录": "已新增的專案目錄",
     "已生效": "已生效",
     "已生效：当前 Codex 版本已适配。": "已生效：當前 Codex 版本已適配。",
+    "已由 Codex 永久删除，无法撤销": "已由 Codex 永久刪除，無法撤銷",
     "已知开关": "已知開關",
     "已知限制": "已知限制",
     "已确认完成": "已確認完成",
@@ -6580,6 +6589,7 @@
     "没有声明任何能力。": "沒有宣告任何能力。",
     "没有已保存的 Key。": "沒有已儲存的 Key。",
     "没有找到 Codex 的 app-server 连接（Codex 版本不兼容）": "沒有找到 Codex 的 app-server 連線（Codex 版本不相容）",
+    "没有找到 Codex 的删除接口，未删除。请在 Codex 的聊天菜单里删除": "沒有找到 Codex 的刪除介面，未刪除。請在 Codex 的聊天選單裡刪除",
     "没有找到 Node 运行时": "沒有找到 Node 執行時",
     "没有找到 git": "沒有找到 git",
     "没有找到可用的网络地址，检查一下是否连着 Wi-Fi。": "沒有找到可用的網路地址，檢查一下是否連著 Wi-Fi。",
@@ -34946,9 +34956,31 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
     }
   }
 
+  /**
+   * 会话被 Codex 加载后会一直占着写锁，本地删除只能拒绝（#4012）。改由 Codex 自己停掉写入再删。
+   * 这样删没有备份，调用前必须让用户确认过。
+   */
+  async function deleteLoadedLocalSession(ref) {
+    const threadId = normalizedCodexThreadUuid(ref.session_id);
+    const failed = (message) => ({ status: "failed", session_id: ref.session_id, message, undo_token: null, backup_path: null });
+    if (ref.host_id !== "local" || !threadId) return failed("无法确定会话主机归属，未删除");
+    let client = null;
+    try { client = await discoverNativeHostClient(ref); } catch {}
+    client = client || nativeHostClient("local");
+    if (!client) return failed("没有找到 Codex 的删除接口，未删除。请在 Codex 的聊天菜单里删除");
+    try {
+      const result = await client.sendRequest("thread/delete", { threadId });
+      if (result?.error || result?.status === "failed") throw new Error(result.error?.message || "");
+      return { status: "server_deleted", session_id: ref.session_id, message: "已由 Codex 永久删除，无法撤销", undo_token: null, backup_path: null };
+    } catch (error) {
+      const reason = typeof error?.message === "string" ? error.message.trim() : "";
+      return failed(reason ? `Codex 未能删除这个会话：${reason}` : "Codex 未能删除这个会话");
+    }
+  }
+
   if (window.__CODEX_PLUS_TEST_SESSION_REF__) {
     Object.assign(window.__codexPlusSessionRefTest, {
-      registerNativeHostClient, deleteRemoteSession, deletePayloadHost,
+      registerNativeHostClient, deleteRemoteSession, deleteLoadedLocalSession, deletePayloadHost,
     });
   }
 
@@ -43067,7 +43099,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       .replaceAll("'", "&#39;");
   }
 
-  function confirmDelete(title, hostId = "local", uncreated = false) {
+  function confirmDelete(title, hostId = "local", uncreated = false, loaded = false) {
     document.querySelectorAll(".codex-delete-confirm-overlay").forEach((node) => {
       node.__codexDeleteConfirmCleanup?.();
       node.remove();
@@ -43079,7 +43111,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       overlay.innerHTML = `
         <div class="codex-delete-confirm-content" role="dialog" aria-modal="true" aria-label="删除会话">
           <div class="codex-delete-confirm-title">删除会话</div>
-          <div class="codex-delete-confirm-message">删除“${escapeHtml(title)}”？${uncreated ? "这将关闭尚未创建成功的会话，无法撤销。" : hostId !== "local" ? "这将永久删除远端任务及其子任务，无法撤销。" : ""}</div>
+          <div class="codex-delete-confirm-message">删除“${escapeHtml(title)}”？${uncreated ? "这将关闭尚未创建成功的会话，无法撤销。" : hostId !== "local" ? "这将永久删除远端任务及其子任务，无法撤销。" : loaded ? "Codex 还在使用这个会话，只能由 Codex 永久删除，它的子任务也会一起删除，无法撤销。" : ""}</div>
           <div class="codex-delete-confirm-actions">
             <button type="button" data-codex-delete-cancel="true">取消</button>
             <button type="button" data-codex-delete-confirm="true">删除</button>
@@ -43415,7 +43447,12 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       }
       releaseDeleteFocus(row, button);
       const requestContext = { wasCurrent: !archived && isCurrentSessionRow(row, ref), locationHref: window.location.href };
-      const result = await postJson("/delete", ref) ?? { status: "failed" };
+      let result = await postJson("/delete", ref) ?? { status: "failed" };
+      if (ref.host_id === "local" && result.status === "writer_busy") {
+        // 后端什么都没改。交给 Codex 删就没有备份了，即使开了「不再确认」也要再问一次。
+        if (!await confirmDelete(ref.title, ref.host_id, false, true)) return;
+        result = await deleteLoadedLocalSession(ref);
+      }
       const matchesRequest = !result.session_id || result.session_id === ref.session_id
         || (ref.host_id === "local" && result.session_id === ref.session_id.replace(/^local:/, ""));
       if (result.status === "server_deleted" || result.status === "local_deleted") {

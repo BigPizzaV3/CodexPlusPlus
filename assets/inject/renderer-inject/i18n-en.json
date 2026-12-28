@@ -1658,6 +1658,10 @@
     "这台设备": "This device",
     "这将关闭尚未创建成功的会话，无法撤销。": "This will close the unsaved conversation and cannot be undone.",
     "这将永久删除远端任务及其子任务，无法撤销。": "This will permanently delete the remote task and its subtasks and cannot be undone.",
+    "Codex 还在使用这个会话，只能由 Codex 永久删除，它的子任务也会一起删除，无法撤销。": "Codex is still using this chat, so only Codex can delete it. The chat and its subtasks will be permanently deleted and cannot be undone.",
+    "没有找到 Codex 的删除接口，未删除。请在 Codex 的聊天菜单里删除": "Could not find Codex's delete function, so nothing was deleted. Delete the chat from its menu in Codex.",
+    "已由 Codex 永久删除，无法撤销": "Permanently deleted by Codex. This cannot be undone.",
+    "Codex 未能删除这个会话": "Codex could not delete this chat",
     "这是 Codex++ 本地服务接管 Codex 时生成的条目，由本地服务维护，这里只能切换。": "This entry was created when Codex++ Local Service took over Codex. It is managed by Local Service and can only be switched here.",
     "这是高风险开关。": "This is a high-risk flag.",
     "这条 hook 和同组的其他 hook 共用 matcher，改了 matcher 会把它拆成单独一组。": "This hook shares a matcher with others in its group; changing it splits it into its own group.",
@@ -2656,6 +2660,14 @@
     [
       "^删除“(.+)”？这将永久删除远端任务及其子任务，无法撤销。$",
       "Delete \"$1\"? This will permanently delete the remote task and its subtasks and cannot be undone."
+    ],
+    [
+      "^删除“(.+)”？Codex 还在使用这个会话，只能由 Codex 永久删除，它的子任务也会一起删除，无法撤销。$",
+      "Delete \"$1\"? Codex is still using this chat, so only Codex can delete it. The chat and its subtasks will be permanently deleted and cannot be undone."
+    ],
+    [
+      "^Codex 未能删除这个会话：(.+)$",
+      "Codex could not delete this chat: $1"
     ],
     [
       "^删除“(.+)”？$",
