@@ -656,7 +656,7 @@
   }
 
   // Rspack 只走已核实的本机客户端。完成通知可能早于 host 空闲，短暂重读元数据，采样只发一次。
-  async function sampleLocal(client, target, signal, isCurrent, requestClient = client) {
+  async function sampleLocal(client, target, signal, isCurrent, requestClient = client, { refresh = false } = {}) {
     const provider = state.settings?.nativePredictionsProvider;
     const valid = () => runtime.relax(target.hostId) && state.settings?.nativePredictionsProvider === provider
       && requestClient?.hostId === "local" && requestClient.disposed !== true
@@ -668,7 +668,12 @@
       if (!valid()) return null;
       const { thread } = await client.sendRequest("thread/read", { threadId: target.threadId, includeTurns: false }, { timeoutMs: 5000 });
       if (!valid() || thread?.id !== target.threadId || thread.modelProvider !== provider || thread.ephemeral) return null;
-      if (thread.status?.type === "idle") return sample(target, signal, { client: requestClient, model: thread.model });
+      if (thread.status?.type === "idle") {
+        const key = target.threadId + "\u0000" + target.latestTurnId;
+        // 只有主动刷新能替换已经结束的请求。刷新期间旧灰字仍由原生插件持有。
+        if (refresh && state.samples.get(key)?.done) state.samples.delete(key);
+        return sample(target, signal, { client: requestClient, model: thread.model });
+      }
       if (thread.status?.type !== "active" || thread.status.activeFlags?.length !== 0) break;
     }
     diagnostic("host_not_idle");
