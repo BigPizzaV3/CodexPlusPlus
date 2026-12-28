@@ -8,12 +8,12 @@
     {
       "name": "01-i18n-en.generated.js",
       "description": "注入页英文词典与模式表（由 assemble-inject-i18n.mjs 生成）",
-      "lines": 3362
+      "lines": 3363
     },
     {
       "name": "01-i18n-tw.generated.js",
       "description": "注入页繁体中文词典（由 assemble-inject-i18n-tw.mjs 生成）",
-      "lines": 3474
+      "lines": 3475
     },
     {
       "name": "01-registry.js",
@@ -33,7 +33,7 @@
     {
       "name": "10-style.js",
       "description": "样式注入、默认设置、后端设置映射、梦皮主题变量与持久化",
-      "lines": 3627
+      "lines": 3630
     },
     {
       "name": "20-menu.js",
@@ -69,6 +69,11 @@
       "name": "34-statsig-overrides.js",
       "description": "Statsig 界面增强：升级推销、网络超时、记忆开关的客户端覆盖",
       "lines": 568
+    },
+    {
+      "name": "35-offline-personal-chat.js",
+      "description": "个人账号服务连接失败时保留原窗口新建聊天能力",
+      "lines": 128
     },
     {
       "name": "35-virtual-account-work.js",
@@ -293,7 +298,7 @@
     {
       "name": "96-builtin-extensions.js",
       "description": "内置拓展：自带功能挂到拓展内核（可停用、可被 replaces 顶替）、多开身份提示、会话标题中间件",
-      "lines": 542
+      "lines": 543
     },
     {
       "name": "96-project-picker.js",

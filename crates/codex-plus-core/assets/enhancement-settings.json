@@ -189,6 +189,20 @@
       "descriptionTw": "給第三方模型的回覆補上「最終回答 / 過程」標記，回答完後像官方模型一樣把推理和命令過程收起來。只對經過 Codex++ 本機代理或閘道器的請求生效；個別上游不接受這個標記時請關閉。"
     },
     {
+      "key": "codexAppOfflinePersonalChat",
+      "builtin": "offline-personal-chat",
+      "group": "plugins",
+      "control": "bool",
+      "title": "账号服务离线时允许个人账号新建聊天",
+      "description": "保留官方登录。账号服务连接失败时，已登录的个人 Plus 或 Pro 账号可在原窗口用可连接的供应商新建聊天。登录失效、权限错误或组织工作区不适用。",
+      "surfaces": [
+        "codex"
+      ],
+      "titleEn": "Start personal chats when the account service is unreachable",
+      "descriptionEn": "Keep your official sign-in and start chats in the same window with a reachable provider if the account service is unreachable. Requires a signed-in personal Plus or Pro account. Excludes sign-in failures, permission errors and managed workspaces.",
+      "descriptionTw": "保留官方登入。帳號服務連線失敗時，已登入的個人 Plus 或 Pro 帳號可在原視窗用可連線的供應商新增聊天。登入失效、權限錯誤或組織工作區不適用。"
+    },
+    {
       "key": "codexAppOfflineAutoReview",
       "builtin": "offline-auto-review",
       "group": "plugins",

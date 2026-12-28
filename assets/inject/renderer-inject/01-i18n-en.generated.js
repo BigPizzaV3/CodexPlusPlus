@@ -2278,6 +2278,7 @@
     "账号": "Account",
     "账号与订阅": "Accounts & subscriptions",
     "账号偏好控制": "Account preference",
+    "账号服务离线时允许个人账号新建聊天": "Start personal chats when the account service is unreachable",
     "资源": "Asset",
     "赞助商推荐：支持 Codex++ 的服务": "Sponsors: services that support Codex++",
     "走 Realtime 后端的语音对话，需要官方登录。": "Voice conversation via the Realtime backend (requires official sign-in).",

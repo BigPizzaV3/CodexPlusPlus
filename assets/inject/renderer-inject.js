@@ -3242,6 +3242,7 @@
     "账号": "Account",
     "账号与订阅": "Accounts & subscriptions",
     "账号偏好控制": "Account preference",
+    "账号服务离线时允许个人账号新建聊天": "Start personal chats when the account service is unreachable",
     "资源": "Asset",
     "赞助商推荐：支持 Codex++ 的服务": "Sponsors: services that support Codex++",
     "走 Realtime 后端的语音对话，需要官方登录。": "Voice conversation via the Realtime backend (requires official sign-in).",
@@ -7013,6 +7014,7 @@
     "账号": "帳號",
     "账号与订阅": "帳號與訂閱",
     "账号偏好控制": "帳號偏好控制",
+    "账号服务离线时允许个人账号新建聊天": "帳號服務離線時允許個人帳號建立新聊天",
     "资源": "資源",
     "赞助商推荐：支持 Codex++ 的服务": "贊助商推薦：支援 Codex++ 的服務",
     "走 Realtime 后端的语音对话，需要官方登录。": "走 Realtime 後端的語音對話，需要官方登入。",
@@ -11883,7 +11885,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     // 引用 prelude 常量会直接 ReferenceError。与 00-prelude.js 里
     // capacityAutoRetryDefaultMaxAttempts / capacityAutoRetryDefaultIntervalSeconds 的一致性
     // 由 capacity-auto-retry.test.ts 的防漂移用例守住。
-    return { sideChatSave: false, pluginMarketplaceUnlock: true, modelWhitelistUnlock: true, sessionDelete: true, sessionDeleteSkipConfirm: false, markdownExport: true, pasteFix: false, promptArgs: true, slashSkillsBar: true, offlineAutoReview: false, statsigOverrides: false, reportedUsageCompaction: false, threadIdBadge: false, conversationView: false, conversationViewMaxWidth: conversationViewDefaultWidth, threadScrollRestore: true, historyTurnRecovery: false, nativeMenuPlacement: true, nativeFastUnlock: false, petRealMouseLook: false, activityOverlayRight: false, stepwise: false, answerOutline: false, turnRewind: false, capacityAutoRetry: false, quotaAutoContinue: false, capacityAutoRetryMaxAttempts: 15, capacityAutoRetryIntervalSeconds: 0, dreamSkinEnabled: false, dreamSkinPaused: false, dreamSkinThemeConfig: window.__CODEX_PLUS_DREAM_SKIN_THEME__ || {}, dreamSkinImagePath: "" };
+    return { sideChatSave: false, pluginMarketplaceUnlock: true, modelWhitelistUnlock: true, sessionDelete: true, sessionDeleteSkipConfirm: false, markdownExport: true, pasteFix: false, promptArgs: true, slashSkillsBar: true, offlineAutoReview: false, offlinePersonalChat: false, statsigOverrides: false, reportedUsageCompaction: false, threadIdBadge: false, conversationView: false, conversationViewMaxWidth: conversationViewDefaultWidth, threadScrollRestore: true, historyTurnRecovery: false, nativeMenuPlacement: true, nativeFastUnlock: false, petRealMouseLook: false, activityOverlayRight: false, stepwise: false, answerOutline: false, turnRewind: false, capacityAutoRetry: false, quotaAutoContinue: false, capacityAutoRetryMaxAttempts: 15, capacityAutoRetryIntervalSeconds: 0, dreamSkinEnabled: false, dreamSkinPaused: false, dreamSkinThemeConfig: window.__CODEX_PLUS_DREAM_SKIN_THEME__ || {}, dreamSkinImagePath: "" };
   }
 
   const codexPlusBackendSettingMap = {
@@ -11910,6 +11912,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     promptArgs: "codexAppPromptArgs",
     slashSkillsBar: "codexAppSlashSkillsBar",
     offlineAutoReview: "codexAppOfflineAutoReview",
+    offlinePersonalChat: "codexAppOfflinePersonalChat",
     statsigOverrides: "codexAppStatsigOverrides",
     reportedUsageCompaction: "codexAppReportedUsageCompaction",
     dreamSkinEnabled: "codexAppDreamSkinEnabled",
@@ -11949,6 +11952,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
         pasteFix: "paste-fix",
         promptArgs: "prompt-args",
         offlineAutoReview: "offline-auto-review",
+        offlinePersonalChat: "offline-personal-chat",
         statsigOverrides: "statsig-overrides",
         reportedUsageCompaction: "reported-usage-compaction",
         stepwise: "stepwise",
@@ -11973,6 +11977,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
         promptArgs: false,
         slashSkillsBar: false,
         offlineAutoReview: false,
+        offlinePersonalChat: false,
         statsigOverrides: false,
         reportedUsageCompaction: false,
         threadIdBadge: false,
@@ -15574,6 +15579,134 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     }
     // 后端设置与 Statsig 客户端都可能晚于注入就绪：低频复查，已经接管过时是空操作。
     ctx.setInterval(codexPlusStatsigOverridesTick, 3000);
+  }
+  // 只读已加载的模块和本地登录。保留 accounts-check 原始错误、重试和服务端结果。
+  function codexPlusPersonalChatAtoms(runtime) {
+    if (!runtime?.c || !runtime.m) return null;
+    let auth, local;
+    for (const id of Object.keys(runtime.c)) {
+      const code = String(runtime.m[id] || "");
+      if (code.includes('"accountStructure"') && code.includes('"authenticatedUserId"') &&
+          code.includes('"accountLoading"') && code.includes('"hasChatGptToken"')) {
+        if (auth) return null;
+        auth = runtime.c[id].exports?.P;
+      }
+      if (code.includes("unverifiedReadId") && code.includes("requiresOpenaiAuth") &&
+          code.includes("personalAccessToken") && code.includes(".session")) {
+        if (local) return null;
+        local = runtime.c[id].exports?.b;
+      }
+    }
+    return auth && local ? { auth, local } : null;
+  }
+
+  function codexPlusPersonalChatNetworkError(error) {
+    if (!error || error.status > 0 || error.responseStatus > 0 || error.response?.status > 0 ||
+        error.errorCode === "cloudflare_challenge") return false;
+    return error.errorKind === "network" ||
+      /\bERR_(?:CONNECTION_(?:TIMED_OUT|RESET|CLOSED|REFUSED|ABORTED)|PROXY_CONNECTION_FAILED|TUNNEL_CONNECTION_FAILED|NAME_NOT_RESOLVED|INTERNET_DISCONNECTED|ADDRESS_UNREACHABLE|NETWORK_CHANGED|TIMED_OUT)\b/.test(error.message || "");
+  }
+
+  function codexPlusPersonalChatEligible(auth, local, query) {
+    const [family, kind, version, id, user] = query.queryKey;
+    if (family !== "usage-settings" || kind !== "accounts-check" || query.queryKey.length !== 5 ||
+        !["v4-2023-04-27", "v5"].includes(version) || !id || !user) return false;
+    const { data, status, fetchStatus, error } = query.state;
+    if (status !== "error" || fetchStatus !== "idle" || !codexPlusPersonalChatNetworkError(error)) return false;
+    if (auth.authMethod !== "chatgpt" || auth.hasChatGptToken !== true || auth.authLoading !== false ||
+        auth.accountLoading !== false || auth.authenticatedAccountId !== id || auth.authenticatedUserId !== user ||
+        auth.userId !== user || (auth.accountId && auth.accountId !== id) ||
+        auth.isFedrampCompliantWorkspace || auth.isHipaaCompliantWorkspace ||
+        (auth.plan && !["plus", "pro"].includes(auth.plan))) return false;
+
+    const info = local?.account;
+    const profile = info?.account;
+    if (local?.authMethod !== "chatgpt" || local.isLoading !== false || local.unverifiedReadId ||
+        info?.userId !== user || info?.workspaceRouting?.chatgptAccountId !== id ||
+        profile?.type !== "chatgpt" || profile.workspaceName || !["plus", "pro"].includes(profile.planType)) return false;
+
+    // 无缓存时依赖本地 account/read。有记录时必须同时确认个人工作区且未停用。
+    if (data === undefined) return true;
+    const row = data?.accounts?.[id]?.account;
+    return row?.account_id === id && row.structure === "personal" && row.is_deactivated === false &&
+      row.can_access_with_session !== false && !row.is_fedramp_compliant_workspace &&
+      !row.is_hipaa_compliant_workspace && !!row.account_user_id &&
+      (!auth.accountUserId || auth.accountUserId === row.account_user_id);
+  }
+
+  function codexPlusOfflinePersonalChatExtension(ctx) {
+    const enabled = () => codexPlusBackendSettingsLoaded === true && codexPlusSettings().offlinePersonalChat === true;
+    const denied = new Set();
+    const identity = (key) => JSON.stringify([key[3], key[4]]);
+    let atoms, scope, cache, unsubscribe, applied, pending = false, disposed = false;
+    function release() {
+      const previous = applied;
+      applied = null;
+      // 原生刷新或切换账号后不能用旧快照覆盖新状态。
+      if (previous && scope.get(atoms.auth) === previous.value) scope.set(atoms.auth, previous.original);
+    }
+    function detach() {
+      unsubscribe?.();
+      unsubscribe = null;
+      release();
+      scope = cache = null;
+    }
+    function update() {
+      if (!enabled() || disposed) return release();
+      const auth = scope.get(atoms.auth);
+      if (applied && auth !== applied.value) applied = null;
+      if (!auth || (auth.accountStructure != null && !applied)) return;
+      const queries = cache.findAll({ queryKey: ["usage-settings", "accounts-check"] })
+        .filter(({ queryKey: key }) => key[3] === auth.authenticatedAccountId && key[4] === auth.authenticatedUserId);
+      const active = queries.filter((q) => q.getObserversCount() > 0);
+      if (active.length !== 1 || denied.has(identity(active[0].queryKey)) ||
+          !codexPlusPersonalChatEligible(auth, scope.get(atoms.local, "local"), active[0])) return release();
+      if (!applied) {
+        const value = { ...auth, accountStructure: "personal" };
+        applied = { original: auth, value };
+        scope.set(atoms.auth, value);
+      }
+    }
+    function record({ query, action }) {
+      const key = query.queryKey;
+      if (key[0] !== "usage-settings" || key[1] !== "accounts-check") return;
+      const error = action?.error ?? query.state.error;
+      if (error && !codexPlusPersonalChatNetworkError(error)) denied.add(identity(key));
+      if (action?.type === "success" && !action.manual) denied.delete(identity(key));
+    }
+    function observe(event) {
+      if (event.query.queryKey[1] !== "accounts-check") return;
+      record(event);
+      try { update(); } catch { release(); }
+    }
+    async function tick() {
+      if (disposed || pending) return;
+      if (!enabled()) return detach();
+      pending = true;
+      try {
+        if (!atoms) atoms = codexPlusPersonalChatAtoms(await codexRspackRuntime());
+        if (!atoms || disposed || !enabled()) return;
+        if (!scope) {
+          const current = codexPlusFindAppScope();
+          const clientCache = current?.queryClient?.getQueryCache?.();
+          if (!clientCache || typeof current.set !== "function") return;
+          scope = current;
+          cache = clientCache;
+          unsubscribe = cache.subscribe(observe);
+          for (const query of cache.findAll({ queryKey: ["usage-settings", "accounts-check"] })) record({ query });
+        }
+        update();
+      } catch {
+        detach();
+      } finally {
+        pending = false;
+      }
+    }
+    ctx.effect(() => {
+      void tick();
+      return () => { disposed = true; detach(); };
+    });
+    ctx.setInterval(tick, 1500);
   }
   /**
    * 虚拟账号（「解锁更多入口」）下收起「聊天」入口，固定用「工作」（#3904）。
@@ -63850,6 +63983,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       { id: "context-tuning", name: "上下文与子代理", apply: codexPlusContextTuningExtension },
       { id: "daily-ui", name: "界面与日常操作", apply: codexPlusDailyUiExtension },
       { id: "offline-auto-review", name: "拿不到远程开关时补开「替我审批」", apply: codexPlusOfflineAutoReviewExtension },
+      { id: "offline-personal-chat", name: "账号服务离线时允许个人账号新建聊天", apply: codexPlusOfflinePersonalChatExtension },
       { id: "statsig-overrides", name: "Statsig 界面增强", apply: codexPlusStatsigOverridesExtension },
       { id: "weixin-desktop-sync", name: "微信会话同步", apply: codexPlusWeixinDesktopSyncExtension },
       // 悬浮球是独立运行时，自己按停用集合判断；这两项让它在装卸、改设置时重新算一次。
