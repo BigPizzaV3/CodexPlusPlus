@@ -5775,6 +5775,18 @@ async fn concurrent_primary_failures_only_advance_failover_once() {
 
 #[tokio::test]
 async fn conversation_rotation_prefers_the_client_session_to_changing_response_ids() {
+    // 普通请求会清空进程级轮询选择器，隔离四轮请求，避免并行用例重置游标。
+    const CHILD: &str = "CODEX_PLUS_TEST_STICKY_SESSION_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "protocol_proxy::conversation_rotation_prefers_the_client_session_to_changing_response_ids"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        return;
+    }
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
     let _lock = settings_path_test_lock();
     let first = MockServer::start().await;
