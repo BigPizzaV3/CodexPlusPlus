@@ -3,7 +3,7 @@ import { ChevronLeft, ChevronRight } from "lucide-react";
 import { Button } from "./components/ui/button";
 import { type ResetCredit, type GatewayPoolEntry } from "./gateway-model";
 import { intlLocale, t, tf } from "./i18n";
-import { quotaCalendarRange, quotaCalendarSlots, quotaPercentLeft, type quotaCycle } from "./quota-timeline";
+import { quotaCalendarRange, quotaCalendarSlots, quotaPercentLeft, type quotaCycle, type QuotaEvent } from "./quota-timeline";
 import "./QuotaCalendar.css";
 
 type Range = ReturnType<typeof quotaCalendarRange>;
@@ -16,6 +16,36 @@ function percentAt(at: number, range: Range) {
 
 function resetCardUsable(card: ResetCredit, now: number) {
   return card.usable && card.status === "available" && (card.expiresAtMs == null || card.expiresAtMs > now);
+}
+
+const labels = {
+  natural: ["自然重置", "Scheduled reset"], card: ["重置卡已使用", "Credit redeemed"],
+  possibleGpt: ["疑似 GPT 直接重置", "Possible GPT reset"], increase: ["额度回升", "Quota increased"],
+  rolling: ["滚动回补", "Rolling refill"], expiry: ["窗口到期 · 采样中断", "Expiry · sampling gap"],
+};
+
+export function QuotaEvents({ events, formatDate }: { events: QuotaEvent[]; formatDate: (at: number) => string }) {
+  const [expanded, setExpanded] = useState(false);
+  if (!events.length) return null;
+  const en = intlLocale() === "en-US";
+  const pct = (used: number) => Number((100 - used).toFixed(2)) + "%";
+  return <section className="gw-quota-events">
+    <div><strong>{en ? "Resets and increases" : "重置与额度回升"}</strong>
+      <span>{en ? "Remaining before → after" : "相邻实测剩余"}</span></div>
+    {events.slice(expanded ? 0 : -4).reverse().map(({ kind, at, before, after }) => {
+      const gain = Number((before.usedPercent - after.usedPercent).toFixed(2));
+      const measurements = formatDate(before.observedAtMs) + " → " + formatDate(after.observedAtMs);
+      return <div data-event={kind} key={after.observedAtMs} title={measurements}>
+        <time>{formatDate(at)}</time>
+        <b>{labels[kind][en ? 1 : 0]}</b>
+        <span>{pct(before.usedPercent)} → {pct(after.usedPercent)}</span>
+        <strong>{gain > 0 ? "+" + gain + (en ? " pp" : " 个百分点") : "—"}</strong>
+      </div>;
+    })}
+    {events.length > 4 && <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+      {expanded ? (en ? "Collapse" : "收起") : (en ? "Show all" : "查看全部")} · {events.length}
+    </button>}
+  </section>;
 }
 
 export function QuotaCalendar({ entry, minutes, cycle, now, formatDate: quotaDate }: {
@@ -33,6 +63,8 @@ export function QuotaCalendar({ entry, minutes, cycle, now, formatDate: quotaDat
   const inRange = now >= range.start && now < range.end;
   const move = (page: number) => { setOffset(page); setHovered(undefined); setLocked(undefined); };
   const toggleLock = (detail: Detail) => setLocked(current => current?.id === detail.id ? undefined : detail);
+  const idle = cycle.idle.filter(span => span.start < range.end && span.end > range.start);
+  const idleLabel = locale === "en-US" ? "Estimated idle" : "推定空转";
   const slots = quotaCalendarSlots(cycle, minutes, now, range);
   const quota = entry.quota;
   const window = quota?.windows.find(window => window.windowMinutes === minutes);
@@ -90,6 +122,15 @@ export function QuotaCalendar({ entry, minutes, cycle, now, formatDate: quotaDat
         <div className="gw-quota-calendar-track">
           {range.ticks.slice(1).map(at => <i key={at} aria-hidden="true" className="gw-quota-calendar-tick" style={{ left: percentAt(at, range) }} />)}
           {inRange && <i className="gw-quota-calendar-now" aria-hidden="true" style={{ left: percentAt(now, range) }} />}
+          {idle.map(span => {
+            const from = Math.max(span.start, range.start);
+            const to = Math.min(span.end, range.end);
+            const title = idleLabel + " · " + quotaDate(span.start) + " – " + quotaDate(span.end);
+            return <span className="gw-quota-idle" key={span.start} title={title} aria-label={title}
+              style={{ left: percentAt(from, range), width: ((to - from) / (range.end - range.start) * 100) + "%" }}>
+              {(to - from) / (range.end - range.start) > .12 && idleLabel}
+            </span>;
+          })}
           {slots.map((slot, index) => {
             const marker = slot.start === undefined;
             const remaining = slot.kind === "current" ? left : slot.kind === "history" && slot.sample
@@ -115,7 +156,7 @@ export function QuotaCalendar({ entry, minutes, cycle, now, formatDate: quotaDat
               {!marker && <span>{reading || (slot.kind === "projected" ? t("预计") : label)}</span>}
             </button>;
           })}
-          {!slots.length && <span className="gw-quota-calendar-empty">{t(hasReset ? "此时段无已知窗口" : "未提供重置时间")}</span>}
+          {!idle.length && !slots.length && <span className="gw-quota-calendar-empty">{t(hasReset ? "此时段无已知窗口" : "未提供重置时间")}</span>}
           {(entry.resetCredits?.credits ?? []).filter(card => resetCardUsable(card, now) &&
             card.expiresAtMs != null && card.expiresAtMs >= range.start && card.expiresAtMs < range.end).map(card => {
             const at = card.expiresAtMs!;
@@ -136,11 +177,13 @@ export function QuotaCalendar({ entry, minutes, cycle, now, formatDate: quotaDat
     </div>
     <div className="gw-quota-calendar-footer">
       <div className="gw-quota-calendar-key">
-        {Object.entries(slotLabel).map(([kind, label]) => <span key={kind}><i data-kind={kind} />{t(label)}</span>)}
+        {Object.entries(slotLabel).filter(([kind]) => kind !== "projected" || !cycle.onDemand).map(([kind, label]) => <span key={kind}><i data-kind={kind} />{t(label)}</span>)}
+        {cycle.onDemand && <span><i className="gw-idle-pattern" />{idleLabel}</span>}
         <span><i data-kind="expiry" />{t("主动重置到期")}</span>
         {inRange && <span><i data-kind="now" />{t("当前时间")}</span>}
       </div>
       {inspected && <div className="gw-quota-calendar-detail"><b>{inspected.dates}</b><span>{inspected.status}</span></div>}
     </div>
+    <QuotaEvents events={cycle.events.filter(e => e.at >= range.start && e.at < range.end)} formatDate={quotaDate} />
   </div>;
 }

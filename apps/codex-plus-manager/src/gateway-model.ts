@@ -2685,4 +2685,4 @@ export function appendGroupMembers(members: GroupMember[], models: string[]): Gr
   return next;
 }
 
-export type QuotaObservation = { windowMinutes: number | null; usedPercent: number; resetsAtMs: number | null; observedAtMs: number };
+export type QuotaObservation = { cardResetAtMs?: number; windowMinutes: number | null; usedPercent: number; resetsAtMs: number | null; observedAtMs: number };

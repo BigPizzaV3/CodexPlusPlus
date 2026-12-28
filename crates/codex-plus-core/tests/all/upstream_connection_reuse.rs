@@ -129,6 +129,15 @@ fn relay(id: &str, base_url: String, proxy: &str) -> RelayProfile {
     }
 }
 
+// Windows 直连回环地址会主动隔离连接池。用本地假代理覆盖正常的池化路径。
+fn pooled_relay(id: &str, upstream: &MockUpstream) -> RelayProfile {
+    if cfg!(windows) {
+        relay(id, "http://upstream-2761.invalid/v1".into(), &format!("http://{}", upstream.addr))
+    } else {
+        relay(id, format!("http://{}/v1", upstream.addr), "direct")
+    }
+}
+
 async fn send_once(relay: &RelayProfile, user_agent: Option<&str>) {
     let status = try_send_once(relay, user_agent).await.unwrap();
     assert_eq!(status, 200);
@@ -160,11 +169,7 @@ async fn try_send_once(relay: &RelayProfile, user_agent: Option<&str>) -> anyhow
 #[tokio::test]
 async fn consecutive_requests_to_same_relay_reuse_one_connection() {
     let upstream = mock_upstream(None).await;
-    let relay = relay(
-        "reuse-2761",
-        format!("http://{}/v1", upstream.addr),
-        "direct",
-    );
+    let relay = pooled_relay("reuse-2761", &upstream);
     for _ in 0..5 {
         send_once(&relay, Some("Codex Desktop/0.165.0")).await;
     }
@@ -216,11 +221,7 @@ async fn changing_relay_proxy_switches_to_new_client() {
 async fn request_on_connection_closed_by_upstream_is_resent_once() {
     // 第 2 个请求落在复用的连接上，对端读完不回应就关了：换新连接重发，调用方无感。
     let upstream = mock_upstream(Some(2)).await;
-    let relay = relay(
-        "stale-2761",
-        format!("http://{}/v1", upstream.addr),
-        "direct",
-    );
+    let relay = pooled_relay("stale-2761", &upstream);
     send_once(&relay, None).await;
     send_once(&relay, None).await;
     assert_eq!(
@@ -236,11 +237,7 @@ async fn request_closed_long_after_sending_is_not_resent() {
     // 第 2 个请求上游读完后过了重发窗口才断开：可能已收全请求、处理到一半被中转或 NAT 断开，
     // 重发会让请求在上游执行两次，所以原样报错，上游只收到这一次。
     let upstream = mock_upstream_with_drop_delay(Some(2), Duration::from_millis(1500)).await;
-    let relay = relay(
-        "stale-late-2761",
-        format!("http://{}/v1", upstream.addr),
-        "direct",
-    );
+    let relay = pooled_relay("stale-late-2761", &upstream);
     send_once(&relay, None).await;
     let second = try_send_once(&relay, None).await;
     assert!(

@@ -24,6 +24,7 @@ function harness(options?: {
   const jsx = (type: unknown, props: unknown) => ({ type, props });
   const modules: Record<string, unknown> = {
     react: {
+      useMemo: (fn: () => unknown) => fn(),
       useState: (initial: any) => {
         const index = cursor++;
         if (!(index in hooks)) hooks[index] = typeof initial === "function" ? initial() : initial;
@@ -49,6 +50,8 @@ function harness(options?: {
     "./i18n": { getLanguage: () => "zh", intlLocale: () => "zh-CN", t: (s: string) => s, tf: (s: string, args: unknown[]) => s.replace(/\{(\d+)\}/g, (_, n) => String(args[Number(n)])) },
     "./gateway-model": gateway,
     "./quota-timeline": timeline,
+    "./AppSelect": { AppSelect: "select" },
+    "./QuotaHistory": { QuotaHistory: "history" },
     "./QuotaCalendar": { QuotaCalendar: "calendar" },
     "./ProviderQuotaPanel.css": {},
   };

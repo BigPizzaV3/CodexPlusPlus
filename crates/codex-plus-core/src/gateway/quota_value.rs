@@ -225,6 +225,7 @@ pub fn estimate(
                 continue;
             }
             all_points.push(QuotaObservation {
+                card_reset_at_ms: None,
                 window_minutes: window.window_minutes,
                 resets_at_ms: window.resets_at_ms,
                 observed_at_ms: observed,
@@ -525,18 +526,21 @@ mod tests {
         // 5h 窗口（300 分钟）：10% -> 30%（delta = 20%）。
         let observations = vec![
             QuotaObservation {
+                card_reset_at_ms: None,
                 window_minutes: Some(300),
                 resets_at_ms: Some(reset),
                 observed_at_ms: 10_000_000,
                 used_percent: 10.0,
             },
             QuotaObservation {
+                card_reset_at_ms: None,
                 window_minutes: Some(300),
                 resets_at_ms: Some(reset),
                 observed_at_ms: 12_000_000,
                 used_percent: 22.0,
             },
             QuotaObservation {
+                card_reset_at_ms: None,
                 window_minutes: Some(300),
                 resets_at_ms: Some(reset),
                 observed_at_ms: 15_000_000,
@@ -570,6 +574,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(i, used_percent)| QuotaObservation {
+                card_reset_at_ms: None,
                 window_minutes: Some(10_080),
                 resets_at_ms: Some(610_000_000),
                 observed_at_ms: 10_000_000 + i as u64 * 1_000_000,
@@ -602,6 +607,7 @@ mod tests {
         let provider = make_provider("acct-2");
         let reset = 30_000_000_u64; // 5h = 18_000_000 ms -> cycle start = 12_000_000
         let observations = vec![QuotaObservation {
+            card_reset_at_ms: None,
             window_minutes: Some(300),
             resets_at_ms: Some(reset),
             observed_at_ms: 15_000_000,
@@ -627,12 +633,14 @@ mod tests {
         let provider = make_provider("acct-3");
         let observations = vec![
             QuotaObservation {
+                card_reset_at_ms: None,
                 window_minutes: Some(300),
                 resets_at_ms: Some(25_000_000),
                 observed_at_ms: 10_000_000,
                 used_percent: 1.0,
             },
             QuotaObservation {
+                card_reset_at_ms: None,
                 window_minutes: Some(300),
                 resets_at_ms: Some(25_000_000),
                 observed_at_ms: 12_000_000,

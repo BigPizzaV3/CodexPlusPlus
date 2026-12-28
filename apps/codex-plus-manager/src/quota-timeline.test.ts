@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { quotaCalendarRange, quotaCalendarSlots, quotaCursorReading, quotaCycle, quotaPace, quotaPercentLeft, quotaRange, quotaSegments, quotaShortWindowBand, quotaTimeScale, quotaTrend } from "./quota-timeline.ts";
+import { quotaBars, quotaHistoryRange, quotaCalendarRange, quotaCalendarSlots, quotaCursorReading, quotaCycle, quotaPace, quotaPercentLeft, quotaRange, quotaSegments, quotaShortWindowBand, quotaTimeScale, quotaTrend } from "./quota-timeline.ts";
 
 test("只绘制官方窗口和后续推算，不编造过去窗口；边界裁剪", () => {
   const window = { windowMinutes: 300, usedPercent: 25, resetsAtMs: 30_000_000 };
@@ -242,4 +242,108 @@ test("本地历史领先当前快照且同周期重置时间微漂时仍保留�
   const blocked = quotaCycle([oldCyclePoint], futureWindow, futureWindow.observedAtMs, now);
   assert.equal(blocked.current, undefined);
   assert.deepEqual(blocked.points, []);
+});
+
+test("校时与快速滚动不算重置，跨截止点才标记，筛选不补造历史", () => {
+  const m = 60_000;
+  const p = (at: number, end: number, usedPercent: number) =>
+    ({ windowMinutes: 300, observedAtMs: at * m, resetsAtMs: end * m, usedPercent });
+  const points = [p(10, 300, 90), p(12, 302, 70), p(14, 280, 71), p(281, 580, 75), p(2000, 2250, 20)];
+  const cycle = quotaCycle(points, points[4], 2000 * m, 2000 * m);
+  assert.deepEqual(cycle.cycles.map(c => c.resetAt), [undefined, 280 * m, 580 * m]);
+  assert.equal(quotaHistoryRange(cycle, 1, 2000 * m).length, 1);
+  assert.equal(quotaHistoryRange(cycle, -2, 2000 * m).length, 3);
+  assert.equal(quotaHistoryRange(cycle, 0, 2000 * m)[0], cycle.current);
+});
+
+test("长时间断采不显示虚构的悬停读数", () => {
+  const a = { windowMinutes: 300, observedAtMs: 1, resetsAtMs: 18_000_000, usedPercent: 2 };
+  const b = { ...a, observedAtMs: 16_000_000 };
+  assert.equal(quotaCursorReading([{ points: [a, b] }], 8_000_000), undefined);
+});
+
+test("提前回满只能推测来源，用卡凭据优先，部分回补保留前后读数", () => {
+  const m = 60000;
+  const p = (at: number, end: number, usedPercent: number, cardResetAtMs?: number) =>
+    ({windowMinutes: 300, observedAtMs: at*m, resetsAtMs: end*m, usedPercent, cardResetAtMs});
+  const points = [p(590,600,92),p(602,900,4),p(640,900,61),p(650,950,0),
+    p(680,950,40),p(690,950,37),p(700,950,59),p(710,1010,1,705*m)];
+  const latest = {...points[7],cardResetAtMs:undefined};
+  const cycle = quotaCycle(points,latest,710*m,710*m);
+  assert.deepEqual(cycle.events.map(e=>e.kind), ["natural","possibleGpt","increase","card"]);
+  assert.equal(cycle.events.at(-1)?.at,705*m);
+  assert.equal(cycle.current?.fullAt,705*m);
+  const rolling = [p(200,500,40),p(203,503,2)];
+  assert.equal(quotaCycle(rolling,rolling[1],203*m,203*m).events[0].kind,"rolling");
+});
+
+test("日历跨午夜和离线后秒级漂移仍保留实际区间", () => {
+  const m = 60000, midnight = 1440*m;
+  const p = (at: number, end: number, usedPercent: number, jitter: number) =>
+    ({windowMinutes:300, observedAtMs:midnight+at*m, resetsAtMs:midnight+end*m+jitter,usedPercent});
+  const points = [p(-107,192,0,3000),p(159,192,100,0),p(632,932,0,8000),p(637,934,12,1000),p(657,934,14,0)];
+  const now = points[4].observedAtMs;
+  const cycle = quotaCycle(points,points[4],now,now);
+  const slots = quotaCalendarSlots(cycle,300,now,{start:midnight,end:midnight*2});
+  assert.equal(slots[0].kind,"history");
+  assert.ok(slots[0].start! < midnight);
+  assert.equal(slots[1].kind,"current");
+  assert.equal(slots[1].start,midnight+632*m);
+  assert.equal(slots[1].resetAt,midnight+934*m);
+  assert.equal(slots[2].kind,"projected");
+  assert.equal(cycle.events[0].kind,"expiry");
+});
+
+test("部分回升显示事件，但不把同一截止时间拆成两个日历窗口", () => {
+  const a = { windowMinutes: 300, observedAtMs: 12_000_000, resetsAtMs: 24_000_000, usedPercent: 45 };
+  const b = { ...a, observedAtMs: 12_300_000, usedPercent: 29 };
+  const cycle = quotaCycle([a], b, b.observedAtMs, b.observedAtMs);
+  assert.equal(cycle.events[0].kind, "increase");
+  const slots = quotaCalendarSlots(cycle, 300, b.observedAtMs, {start: 0, end: 24_000_000});
+  assert.equal(slots.length, 1);
+  assert.equal(slots[0].kind, "current");
+  assert.equal(slots[0].start, 6_000_000);
+});
+
+test("ChatGPT 满额截止时间随采样平移，空转在第一次使用时结束", () => {
+  const m = 60000;
+  const p = (at: number, reset: number, usedPercent: number) =>
+    ({ observedAtMs: at*m, resetsAtMs: reset*m, usedPercent, windowMinutes: 300 });
+  const samples = [p(599,600,90), p(601,901,0), p(606,906,0), p(611,911,0), p(616,914,7)];
+  const cycle = quotaCycle(samples,samples[4],616*m,616*m,true);
+  assert.deepEqual(cycle.idle,[{start:600*m,end:614*m}]);
+  assert.equal(cycle.current?.fullAt,614*m);
+  assert.equal(cycle.events.length,1);
+  assert.equal(cycle.events[0].kind,"natural");
+  assert.equal(quotaBars(cycle,605*m,616*m,11).reduce((n,b)=>n+b.idleMs,0),9*m);
+  const range = {start:590*m,end:1500*m};
+  assert.deepEqual(quotaCalendarSlots(cycle,300,616*m,range).map(s=>s.kind),["history","current"]);
+  const waiting = quotaCycle(samples.slice(0,3),samples[3],611*m,650*m,true);
+  assert.equal(waiting.waiting,"idle");
+  assert.equal(waiting.idle[0].end,611*m);
+  assert.equal(waiting.current,undefined);
+  assert.deepEqual(quotaCalendarSlots(waiting,300,650*m,range).map(s=>s.kind),["history"]);
+  assert.equal(quotaCycle(samples,samples[4],616*m,616*m).idle.length,0);
+});
+
+test("单点、固定期限满额与长时间离线不累计空转；确认用卡不丢事件", () => {
+  const m=60000;
+  const p=(at:number,end:number,usedPercent=0)=>({observedAtMs:at*m,resetsAtMs:end*m,usedPercent,windowMinutes:300});
+  const a=p(500,800), b=p(505,800), c=p(900,1200), d=p(906,1206);
+  assert.equal(quotaCycle([],a,500*m,500*m,true).waiting,"pending");
+  assert.deepEqual(quotaCycle([a],b,505*m,505*m,true).idle,[]);
+  assert.deepEqual(quotaCycle([a],c,900*m,900*m,true).idle,[]);
+  const card = quotaCycle([p(890,1000,90),{...c,cardResetAtMs:899*m}],d,906*m,906*m,true);
+  assert.equal(card.events[0].kind,"card");
+  assert.equal(quotaCalendarSlots(card,300,906*m,{start:800*m,end:1100*m})[0].resetAt,899*m);
+  assert.equal(quotaCycle([a],c,900*m,900*m,true).events.length,0);
+  assert.deepEqual(card.idle,[{start:899*m,end:906*m}]);
+});
+
+test("周窗口连续满额才推定空转，活动期内用量持平仍算活动", () => {
+  const m = 60000;
+  const a = {windowMinutes:10080, observedAtMs:5*m, resetsAtMs:10085*m, usedPercent:0};
+  const b = {...a, observedAtMs:35*m, resetsAtMs:10115*m};
+  assert.equal(quotaCycle([a],b,35*m,35*m,true).waiting,"idle");
+  assert.equal(quotaCycle([{...a,usedPercent:22}],{...b,usedPercent:22},35*m,35*m,true).idle.length,0);
 });

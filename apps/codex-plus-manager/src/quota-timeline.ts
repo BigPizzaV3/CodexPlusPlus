@@ -50,6 +50,7 @@ export function quotaTrend(history: QuotaObservation[], minutes: number | null, 
     const previous = segment?.at(-1);
     // 拟合比绘图严格，不跨回充或过大的采样间隔。
     if (!segment || !previous || quotaCycleBreak(previous, point) || point.usedPercent < previous.usedPercent
+        || Math.abs((point.resetsAtMs ?? 0) - (previous.resetsAtMs ?? 0)) > 5 * 60_000
         || point.observedAtMs - previous.observedAtMs > gapLimit) segments.push([point]);
     else segment.push(point);
   }
@@ -102,10 +103,16 @@ export function quotaTrend(history: QuotaObservation[], minutes: number | null, 
 }
 
 /** Keep a current reading visible even before a second persisted sample arrives. */
-export function quotaCycle(history: QuotaObservation[], window: QuotaWindow, updatedAtMs: number, now: number) {
+export function quotaCycle(history: QuotaObservation[], window: QuotaWindow, updatedAtMs: number, now: number, chatgpt = false) {
   const latest = { ...window, observedAtMs: window.observedAtMs ?? updatedAtMs };
-  const cycles = quotaRecordedCycles([...history, latest].filter(point =>
+
+  const saved = history.find(p => p.cardResetAtMs != null && p.windowMinutes === window.windowMinutes && p.observedAtMs === latest.observedAtMs);
+  const raw = quotaRecordedCycles([...history, { ...latest, cardResetAtMs: saved?.cardResetAtMs }].filter(point =>
     point.windowMinutes === window.windowMinutes && point.observedAtMs <= now));
+  const onDemand = chatgpt && (window.windowMinutes === 300 || window.windowMinutes === 10080);
+  const samples = raw.flatMap(group => group.points);
+  const { idle, waiting, active } = onDemand ? quotaActivity(samples) : { idle: [], waiting: undefined, active: samples };
+  const cycles = onDemand ? quotaRecordedCycles(active) : raw;
   const lastCycle = cycles.at(-1);
   const tail = lastCycle?.points.at(-1);
   // 本地历史偶尔比内存快照更新一步且重置时间存在秒级微漂：只要当前快照已被归入最新周期，仍视为当前周期。
@@ -114,11 +121,76 @@ export function quotaCycle(history: QuotaObservation[], window: QuotaWindow, upd
     && (latest.resetsAtMs == null || latest.observedAtMs <= latest.resetsAtMs)
     && Boolean(lastCycle?.points.some(point =>
       point.observedAtMs === latest.observedAtMs && point.resetsAtMs === latest.resetsAtMs));
-  const current = tail && (tail.resetsAtMs === window.resetsAtMs || latestAccepted) ? lastCycle : undefined;
+  const current = !waiting && tail && (tail.resetsAtMs === window.resetsAtMs || latestAccepted) ? lastCycle : undefined;
   const end = current ? (tail?.resetsAtMs ?? window.resetsAtMs ?? now) : (window.resetsAtMs ?? now);
   const points = current?.points ?? [];
   const start = current?.fullAt ?? points[0]?.observedAtMs ?? end - 60_000;
-  return { points, current, cycles, start: Math.min(start, end - 60_000), end };
+  const events = quotaEvents(raw).filter(event =>
+    !onDemand || event.kind === "card" || event.before.usedPercent !== 0 ||
+    event.before.resetsAtMs == null || Math.abs(event.before.resetsAtMs - event.before.observedAtMs
+      - (event.before.windowMinutes ?? 0) * 60_000) > 30_000);
+  return { points, current, cycles, events, idle, waiting, onDemand, latest: samples.at(-1), start: Math.min(start, end - 60_000), end };
+}
+
+export type IdleInterval = { start: number; end: number };
+
+// Unused ChatGPT quotas report a moving deadline about one window from each poll.
+// Only count intervals backed by adjacent samples. Do not bridge offline periods.
+function quotaActivity(samples: QuotaObservation[]) {
+  const idle: IdleInterval[] = [];
+  const active: QuotaObservation[] = [];
+  let waiting: "pending" | "idle" | undefined;
+  const length = (samples[0]?.windowMinutes ?? 0) * 60_000;
+  const maxGap = length === 300 * 60_000 ? 30 * 60_000 : 2 * HOUR;
+  const floating = (p: QuotaObservation) => p.usedPercent === 0 && p.resetsAtMs != null
+    && Math.abs(p.resetsAtMs - p.observedAtMs - length) <= 30_000;
+  for (let i = 0; i < samples.length;) {
+    const first = samples[i];
+    if (!floating(first)) { active.push(first); i++; continue; }
+    let j = i + 1;
+    while (j < samples.length && floating(samples[j]) && !samples[j].cardResetAtMs
+      && samples[j].observedAtMs - samples[j - 1].observedAtMs <= maxGap) j++;
+    const last = samples[j - 1];
+    const next = samples[j];
+    const prev = samples[i - 1];
+    const moved = last.resetsAtMs! - first.resetsAtMs! > 30_000;
+    const activation = next?.resetsAtMs != null && next.usedPercent > 0 && !next.cardResetAtMs
+      && next.observedAtMs - last.observedAtMs <= maxGap ? next.resetsAtMs - length : undefined;
+    const anchored = activation != null && activation >= last.observedAtMs && activation <= next.observedAtMs;
+    const end = anchored ? activation : last.observedAtMs;
+    if (moved || (anchored && end - first.observedAtMs > 30_000)) {
+      const boundary = first.cardResetAtMs ?? (prev && !floating(prev) ? prev.resetsAtMs : undefined);
+      const start = boundary != null && boundary <= first.observedAtMs
+        && first.observedAtMs - boundary <= maxGap ? boundary : first.observedAtMs;
+      idle.push({ start, end });
+      if (!next) waiting = "idle";
+    } else if (!next) {
+      waiting = "pending";
+    } else if (Math.abs((next.resetsAtMs ?? 0) - first.resetsAtMs!) <= 30_000) {
+      active.push(...samples.slice(i, j));
+    }
+    i = j;
+  }
+  return { idle, waiting, active };
+}
+
+export function quotaBars(cycle: ReturnType<typeof quotaCycle>, start: number, end: number, count: number) {
+  const step = (end - start) / count;
+  const bars = Array.from({ length: count }, (_, i) => ({
+    start: start + i * step, end: start + (i + 1) * step,
+    sample: undefined as QuotaObservation | undefined, idleMs: 0,
+  }));
+  const index = (at: number) => Math.max(0, Math.min(count - 1, Math.floor((at - start) / step)));
+  for (const group of cycle.cycles) for (const point of group.points) {
+    if (point.observedAtMs >= start && point.observedAtMs <= end) bars[index(point.observedAtMs)].sample = point;
+  }
+  for (const interval of cycle.idle) {
+    for (let i = index(interval.start); i <= index(interval.end); i++) {
+      const bar = bars[i];
+      bar.idleMs += Math.max(0, Math.min(interval.end, bar.end) - Math.max(interval.start, bar.start));
+    }
+  }
+  return bars;
 }
 
 /** Enlarge the observed part of an active five-hour window, including rolling windows. */
@@ -129,18 +201,63 @@ export function quotaShortWindowBand(cycle: ReturnType<typeof quotaCycle>, minut
   return { start: Math.max(observedStart, cycle.end - minutes * 60_000), end: cycle.end };
 }
 
-function quotaCycleBreak(a: QuotaObservation, b: QuotaObservation): boolean {
-  const refill = a.usedPercent - b.usedPercent > 5;
-  if (a.resetsAtMs == null || b.resetsAtMs == null) return a.resetsAtMs !== b.resetsAtMs || refill;
-  if (b.observedAtMs >= a.resetsAtMs) return true;
-  const drift = b.resetsAtMs - a.resetsAtMs;
-  const slack = 5 * 60_000;
-  if (Math.abs(drift) <= slack) return refill;
-  // 滚动窗口的重置时间随采样时间向前移动，不是每次采样都回满。
-  return drift < 0 || Math.abs(drift - (b.observedAtMs - a.observedAtMs)) > slack;
+function cardBetween(a: QuotaObservation, b: QuotaObservation) {
+  const at = b.cardResetAtMs;
+  return at != null && at > a.observedAtMs && at <= b.observedAtMs ? at : undefined;
 }
 
-export type QuotaRecordedCycle = { points: QuotaObservation[]; fullAt?: number };
+export type QuotaEvent = {
+  kind: "natural" | "card" | "possibleGpt" | "increase" | "rolling" | "expiry";
+  at: number; before: QuotaObservation; after: QuotaObservation;
+};
+
+function quotaEvents(cycles: QuotaRecordedCycle[]) {
+  const events: QuotaEvent[] = [];
+  let before: QuotaObservation | undefined;
+  for (const cycle of cycles) for (const after of cycle.points) {
+    const a = before;
+    before = after;
+    if (!a) continue;
+    const card = cardBetween(a, after);
+    const oldEnd = a.resetsAtMs;
+    const gain = a.usedPercent - after.usedPercent;
+    const newPeriod = after === cycle.points[0];
+    if (card != null) {
+      events.push({ kind: "card", at: card, before: a, after });
+    } else if (oldEnd != null && oldEnd <= after.observedAtMs && oldEnd !== after.resetsAtMs) {
+      const confirmed = after.resetsAtMs != null && after.resetsAtMs > oldEnd && !quotaReadingGap(a, after);
+      events.push({ kind: confirmed ? "natural" : "expiry", at: oldEnd, before: a, after });
+    } else if (gain > 0) {
+      const moving = !newPeriod && oldEnd != null && after.resetsAtMs != null
+        && after.resetsAtMs > oldEnd && Math.abs(after.resetsAtMs - oldEnd - (after.observedAtMs - a.observedAtMs)) <= 60_000;
+      const full = newPeriod && oldEnd != null && oldEnd > after.observedAtMs + 60_000
+        && gain > 5 && after.usedPercent <= 1 && !quotaReadingGap(a, after);
+      events.push({ kind: moving ? "rolling" : full ? "possibleGpt" : "increase",
+        at: after.observedAtMs, before: a, after });
+    }
+  }
+  return events;
+}
+
+function quotaCycleBreak(a: QuotaObservation, b: QuotaObservation): boolean {
+  if (cardBetween(a, b) != null) return true;
+  const refill = a.usedPercent - b.usedPercent > 5;
+  if (a.resetsAtMs != null && b.observedAtMs >= a.resetsAtMs) return true;
+  if (a.resetsAtMs == null || b.resetsAtMs == null) return a.resetsAtMs !== b.resetsAtMs || refill;
+  const drift = b.resetsAtMs - a.resetsAtMs;
+  const elapsed = b.observedAtMs - a.observedAtMs;
+  const slack = Math.min(5 * 60_000, (a.windowMinutes ?? 300) * 6000);
+  // A moving deadline tracking elapsed time is also common on fast refreshes.
+  if (drift > 0 && Math.abs(drift - elapsed) <= Math.min(slack, elapsed / 4)) return false;
+  if (Math.abs(drift) <= slack) return refill;
+  // 滚动窗口的重置时间随采样时间向前移动，不是每次采样都回满。
+  if (drift > 0 && Math.abs(drift - elapsed) <= slack) return false;
+  // A corrected timestamp alone does not establish a new cycle.
+  const start = b.resetsAtMs - (b.windowMinutes ?? 0) * 60_000;
+  return refill || (start > a.observedAtMs && start <= b.observedAtMs);
+}
+
+export type QuotaRecordedCycle = { points: QuotaObservation[]; fullAt?: number; resetAt?: number; cardAt?: number };
 
 export function quotaCalendarRange(now: number, minutes: number | null, page: number) {
   const left = new Date(now);
@@ -169,18 +286,33 @@ export function quotaCalendarRange(now: number, minutes: number | null, page: nu
 export function quotaCalendarSlots(cycle: ReturnType<typeof quotaCycle>, minutes: number | null, now: number, range: { start: number; end: number }) {
   type Slot = { start?: number; resetAt: number; sample?: QuotaObservation; kind: "current" | "history" | "projected" };
   const slots: Slot[] = [];
+  let idleIndex = 0;
   for (const [index, group] of cycle.cycles.entries()) {
     const sample = group.points.at(-1);
     if (sample?.resetsAtMs == null) continue;
     const kind = group === cycle.current ? (sample.resetsAtMs > now ? "current" : "history") : "history";
     // 提前重置时，旧周期按下一周期重新观测到的边界收尾。
     const next = cycle.cycles[index + 1];
-    const resetAt = next ? Math.min(sample.resetsAtMs, next.fullAt ?? next.points[0].observedAtMs) : sample.resetsAtMs;
-    slots.push({ start: group.fullAt, resetAt, sample, kind });
+    while (idleIndex < cycle.idle.length && cycle.idle[idleIndex].start < sample.observedAtMs) idleIndex++;
+    const resetAt = Math.min(sample.resetsAtMs, next?.fullAt ?? next?.points[0].observedAtMs ?? Infinity,
+      cycle.idle[idleIndex]?.start ?? Infinity);
+    // A drifting reset cannot prove the full start. Still show the interval actually observed.
+    const start = group.fullAt ?? (minutes !== null ? group.points[0].observedAtMs : undefined);
+    if (start != null && start >= resetAt) continue;
+    // Partial refills interrupt forecasting, but do not restart an unchanged calendar window.
+    const prior = slots.at(-1);
+    if (prior?.sample?.resetsAtMs != null && group.cardAt == null
+      && group.points[0].usedPercent > 1 && prior.sample.usedPercent > group.points[0].usedPercent
+      && prior.sample.resetsAtMs > group.points[0].observedAtMs
+      && Math.abs(prior.sample.resetsAtMs - sample.resetsAtMs) <= 30_000) {
+      Object.assign(prior, { resetAt, sample, kind });
+    } else {
+      slots.push({ start, resetAt, sample, kind });
+    }
   }
   const current = slots.at(-1);
   const length = (minutes ?? 0) * 60_000;
-  if (current?.kind === "current" && current.start !== undefined && length > 0) {
+  if (!cycle.onDemand && current?.kind === "current" && current.start !== undefined && length > 0) {
     if (length >= (range.end - range.start) / 96) {
       const first = Math.max(current.resetAt, current.resetAt + Math.floor((range.start - current.resetAt) / length) * length);
       for (let start = first; start < range.end; start += length) {
@@ -228,6 +360,21 @@ export function quotaTimeScale(start: number, end: number, focus?: { start: numb
   };
 }
 
+export function quotaHistoryRange(cycle: ReturnType<typeof quotaCycle>, days: number, now: number) {
+  if (days === 0) return cycle.current ? [cycle.current] : [];
+  if (days === -1) return cycle.cycles.slice(-4);
+  if (days === -2) return cycle.cycles;
+  const cutoff = now - days * 24 * HOUR;
+  return cycle.cycles.flatMap(group => {
+    const points = group.points.filter(p => p.observedAtMs >= cutoff);
+    return points.length ? [{ ...group, points, fullAt: (group.fullAt ?? 0) >= cutoff ? group.fullAt : undefined }] : [];
+  });
+}
+
+export function quotaReadingGap(a: QuotaObservation, b: QuotaObservation) {
+  return b.observedAtMs - a.observedAtMs > Math.max(3, Math.min(36, windowHours(a.windowMinutes) / 4)) * HOUR;
+}
+
 export function quotaCursorReading(cycles: QuotaRecordedCycle[], at: number, forecast?: { endAt: number; endLeft: number }) {
   for (const { points, fullAt } of cycles) {
     const first = points[0];
@@ -237,6 +384,8 @@ export function quotaCursorReading(cycles: QuotaRecordedCycle[], at: number, for
       return { kind: "start" as const, at: fullAt, left: 100 };
     }
     if (first.observedAtMs <= at && at <= last.observedAtMs) {
+      const after = points.findIndex(p => p.observedAtMs >= at);
+      if (after > 0 && points[after].observedAtMs !== at && quotaReadingGap(points[after - 1], points[after])) return;
       const nearest = points.reduce((a, b) => Math.abs(at - a.observedAtMs) <= Math.abs(at - b.observedAtMs) ? a : b);
       return { kind: "sample" as const, at: nearest.observedAtMs, left: 100 - nearest.usedPercent };
     }
@@ -266,13 +415,19 @@ function quotaRecordedCycles(history: QuotaObservation[]): QuotaRecordedCycle[] 
     const first = points[0];
     const previous = groups[index - 1]?.at(-1);
     const length = (first.windowMinutes ?? 0) * 60_000;
-    const start = first.resetsAtMs != null ? first.resetsAtMs - length : NaN;
+    // Allow second-scale server clock jitter without turning a rolling deadline into a fixed one.
+    const end = points.at(-1)!.resetsAtMs;
+    const start = end != null ? Math.min(end - length, first.observedAtMs) : NaN;
     const fullAt = length > 0 && start > 0 && start <= first.observedAtMs
-      && points.every(point => point.resetsAtMs === first.resetsAtMs)
+      && end != null && end - length <= first.observedAtMs + 30_000
+      && points.every(point => point.resetsAtMs != null && Math.abs(point.resetsAtMs - end) <= 30_000)
       && (!previous || (start > previous.observedAtMs && (previous.resetsAtMs == null
         || previous.resetsAtMs > first.observedAtMs || start >= previous.resetsAtMs)))
       ? start : undefined;
-    return { points, fullAt };
+    const cardAt = previous && cardBetween(previous, first);
+    const resetAt = previous?.resetsAtMs != null && previous.resetsAtMs <= first.observedAtMs
+      ? previous.resetsAtMs : undefined;
+    return { points, fullAt: cardAt ?? fullAt, resetAt: cardAt == null ? resetAt : undefined, cardAt };
   });
 }
 

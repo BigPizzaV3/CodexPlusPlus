@@ -1,0 +1,22 @@
+:root .shell .gw-quota-history { min-width:0; font-size:12px; color:hsl(var(--muted-foreground)); font-variant-numeric:tabular-nums; container-type:inline-size; }
+.qh-head, .qh-axis, .qh-key { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.qh-head strong { font-size:27px; line-height:1.4; font-weight:550; color:hsl(var(--foreground)); }
+.qh-plot { display:flex; position:relative; height:clamp(120px,20cqw,180px); margin:47px 43px 0 0; }
+.qh-grid { position:absolute; width:100%; border-top:1px solid hsl(var(--border)); pointer-events:none; }
+.qh-grid span { position:absolute; left:calc(100% + 8px); transform:translateY(-50%); }
+.qh-cell { position:relative; flex:1; display:flex; align-items:flex-end; cursor:crosshair; }
+.qh-cell i { display:block; width:85%; margin:auto auto 0; min-height:2px; border-radius:3px 3px 0 0; background:#359cff; }
+.qh-cell[data-hover] { background:hsl(var(--muted-foreground)/.12); }
+.qh-cell[data-hover] i { background:#1474d4; }
+.qh-reset { position:absolute; inset-block:-10px 0; border-left:1px dashed hsl(var(--muted-foreground)/.8); pointer-events:none; }
+.qh-reset span { position:absolute; top:-22px; transform:translateX(-50%); white-space:nowrap; }
+.qh-axis { margin:8px 43px 15px 0; }
+.qh-key { flex-wrap:wrap; justify-content:flex-start; gap:6px 18px; }
+.qh-key span { display:flex; align-items:center; gap:5px; }
+.qh-key i { width:13px; height:11px; border:1px solid hsl(var(--border)); border-radius:2px; }
+.qh-key span:first-child i { background:#359cff; border:0; }
+:root .shell .gw-quota-calendar-key i.gw-idle-pattern { border-color:hsl(var(--border)); }
+:root .shell .gw-quota-calendar-key i.gw-idle-pattern, :root .shell .gw-idle-pattern, :root .shell .gw-quota-idle { background:repeating-linear-gradient(135deg,transparent 0 6px,hsl(var(--muted-foreground)/.24) 6px 7px); }
+.qh-plot > .gw-idle-pattern { position:absolute; inset-block:0; pointer-events:none; }
+:root .shell .gw-quota-idle { position:absolute; inset-block-start:11px; height:28px; font-size:10px; text-align:center; line-height:28px; overflow:hidden; white-space:nowrap; color:hsl(var(--muted-foreground)); }
+@container (max-width:500px) { .qh-reset span { font-size:10px; } .qh-axis span:nth-child(2) { display:none; } .qh-cell i { border-radius:1px; } }
