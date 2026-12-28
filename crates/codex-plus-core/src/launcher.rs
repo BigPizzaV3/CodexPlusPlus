@@ -2312,6 +2312,11 @@ impl LaunchHooks for DefaultLaunchHooks {
             let mut bridge_health_failures = 0u8;
             let mut bridge_reinject_backoff = BridgeReinjectBackoff::default();
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+            // Codex can replace the first page while restoring the workspace.
+            // Probe only the bridge between regular watchdog ticks during startup.
+            let mut startup_probe = tokio::time::interval(std::time::Duration::from_secs(1));
+            startup_probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let started = tokio::time::Instant::now();
             loop {
                 tokio::select! {
                     biased;
@@ -2341,6 +2346,17 @@ impl LaunchHooks for DefaultLaunchHooks {
                             ),
                         );
                         record_pet_overlay_sync_result(debug_port, helper_port, pet_result);
+                        startup_probe.reset();
+                    }
+                    _ = startup_probe.tick(), if started.elapsed().as_secs() < 15 => {
+                        check_and_reinject_bridge_inner(
+                            debug_port,
+                            helper_port,
+                            false,
+                            bridge_reinjector.clone(),
+                            &mut bridge_health_failures,
+                            &mut bridge_reinject_backoff,
+                        ).await;
                     }
                 }
             }
