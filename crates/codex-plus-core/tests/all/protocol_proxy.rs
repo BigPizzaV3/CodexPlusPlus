@@ -5734,6 +5734,9 @@ async fn upstream_connect_failures_are_retried_before_reporting_502() {
 
 #[tokio::test]
 async fn concurrent_primary_failures_only_advance_failover_once() {
+    if run_rotation_test_in_child("concurrent_primary_failures_only_advance_failover_once") {
+        return;
+    }
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
     let _lock = settings_path_test_lock();
     let primary = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -5773,18 +5776,26 @@ async fn concurrent_primary_failures_only_advance_failover_once() {
     }).await.unwrap();
 }
 
+// 普通请求会清空进程级轮询选择器，避免并行用例重置跨请求的游标。
+fn run_rotation_test_in_child(name: &str) -> bool {
+    const CHILD: &str = "CODEX_PLUS_TEST_ROTATION_CHILD";
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(format!("protocol_proxy::{name}"))
+        .env(CHILD, name)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+    true
+}
+
 #[tokio::test]
 async fn conversation_rotation_prefers_the_client_session_to_changing_response_ids() {
-    // 普通请求会清空进程级轮询选择器，隔离四轮请求，避免并行用例重置游标。
-    const CHILD: &str = "CODEX_PLUS_TEST_STICKY_SESSION_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "protocol_proxy::conversation_rotation_prefers_the_client_session_to_changing_response_ids"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+    if run_rotation_test_in_child("conversation_rotation_prefers_the_client_session_to_changing_response_ids") {
         return;
     }
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
