@@ -19,6 +19,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
 use super::store::{AgentBinding, GatewayProvider, GatewaySettings, GatewayStore, GroupScope, token_matches};
@@ -32,6 +33,8 @@ const MAX_DEVICES: usize = 32;
 const MAX_CONNECTIONS: usize = 64;
 /// 请求头要在这么长时间内到齐，否则断开。
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// 拒绝请求后最多再读这么久，内容直接丢弃。
+const REJECT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -360,7 +363,11 @@ async fn serve(mut stream: TcpStream, remote: SocketAddr) -> anyhow::Result<()> 
     };
     let body = json!({ "error": { "message": message, "type": "gateway_error" } }).to_string();
     crate::launcher::write_http_response(&mut stream, status, "application/json; charset=utf-8", body.as_bytes())
-        .await
+        .await?;
+    // 请求还没读走，直接关闭会变成连接重置，对方收不到上面的说明。先结束写入，再限时读掉剩下的。
+    stream.shutdown().await?;
+    let _ = tokio::time::timeout(REJECT_DRAIN_TIMEOUT, tokio::io::copy(&mut stream, &mut tokio::io::sink())).await;
+    Ok(())
 }
 
 /// 只看不取：请求头留在缓冲里，核对过密钥再交给正常流程读，没有密钥的连接不占正文内存。
@@ -547,6 +554,24 @@ mod tests {
         assert_eq!(get("/gw/lan-share/v1/models", "wrong").await.unwrap().status(), 401);
         assert_eq!(get("/gw/codex/v1/models", &token).await.unwrap().status(), 403);
         assert_eq!(get("/settings", &token).await.unwrap().status(), 403);
+        // 被拒的请求带着没读的正文时，也要收到完整的 401，而不是连接被重置。
+        let rejected = tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", port))?;
+            stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+            let body = vec![b'x'; 100_000];
+            write!(stream, "POST /gw/lan-share/v1/responses HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer wrong\r\nContent-Length: {}\r\n\r\n", body.len())?;
+            stream.write_all(&body)?;
+            std::thread::sleep(Duration::from_millis(200));
+            stream.shutdown(std::net::Shutdown::Write)?;
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply)?;
+            Ok::<_, std::io::Error>(reply)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(rejected.starts_with("HTTP/1.1 401") && rejected.contains("设备密钥无效"), "{rejected}");
         let models = get("/gw/lan-share/v1/models", &token).await.unwrap().text().await.unwrap();
         assert!(models.contains("demo") && !models.contains("secret-model"), "{models}");
         let reply = client
