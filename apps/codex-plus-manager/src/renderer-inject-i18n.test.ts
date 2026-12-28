@@ -186,6 +186,59 @@ describe("renderer-inject i18n", () => {
     assert.ok(h.codexPlusInjectEnPatterns.length > 200, "模式表应涵盖动态模板与后端消息模式");
   });
 
+  it("任务面板的关联会话、草稿冲突和提示文案能翻成英文", async () => {
+    const h = await createI18nHarness("en-US");
+    // 都是 47-task-board-page.js 运行时实际拼出来的文本。
+    const samples = [
+      "关联已有会话",
+      "关联已有会话 · T-12  Fix login",
+      "模糊搜索名称、首条消息或路径，空格分词",
+      "会话翻页",
+      "正在查找会话…",
+      "共 37 条 · 第 2 / 4 页",
+      "共 0 条",
+      "已关联",
+      "点击重试",
+      "关联",
+      "已选 3 个会话",
+      "本地未归档会话 · 可多选",
+      "等待新会话发送",
+      "取消等待",
+      "新对话的输入框里会填好任务内容，你确认后发送。对话开始跑，任务进「进行中」；全部正常跑完后进「待验收」。",
+      "解除",
+      "解除关联：Fix login",
+      "处理草稿",
+      "复制文件路径",
+      "2 个任务文件超过 1 MiB，请在编辑器中缩短后刷新。",
+      "已复制文件路径",
+      "任务保存失败，已保留草稿",
+      "T-12 的标题已在其他窗口修改",
+      "T-12 的正文已在其他窗口修改",
+      "输入框中保留了你的草稿。可以复制草稿后取消，或选择要保留的版本。",
+      "使用文件内容",
+      "保存我的修改",
+      "未能打开关联会话，请从当前窗口的侧栏搜索该会话后重试。",
+      "新聊天中已有其他草稿，未覆盖。请先保存或清空后重试。",
+      "未能确认新聊天的工作目录，请先选择项目再重试：D:/work/web",
+      "未能确认新聊天草稿，任务状态未改动。请展开侧栏后重试。",
+      "请先处理未保存的任务修改",
+      "创建任务草稿失败",
+      "3 分钟前",
+      "2 小时前",
+      "5 天前",
+    ];
+    const untranslated = samples
+      .map((text) => [text, h.codexPlusT(text)])
+      .filter(([, out]) => /[\u4e00-\u9fff]/.test(out))
+      .map(([text, out]) => `${text} => ${out}`);
+    assert.deepEqual(untranslated, [], `发现未翻译文案：\n${untranslated.join("\n")}`);
+    assert.equal(h.codexPlusT("共 37 条 · 第 2 / 4 页"), "37 results · Page 2 / 4");
+    assert.equal(
+      h.codexPlusT("未能确认新聊天的工作目录，请先选择项目再重试：D:/work/web"),
+      "Could not verify the working directory for the new chat. Choose a project and try again: D:/work/web",
+    );
+  });
+
   it("DOM 子树翻译跳过 code/pre/textarea，并在切回中文时无损还原", async () => {
     const h = await createI18nHarness("en-US");
     const heading = makeText("供应商");
