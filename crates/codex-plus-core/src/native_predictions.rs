@@ -39,6 +39,7 @@ mod tests {
         let mut settings = BackendSettings::default();
         assert!(!settings.codex_app_native_predictions);
         assert!(!settings.codex_app_prediction_manual);
+        assert!(!settings.codex_app_prediction_cache);
         assert!(!native_modules_requested(&settings));
         settings.codex_app_native_predictions = true;
         assert!(native_modules_requested(&settings));

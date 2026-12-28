@@ -189,6 +189,20 @@
       "descriptionTw": "預設關閉。在新版輸入框的加號旁新增預測按鈕，可在舊對話中產生或重新整理建議。每次請求可能消耗供應商額度。重新整理失敗時保留原建議。"
     },
     {
+      "key": "codexAppPredictionCache",
+      "parent": "native-predictions",
+      "group": "input",
+      "control": "bool",
+      "title": "在本机保留未采纳的预测",
+      "description": "默认关闭。新版输入框按供应商和对话在本机加密保留一条建议，总共最多 200 条，无固定过期时间。采纳或新回合后失效，恢复不消耗额度。关闭后停止读写，已有记录保留。",
+      "surfaces": [
+        "codex"
+      ],
+      "titleEn": "Keep unused predictions on this device",
+      "descriptionEn": "Off by default. The new composer encrypts one unused suggestion per provider and conversation locally, up to 200 in total, without a fixed expiry. Acceptance or a new turn invalidates it. Restoring uses no quota. Disabling leaves existing records on this device.",
+      "descriptionTw": "預設關閉。新版輸入框依供應商和對話在本機加密保留一則建議，總共最多 200 則，無固定到期時間。採納或新回合後失效，還原不消耗額度。關閉後停止讀寫，已有記錄保留。"
+    },
+    {
       "key": "codexAppThirdPartyReasoningCollapse",
       "builtin": "reasoning-collapse",
       "group": "appearance",

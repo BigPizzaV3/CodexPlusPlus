@@ -169,25 +169,38 @@
     let active = null;
     let disposed = false;
     let profile, channel;
-    let manual = false, listening = false;
+    let manual = false, keep = false, listening = false;
+    let cache;
 
     const profileKey = options => JSON.stringify([options?.source, api.state.settings?.nativePredictionsProvider]);
 
     function configure() {
       const options = host.options?.();
-      const nextManual = options?.manual === true;
       const nextProfile = profileKey(options);
-      if (profile === nextProfile && manual === nextManual) return;
+      const nextManual = options?.manual === true;
+      const nextKeep = options?.cache === true && !!options.source;
+      if (profile === nextProfile && manual === nextManual && keep === nextKeep) return;
       detach();
       manual = nextManual;
-      if (manual && !listening) {
+      keep = nextKeep;
+      cache = keep ? root.__codexPlusCreatePredictionCache?.(root, nextProfile,
+        () => api.diagnostic("cache_memory_only")) : null;
+      if ((manual || keep) && !listening) {
         listening = true;
         ctx.listen(root, "keydown", onKey, true);
+        ctx.listen(root, "storage", event => {
+          if (!cache || !active || (event.key !== null && cache.changed(event.key) !== active.id)) return;
+          if (event.key !== null && event.newValue !== undefined && event.newValue !== cache.snapshot(active.id)) return;
+          // 另一窗口清理上一轮时，本窗口可能已在生成下一轮。
+          if (event.newValue === null && !active.revision && (active.pending || active.busy)) return;
+          clear(active);
+          scan();
+        });
       }
       profile = nextProfile;
       channel?.close();
       channel = null;
-      if (manual && root.BroadcastChannel) {
+      if ((manual || keep) && root.BroadcastChannel) {
         try {
           channel = new root.BroadcastChannel("cpp:predictions:" + profile);
           channel.onmessage = ({ data }) => {
@@ -208,6 +221,8 @@
       a.button?.remove();
       a.button = a.shown = a.hiddenResult = null;
       a.hidden = a.busy = a.failed = false;
+      a.checked = a.restoring = false;
+      a.revision = null;
       a.pending = null;
       const unmount = a.unmount;
       a.plugin = a.unmount = null;
@@ -233,7 +248,8 @@
       if (active !== a || !enabled() || !native.enabled(a.scope) || !editorAvailable(a) || !a.controller.view.editable) return false;
       // 设置可能先于下一次扫描或切换通知更新。发请求和显示结果都须确认仍属当前档案。
       const options = host.options?.();
-      if (profileKey(options) !== profile || manual !== (options?.manual === true)) return false;
+      if (profileKey(options) !== profile || manual !== (options?.manual === true) ||
+          keep !== (options?.cache === true && !!options.source)) return false;
       const here = current();
       const target = native.target(a.scope);
       return here?.editor === a.editor && here.id === a.id && target?.hostId === "local"
@@ -265,7 +281,7 @@
       }
       if (!a.button?.isConnected) {
         a.button = button(anchor, () => {
-          if (!manual || a.last !== turn || !valid(a, turn.id) || a.busy || a.pending) return;
+          if (!manual || a.last !== turn || !valid(a, turn.id) || a.busy || a.pending || a.restoring) return;
           if (a.hidden) {
             a.hidden = false;
             paint(a, a.hiddenResult);
@@ -274,10 +290,44 @@
           } else request(a, turn.id, true);
         });
       }
-      render(a.button, a.busy, !!a.shown, !!a.pending, a.hidden, a.failed);
+      render(a.button, a.busy, !!a.shown, !!a.pending || a.restoring, a.hidden, a.failed);
+    }
+
+    async function restore(a, turn, revision) {
+      const storage = cache;
+      const abort = a.abort = new AbortController();
+      const live = () => !abort.signal.aborted && storage === cache && valid(a, turn) && storage.snapshot(a.id) === revision;
+      a.restoring = true;
+      controls(a);
+      try {
+        const text = await storage.read(a.id, turn, revision);
+        if (!text || !live()) return;
+        // 命中后只读取本机元数据，校验失败也不自动补发预测。
+        a.pending = null;
+        const client = await root.__codexPlusResolveLocalHostClient?.();
+        if (!client || !live()) return;
+        const target = { hostId: "local", threadId: a.id, latestTurnId: turn };
+        const result = await api.sampleLocal(client, target, abort.signal, live, client, { restore: text });
+        if (result && live()) {
+          a.revision = revision;
+          paint(a, result);
+          api.diagnostic("cache_restored");
+        }
+      } catch {
+        api.diagnostic("cache_read_failed");
+      } finally {
+        if (active === a && a.abort === abort) {
+          a.restoring = false;
+          if (!valid(a, turn)) a.checked = false;
+          controls(a);
+          if (a.pending && !a.shown) scan();
+        }
+      }
     }
 
     async function predict(a, turn, refresh, abort) {
+      const storage = cache;
+      const revision = a.revision = storage?.snapshot(a.id);
       const live = () => !abort.signal.aborted && valid(a, turn);
       try {
         const client = await root.__codexPlusResolveLocalHostClient?.();
@@ -294,6 +344,10 @@
         }
         if (a.hidden) a.hiddenResult = result;
         else paint(a, result);
+        if (storage && await storage.write(a.id, turn, result.text, revision, live)) {
+          a.revision = storage.snapshot(a.id);
+          api.diagnostic("cache_saved");
+        }
       } catch {
         if (!abort.signal.aborted) {
           if (!refresh) clear(a);
@@ -317,7 +371,7 @@
         return predict(a, turn, refresh, abort);
       };
       try {
-        if (manual && root.navigator?.locks?.request) {
+        if ((manual || keep) && root.navigator?.locks?.request) {
           await root.navigator.locks.request("cpp:prediction:" + a.id + ":" + turn, { ifAvailable: true },
             lock => lock ? run() : api.diagnostic("prediction_busy"));
         } else await run();
@@ -336,6 +390,7 @@
       if (a !== active || !last?.id) return;
       const prior = a.last;
       if (prior?.id === last.id && prior.status === last.status) return;
+      if (cache && prior?.status === "completed" && prior.id !== last.id) cache.dropTurn(a.id, prior.id);
       a.last = last;
       clear(a);
       if (last.status !== "completed" || last.automationKind != null || !prior || !editorAvailable(a)) return;
@@ -390,7 +445,13 @@
           a.anchor = here.anchor;
         }
         controls(a);
-        if (a.shown || a.hidden) return;
+        if (cache && !a.checked && !a.busy && !a.shown && !a.hidden &&
+            a.last?.status === "completed" && !a.last.automationKind && valid(a, a.last.id)) {
+          a.checked = true;
+          const revision = cache.snapshot(a.id);
+          if (revision) void restore(a, a.last.id, revision);
+        }
+        if (a.restoring || a.shown || a.hidden) return;
         const turn = a.pending;
         if (!turn) return;
         // 只等原生目标就绪，已有草稿、正在组字或官方插件接管时放弃本轮。
@@ -429,14 +490,26 @@
           event.keyCode === 229 || !a.editor.contains(event.target) || !valid(a, a.last.id) ||
           a.editor.getAttribute?.("aria-expanded") === "true" ||
           document.querySelector?.('[role="dialog"][aria-modal="true"],[role="listbox"],[role="menu"]')) return;
-      if (!manual || event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopPropagation();
-      a.hidden = true;
-      a.hiddenResult = a.shown;
-      a.shown = null;
-      native.show(a.controller, null, "local");
-      controls(a);
+      if (manual && event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        a.hidden = true;
+        a.hiddenResult = a.shown;
+        a.shown = null;
+        native.show(a.controller, null, "local");
+        controls(a);
+        return;
+      }
+      if (cache && ["Tab", "ArrowRight", "Enter"].includes(event.key)) {
+        // 捕获阶段之后可能先执行微任务。等原生插件确实把这条建议写成草稿，再作废缓存。
+        const shown = a.shown, storage = cache, revision = a.revision;
+        ctx.setTimeout(() => {
+          if (cache !== storage || !event.defaultPrevented || a.controller.view.isDestroyed ||
+              a.controller.view.state.doc.textContent !== shown.text) return;
+          storage.drop(a.id, a.shown === shown ? a.revision : revision);
+          if (active === a && a.shown === shown) clear(a);
+        }, 0);
+      }
     }
     ctx.onScan(scan);
     ctx.on("ready", scan);

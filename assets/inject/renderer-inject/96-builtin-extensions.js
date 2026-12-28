@@ -76,6 +76,7 @@
             const s = codexPlusBackendSettings;
             return {
               manual: s.codexAppPredictionManual === true,
+              cache: s.codexAppPredictionCache === true,
               source: s.modelCatalogSourceIdentity,
             };
           },

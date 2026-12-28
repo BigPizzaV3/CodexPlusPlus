@@ -2698,6 +2698,8 @@ export const EN_PLAIN: Record<string, string> = {
   "原生输入预测（实验）": "Native composer predictions (experimental)",
   "手动生成或刷新预测": "Generate or refresh predictions manually",
   "默认关闭。在新版输入框的加号旁添加预测按钮，可在旧对话中生成或刷新建议。每次请求可能消耗供应商额度。刷新失败时保留原建议。": "Off by default. Add a prediction button next to the plus in the new composer, including in older conversations. Each request may use provider quota. A failed refresh keeps the previous suggestion.",
+  "在本机保留未采纳的预测": "Keep unused predictions on this device",
+  "默认关闭。新版输入框按供应商和对话在本机加密保留一条建议，总共最多 200 条，无固定过期时间。采纳或新回合后失效，恢复不消耗额度。关闭后停止读写，已有记录保留。": "Off by default. The new composer encrypts one unused suggestion per provider and conversation locally, up to 200 in total, without a fixed expiry. Acceptance or a new turn invalidates it. Restoring uses no quota. Disabling leaves existing records on this device.",
   "实验功能，默认关闭。开启客户端的建议显示偏好后，按 Tab 可将灰字填入可编辑草稿。仅适用于使用 API Key / 自定义供应商的本机对话。混合登录需为当前会话使用的自定义 Responses 供应商配置独立认证。每次自动预测会消耗一次该供应商的请求额度。重新启动 Codex 后生效。": "Experimental, off by default. Enable suggestions in Codex and press Tab to accept a prediction as an editable draft. Supports local conversations with an API key or a custom provider. With ChatGPT sign-in, the conversation must use a custom Responses provider with separate credentials. Each prediction consumes one request from that provider’s quota. Restart Codex to apply.",
   "第三方模型回答完自动折叠过程": "Collapse third-party model work after the answer",
   "拿不到远程开关时补开「替我审批」": "Restore \"Approve for me\" when remote flags are unavailable",
