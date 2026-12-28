@@ -1555,15 +1555,14 @@ function ProviderCatalog({
     });
   }
   // 私有接口订阅（Cursor、Kiro、Zed 等）单独一节标成实验：冒用官方客户端身份，随时可能失效，不再新增。
-  const experimentalSubscriptions: CatalogItem[] = directOnly ? [] : (payload?.subscriptions ?? [])
-    .map((item) => ({ kind: `sub:${item.id}` as AccountKind, name: item.name }))
-    .map((item) => ({
-      key: `login:${item.kind}`,
-      name: item.name,
-      sub: t("实验订阅"),
-      added: loggedIn(item.kind),
-      onClick: () => onLogin(item.kind),
-    }));
+  // Antigravity 经官方命令行工具 agy 使用，和官方订阅放在一起。
+  const subscriptionItem = (item: SubscriptionView, sub: string): CatalogItem => {
+    const kind: AccountKind = `sub:${item.id}`;
+    return { key: `login:${kind}`, name: item.name, sub, added: loggedIn(kind), onClick: () => onLogin(kind) };
+  };
+  const privateSubscriptions = directOnly ? [] : payload?.subscriptions ?? [];
+  subscriptions.push(...privateSubscriptions.filter((item) => item.id === "antigravity").map((item) => subscriptionItem(item, t("官方 agy 命令行"))));
+  const experimentalSubscriptions = privateSubscriptions.filter((item) => item.id !== "antigravity").map((item) => subscriptionItem(item, t("实验订阅")));
   const allSections: Array<{ key: string; tabLabel: string; title: string; hint: string; items: CatalogItem[] }> = [
     { key: "sponsor", tabLabel: t("赞助商"), title: t("赞助商"), hint: t("支持 Codex++ 的服务商"), items: presetItems("sponsor") },
     { key: "subscription", tabLabel: t("订阅登录"), title: t("订阅"), hint: t("登录即可，无需密钥；与 Codex 自己的登录互不影响"), items: subscriptions },

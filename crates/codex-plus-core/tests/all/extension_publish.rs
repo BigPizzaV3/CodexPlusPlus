@@ -424,6 +424,7 @@ fn publishes_end_to_end_against_a_local_remote() {
     let archive = fs::File::open(root.join("extension_publish/word-count-v1.0.0.zip")).unwrap();
     let mut zip = zip::ZipArchive::new(archive).unwrap();
     let packaged: Value = serde_json::from_reader(zip.by_name("codexpp.json").unwrap()).unwrap();
+    drop(zip); // Windows 上续发前释放待替换的 ZIP 文件句柄。
     assert_eq!(packaged["version"], "1.0.0");
     assert_eq!(packaged, serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap());
     assert!(show("v1.0.0:README.md").starts_with("# 字数统计"));

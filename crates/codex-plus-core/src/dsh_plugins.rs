@@ -2315,7 +2315,7 @@ impl DshPlugins {
             return metadata.is_none();
         }
         let Some((_, manifest)) = metadata else { return false };
-        let bridge = self.root.join("host/bridge.mjs");
+        let bridge = self.root.join("host").join("bridge.mjs");
         let Some(write) = companion_write(record, &self.registry_path(), &bridge) else { return false };
         manifest.get("hooks") == write.hooks.as_ref()
             && manifest.get("gateway") == write.gateway.as_ref()

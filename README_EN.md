@@ -86,7 +86,7 @@ Friendly link: <a href="https://linux.do">LINUX DO</a>
 | Codex multi-launch | Start an isolated Codex instance per provider identity, each with its own config, sessions, and user data directory; restart or stop each one individually |
 | Sub-agent collaboration | Delegate in natural language from a Codex chat to Codex CLI, DeepSeek Harness (dsh), Claude Code, or Google Antigravity (`agy`) and receive results in the same chat; tasks for a busy agent run concurrently up to a limit, then queue |
 | Codex enhancements | Built-in extensions switched on Codex's own **Codex++** settings page: plugin marketplace and model whitelist handling, session actions, paste fix, dictation with a global hotkey, native composer predictions, conversation width and scroll restore, native Fast unlock, Goals, next-step suggestions, skins, and image overlays |
-| Usage status line | Output throughput, cache hit rate, and context usage below the composer, read from local Codex session records |
+| Usage status line | Output throughput, cache hit rate, and context usage below the composer, read from local Codex session records. Provided by community extensions and installed separately |
 | Tray panel and WeChat | A tray quick panel to switch models and check usage and recent requests; QR login connects personal WeChat to local Codex sessions |
 | Maintenance | MCP and Skills per agent (Skills can be exported to another machine), Codex plugins without a ChatGPT login, user scripts, cache cleanup (Codex, Claude, Codex++), app detection, launch at login, settings export / import, logs, diagnostics, and Release updates downloaded in the background |
 
@@ -165,6 +165,8 @@ Every UI enhancement is independently configurable. Turning off the **Enable bui
 </table>
 
 **Usage status line**
+
+Provided by community extensions, not bundled with Codex++. Search for `usage-statusline` in the Community tab of the extensions page.
 
 <p align="center">
   <img src="docs/images/usage-statusline.png" alt="Usage status line below the composer: output throughput, cache hit rate, and context usage" width="100%">

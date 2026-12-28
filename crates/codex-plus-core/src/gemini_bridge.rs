@@ -12,8 +12,9 @@
 //!   无签名历史自动补 Google 官方文档指定的 `skip_thought_signature_validator`。
 //! - `functionResponse` 单独成 user turn（不与普通用户文本混在同一个 turn），且首尾不以
 //!   model turn 开始/结束，避免 Gemini / Vertex 400 拒绝。
-//! - Gemini 3+ 发送 `thinkingLevel`（支持 xhigh 仅限 Gemini 4+），Gemini 2.5 等发送
-//!   `thinkingBudget`。
+//! - Gemini 3+ 与 Gemini Helium 使用 `thinkingLevel`；GenerateContent 的档位值大写。
+//!   Helium / Neon / Hydrogen 支持 `xhigh`，Helium 另外支持 `minimal`；Carbon / Argon
+//!   只支持到 `high`。Gemini 2.5 等发送 `thinkingBudget`。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{LazyLock, Mutex};
@@ -195,8 +196,61 @@ fn summary_disabled(summary: Option<&str>) -> bool {
     })
 }
 
+fn is_gemini_helium(model: &str) -> bool {
+    let slug = model.to_ascii_lowercase();
+    let slug = slug.rsplit('/').next().unwrap_or(&slug);
+    matches!(slug, "gemini-helium" | "gemini-helium-cyber-permissive")
+}
+
+fn gemini_supports_xhigh(model: &str) -> bool {
+    let slug = model.to_ascii_lowercase();
+    let slug = slug.rsplit('/').next().unwrap_or(&slug);
+    matches!(
+        slug,
+        "gemini-helium"
+            | "gemini-helium-cyber-permissive"
+            | "gemini-4-neon"
+            | "gemini-4-neon-cyber-permissive"
+            | "gemini-4-hydrogen"
+    )
+}
+
+/// 返回 Gemini 4 / Helium 单次 GenerateContent 请求的输出上限。
+/// Long decode 需要 Google SDK continuation 或自行处理 continuation token，本桥尚未实现。
+fn gemini_single_request_output_limit(model: &str, is_stream: bool) -> Option<u64> {
+    let slug = model.to_ascii_lowercase();
+    let slug = slug.rsplit('/').next().unwrap_or(&slug);
+    let is_carbon_or_argon = matches!(
+        slug,
+        "gemini-4-carbon"
+            | "gemini-4-carbon-cyber-permissive"
+            | "gemini-4-argon"
+            | "gemini-4-argon-cyber-permissive"
+    );
+    let is_supported_model = is_gemini_helium(slug)
+        || matches!(
+            slug,
+            "gemini-4-neon"
+                | "gemini-4-neon-cyber-permissive"
+                | "gemini-4-hydrogen"
+                | "gemini-4-carbon"
+                | "gemini-4-carbon-cyber-permissive"
+                | "gemini-4-argon"
+                | "gemini-4-argon-cyber-permissive"
+        );
+    if !is_supported_model {
+        return None;
+    }
+    Some(if !is_stream && is_carbon_or_argon {
+        32_768
+    } else {
+        65_536
+    })
+}
+
 /// 判断 Gemini 请求体里的 `thinkingConfig`：
-/// - Gemini 3+ 使用 `thinkingLevel`；Gemini 4+ 支持 `xhigh`，Gemini 3 最高到 `high`，3 Pro 无 `medium` 升为 `high`；
+/// - Gemini 3+ 与 Gemini Helium 使用 `thinkingLevel`；Helium / Neon / Hydrogen 支持 `xhigh`，
+///   Helium 也支持 `minimal`，Carbon / Argon 最高到 `high`；
 /// - Gemini 2.5 等使用 `thinkingBudget`；
 /// - 当 `reasoning.effort` 为 `none`/`off`/`disabled` 或 `reasoning.summary` 显式关闭时，`includeThoughts` 置为 `false`。
 fn build_thinking_config(model: &str, effort: Option<&str>, summary: Option<&str>) -> Option<Value> {
@@ -204,12 +258,22 @@ fn build_thinking_config(model: &str, effort: Option<&str>, summary: Option<&str
     let lower_effort = effort.to_ascii_lowercase();
     let lower_model = model.to_ascii_lowercase();
     let generation = gemini_generation(&lower_model);
+    let is_helium = is_gemini_helium(&lower_model);
+    let supports_xhigh = gemini_supports_xhigh(&lower_model);
     let effort_disabled = matches!(lower_effort.as_str(), "none" | "off" | "disabled");
     let include_thoughts = !effort_disabled && !summary_disabled(summary);
 
-    if generation >= 3 || lower_model.contains("gemini-pro-agent") {
+    if generation >= 3 || is_helium || lower_model.contains("gemini-pro-agent") {
         let level = match lower_effort.as_str() {
-            "none" | "off" | "disabled" | "minimal" => {
+            "none" | "off" | "disabled" => {
+                if lower_model.contains("flash") {
+                    "minimal"
+                } else {
+                    "low"
+                }
+            }
+            "minimal" if is_helium => "minimal",
+            "minimal" => {
                 if lower_model.contains("flash") {
                     "minimal"
                 } else {
@@ -218,18 +282,18 @@ fn build_thinking_config(model: &str, effort: Option<&str>, summary: Option<&str
             }
             "low" => "low",
             "medium" => {
-                if lower_model.contains("flash") || generation >= 4 {
+                if lower_model.contains("flash") || generation >= 4 || is_helium {
                     "medium"
                 } else {
                     "high"
                 }
             }
-            "xhigh" | "max" | "ultra" | "persistent" if generation >= 4 => "xhigh",
+            "xhigh" | "max" | "ultra" | "persistent" if supports_xhigh => "xhigh",
             _ => "high",
         };
         return Some(json!({
             "includeThoughts": include_thoughts,
-            "thinkingLevel": level,
+            "thinkingLevel": level.to_ascii_uppercase(),
         }));
     }
 
@@ -554,7 +618,15 @@ fn sanitize_gemini_schema(value: &Value) -> Value {
 }
 
 /// 将 Codex Responses API 请求体转换为 Google Gemini `generateContent` 请求体。
-pub fn responses_to_gemini_request(mut request_json: Value) -> anyhow::Result<Value> {
+pub fn responses_to_gemini_request(request_json: Value) -> anyhow::Result<Value> {
+    responses_to_gemini_request_with_streaming(request_json, true)
+}
+
+/// Responses 转 Gemini 请求体，同时按调用路径是否流式应用 Google 的同步输出上限。
+pub fn responses_to_gemini_request_with_streaming(
+    mut request_json: Value,
+    is_stream: bool,
+) -> anyhow::Result<Value> {
     crate::protocol_proxy::validate_converted_attachments(
         &request_json,
         crate::settings::RelayProtocol::Gemini,
@@ -565,6 +637,7 @@ pub fn responses_to_gemini_request(mut request_json: Value) -> anyhow::Result<Va
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let generation = gemini_generation(&model);
 
     let mut system_parts = Vec::new();
     if let Some(instructions) = request_json
@@ -976,13 +1049,18 @@ pub fn responses_to_gemini_request(mut request_json: Value) -> anyhow::Result<Va
         .and_then(Value::as_u64)
         .filter(|&value| value > 0)
     {
+        let max_tokens = gemini_single_request_output_limit(&model, is_stream)
+            .map_or(max_tokens, |limit| max_tokens.min(limit));
         gen_config.insert("maxOutputTokens".to_string(), json!(max_tokens));
     }
-    if let Some(temp) = request_json.get("temperature").and_then(Value::as_f64) {
-        gen_config.insert("temperature".to_string(), json!(temp));
-    }
-    if let Some(top_p) = request_json.get("top_p").and_then(Value::as_f64) {
-        gen_config.insert("topP".to_string(), json!(top_p));
+    // Gemini 4 / Helium 固定采样参数；Google 会忽略 temperature / topP。
+    if generation < 4 && !is_gemini_helium(&model) {
+        if let Some(temp) = request_json.get("temperature").and_then(Value::as_f64) {
+            gen_config.insert("temperature".to_string(), json!(temp));
+        }
+        if let Some(top_p) = request_json.get("top_p").and_then(Value::as_f64) {
+            gen_config.insert("topP".to_string(), json!(top_p));
+        }
     }
     if let Some(format) = request_json.pointer("/text/format") {
         let format_type = format.get("type").and_then(Value::as_str).unwrap_or("");
@@ -1610,7 +1688,7 @@ mod tests {
         let out = responses_to_gemini_request(req).unwrap();
         assert_eq!(out["systemInstruction"]["parts"][0]["text"], "Be concise.");
         // Gemini 3 Pro 没有 medium，提升为 high。
-        assert_eq!(out["generationConfig"]["thinkingConfig"]["thinkingLevel"], "high");
+        assert_eq!(out["generationConfig"]["thinkingConfig"]["thinkingLevel"], "HIGH");
         assert_eq!(out["generationConfig"]["thinkingConfig"]["includeThoughts"], true);
         assert_eq!(out["generationConfig"]["maxOutputTokens"], 1024);
         // x-vendor 已清理。
@@ -1843,14 +1921,14 @@ mod tests {
     fn gemini_thinking_config_maps_persistent_and_ultra_to_highest_tier() {
         for effort in ["persistent", "ultra"] {
             let gen4 = responses_to_gemini_request(json!({
-                "model": "gemini-4-pro",
+                "model": "gemini-4-hydrogen",
                 "reasoning": { "effort": effort },
                 "input": "hi",
             }))
             .unwrap();
             assert_eq!(
                 gen4["generationConfig"]["thinkingConfig"]["thinkingLevel"],
-                "xhigh",
+                "XHIGH",
                 "Gemini 4 {effort}"
             );
             let gen25 = responses_to_gemini_request(json!({
@@ -1864,6 +1942,124 @@ mod tests {
                 16384,
                 "Gemini 2.5 {effort}"
             );
+        }
+    }
+
+    #[test]
+    fn gemini4_thinking_levels_match_each_model_and_use_generate_content_enum_values() {
+        for model in [
+            "gemini-helium",
+            "gemini-helium-cyber-permissive",
+            "gemini-4-neon",
+            "gemini-4-neon-cyber-permissive",
+            "gemini-4-hydrogen",
+        ] {
+            for effort in ["low", "medium", "high", "xhigh"] {
+                let request = responses_to_gemini_request(json!({
+                    "model": model,
+                    "reasoning": { "effort": effort },
+                    "input": "hi",
+                }))
+                .unwrap();
+                assert_eq!(
+                    request["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+                    effort.to_ascii_uppercase(),
+                    "{model} / {effort}"
+                );
+            }
+        }
+
+        for model in [
+            "gemini-4-carbon",
+            "gemini-4-carbon-cyber-permissive",
+            "gemini-4-argon",
+            "gemini-4-argon-cyber-permissive",
+        ] {
+            for effort in ["low", "medium", "high"] {
+                let request = responses_to_gemini_request(json!({
+                    "model": model,
+                    "reasoning": { "effort": effort },
+                    "input": "hi",
+                }))
+                .unwrap();
+                assert_eq!(
+                    request["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+                    effort.to_ascii_uppercase(),
+                    "{model} / {effort}"
+                );
+            }
+            let request = responses_to_gemini_request(json!({
+                "model": model,
+                "reasoning": { "effort": "xhigh" },
+                "input": "hi",
+            }))
+            .unwrap();
+            assert_eq!(
+                request["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+                "HIGH",
+                "{model} 不应发送官方不支持的 xhigh"
+            );
+        }
+
+        for model in ["gemini-helium", "gemini-helium-cyber-permissive"] {
+            let request = responses_to_gemini_request(json!({
+                "model": model,
+                "reasoning": { "effort": "minimal" },
+                "input": "hi",
+            }))
+            .unwrap();
+            assert_eq!(
+                request["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+                "MINIMAL",
+                "{model} 支持 MINIMAL"
+            );
+        }
+    }
+
+    #[test]
+    fn current_gemini_models_ignore_sampling_and_respect_single_request_output_caps() {
+        for model in [
+            "gemini-helium",
+            "gemini-helium-cyber-permissive",
+            "gemini-4-neon",
+            "gemini-4-neon-cyber-permissive",
+            "gemini-4-hydrogen",
+            "gemini-4-carbon",
+            "gemini-4-carbon-cyber-permissive",
+            "gemini-4-argon",
+            "gemini-4-argon-cyber-permissive",
+        ] {
+            let non_stream_limit = if model.contains("carbon") || model.contains("argon") {
+                32_768
+            } else {
+                65_536
+            };
+            for (is_stream, expected_limit) in [(false, non_stream_limit), (true, 65_536)] {
+                let request = responses_to_gemini_request_with_streaming(
+                    json!({
+                        "model": model,
+                        "temperature": 0.4,
+                        "top_p": 0.8,
+                        "max_output_tokens": 1_048_576,
+                        "input": "hi",
+                    }),
+                    is_stream,
+                )
+                .unwrap();
+                assert_eq!(
+                    request["generationConfig"]["maxOutputTokens"],
+                    expected_limit,
+                    "{model} / stream={is_stream}"
+                );
+                assert!(
+                    request["generationConfig"].get("temperature").is_none(),
+                    "{model} must omit ignored temperature"
+                );
+                assert!(
+                    request["generationConfig"].get("topP").is_none(),
+                    "{model} must omit ignored topP"
+                );
+            }
         }
     }
 
@@ -2007,7 +2203,7 @@ mod tests {
         let out_none = responses_to_gemini_request(req_none).unwrap();
         assert_eq!(
             out_none["generationConfig"]["thinkingConfig"],
-            json!({ "includeThoughts": false, "thinkingLevel": "minimal" })
+            json!({ "includeThoughts": false, "thinkingLevel": "MINIMAL" })
         );
 
         let req_summary_none = json!({
@@ -2018,7 +2214,7 @@ mod tests {
         let out_summary_none = responses_to_gemini_request(req_summary_none).unwrap();
         assert_eq!(
             out_summary_none["generationConfig"]["thinkingConfig"],
-            json!({ "includeThoughts": false, "thinkingLevel": "medium" })
+            json!({ "includeThoughts": false, "thinkingLevel": "MEDIUM" })
         );
     }
 

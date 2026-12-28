@@ -355,6 +355,58 @@ test("local current deletion uses native navigation and refresh without a page r
   assert.equal(f.reloads(), 0);
 });
 
+test("a chat Codex still has loaded is deleted by Codex after an explicit irreversible confirmation", async () => {
+  // #4012：后端拿不到写锁时什么都没删。即使开了「不再确认」，没有备份的删除也要确认。
+  for (const accept of [true, false]) {
+    const f = deleteFixture();
+    f.settings.sessionDeleteSkipConfirm = true;
+    const confirms: any[] = [], native: any[] = [];
+    f.context.confirmDelete = (...args: any[]) => { confirms.push(args); return Promise.resolve(accept); };
+    f.context.deleteLoadedLocalSession = (ref: any) => {
+      native.push(ref);
+      return Promise.resolve({ status: "server_deleted", session_id: ref.session_id, message: "已由 Codex 永久删除，无法撤销", undo_token: null });
+    };
+    await f.begin();
+    await f.finish({ status: "writer_busy", session_id: uuid, message: "busy" });
+    assert.equal(confirms.length, 1);
+    assert.equal(confirms[0][3], true, "确认框要说明由 Codex 永久删除");
+    assert.equal(native.length, accept ? 1 : 0);
+    assert.equal(f.rows[0].removed, accept);
+    assert.deepEqual(f.toasts, accept ? ["已由 Codex 永久删除，无法撤销"] : []);
+  }
+});
+
+test("other local delete failures never fall back to the irreversible Codex deletion", async () => {
+  const f = deleteFixture();
+  f.context.deleteLoadedLocalSession = () => { throw new Error("must not run"); };
+  await f.begin();
+  await f.finish({ status: "failed", session_id: uuid, message: "forked history still references it" });
+  assert.equal(f.rows[0].removed, false);
+  assert.deepEqual(f.toasts, ["forked history still references it"]);
+});
+
+test("deleteLoadedLocalSession sends the bare thread id only to the local Codex client", async () => {
+  const run = async (ref: any, send: ((method: string, params: any) => any) | null) => {
+    const calls: any[] = [];
+    const client = send && { sendRequest: async (method: string, params: any) => { calls.push({ method, params }); return send(method, params); } };
+    const context = vm.createContext({ discoverNativeHostClient: async () => client, nativeHostClient: () => null });
+    vm.runInContext(`${singleFunction(refs, "normalizedCodexThreadUuid")}\n${singleFunction(refs, "deleteLoadedLocalSession")}`, context);
+    return { result: await context.deleteLoadedLocalSession(ref), calls: JSON.parse(JSON.stringify(calls)) };
+  };
+  const local = { session_id: `local:${uuid}`, host_id: "local" };
+  const ok = await run(local, () => ({}));
+  assert.equal(ok.result.status, "server_deleted");
+  assert.equal(ok.result.undo_token, null);
+  assert.deepEqual(ok.calls, [{ method: "thread/delete", params: { threadId: uuid } }]);
+  const refused = await run(local, () => { throw new Error("forked history still references it"); });
+  assert.equal(refused.result.status, "failed");
+  assert.match(refused.result.message, /forked history still references it/);
+  assert.equal((await run(local, null)).result.status, "failed");
+  const remote = await run({ session_id: uuid, host_id: "ssh:fixture" }, () => ({}));
+  assert.equal(remote.result.status, "failed");
+  assert.equal(remote.calls.length, 0);
+});
+
 test("local deletion hides React-rebuilt rows of the deleted thread until undo", async () => {
   // #2614：进设置页再返回时 React 会按内存列表重建侧栏，被删行需按 id 持续隐藏。
   const f = deleteFixture(); await f.begin(); await f.finish();

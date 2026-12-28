@@ -322,6 +322,8 @@ env_key = "TEST_ONLY"
     fn projection_contains_only_feature_flags_and_provider_id() {
         let mut settings = BackendSettings::default();
         assert!(!settings.codex_app_native_predictions);
+        assert!(!settings.codex_app_prediction_manual);
+        assert!(!settings.codex_app_prediction_cache);
         assert!(!settings.codex_app_prediction_compact);
         assert!(!native_modules_requested(&settings));
         settings.codex_app_native_predictions = true;

@@ -91,6 +91,7 @@ function runtime() {
       return true;
     },
     (method: string, params: any, result: any, hostId: string) => {
+      calls.push({ method: "noted", requestMethod: method, params, result, hostId });
       notedContexts.push({ method, params, result, hostId });
     },
     async (hostId: string) => {
@@ -210,6 +211,24 @@ describe("runtime context through host RPC", () => {
     assert.equal(created[1], frame[1][3][1]);
     assert.equal(env.calls[0].requestMethod, "thread/start");
     assert.equal(env.calls.some((call) => call.method === "refresh"), false);
+  });
+
+  it("binds the composer selection only to the corresponding successful local start", async () => {
+    const env = runtime();
+    env.subscribe("local");
+    env.port.postMessage(startFrame());
+    env.port.postMessage(["pull", 52]);
+    await env.settle();
+    const reply = (id: number) => env.port.dispatchEvent(new env.window.MessageEvent("message",
+      { data: ["resolve", id, { conversationId: "created-" + id }] }));
+    reply(51);
+    reply(52);
+    reply(52);
+    const noted = env.calls.filter(c => c.method === "noted");
+    assert.equal(noted.length, 1);
+    assert.equal(noted[0].result.thread.id, "created-52");
+    assert.equal(noted[0].params.config.model_context_window, 262144);
+    assert.equal(noted[0].hostId, "local");
   });
 
   it("leaves remote, unknown and same-receiver other-port starts untouched", () => {

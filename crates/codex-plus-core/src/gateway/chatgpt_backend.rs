@@ -133,7 +133,7 @@ pub fn adapt_request_for_transport(body: &mut Value, codex_prompt: Option<&str>,
                 "instructions".to_string(),
                 Value::String(prompt.to_string()),
             );
-        } else if own.trim().is_empty() {
+        } else if own.trim().is_empty() && !carries_base_instructions(&input, prompt) {
             object.insert(
                 "instructions".to_string(),
                 Value::String(prompt.to_string()),
@@ -184,6 +184,26 @@ pub fn adapt_request_for_transport(body: &mut Value, codex_prompt: Option<&str>,
         }
         object.insert("include".to_string(), Value::Array(include));
     }
+}
+
+/// 新版 Codex 不再填 `instructions`，把模型指令作为开头的一条 developer 消息放进 input。
+/// 这时再补一份官方指令就重复了：每个请求多花几千 token，还不算进缓存命中（#3989）。
+/// 认 Codex 给这条消息标的类型；标记被清掉时看第一行是不是官方指令的。
+fn carries_base_instructions(input: &[Value], prompt: &str) -> bool {
+    input
+        .iter()
+        .take_while(|item| item.get("role").and_then(Value::as_str) != Some("user"))
+        .filter(|item| item.get("role").and_then(Value::as_str) == Some("developer"))
+        .any(|item| {
+            item.pointer("/internal_chat_message_metadata_passthrough/content_item_kinds")
+                .and_then(Value::as_array)
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind == "model.base_instructions"))
+                || item
+                    .pointer("/content/0/text")
+                    .or_else(|| item.get("content"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| first_line(text) == first_line(prompt))
+        })
 }
 
 /// 调用 id 超过 64 个字符时换成它的 sha256。
@@ -919,6 +939,35 @@ mod tests {
                 .unwrap()
                 .contains("data")
         );
+    }
+
+    /// #3989：新版 Codex 把模型指令放在 input 开头，不能再往 `instructions` 补一份。
+    #[test]
+    fn base_instructions_in_the_input_are_not_duplicated() {
+        let official = "You are Codex.\nOfficial {{ personality }}.";
+        let request = |lead: Value| {
+            let mut body = json!({ "model": "m", "input": [
+                { "type": "additional_tools", "role": "developer", "tools": [] },
+                lead,
+                { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "hi" }] },
+            ] });
+            adapt_request(&mut body, Some(official));
+            body
+        };
+        let developer = |text: &str| {
+            json!({ "type": "message", "role": "developer", "content": [{ "type": "input_text", "text": text }] })
+        };
+        // 模板填好变量后正文不同，第一行一样。
+        let body = request(developer("You are Codex.\nOfficial, friendly."));
+        assert!(body.get("instructions").is_none(), "{body}");
+        assert_eq!(body["input"].as_array().unwrap().len(), 3);
+        // 用户换过的指令：靠 Codex 标的类型认。
+        let mut custom = developer("My own rules.");
+        custom["internal_chat_message_metadata_passthrough"] =
+            json!({ "content_item_kinds": ["model.base_instructions"] });
+        assert!(request(custom).get("instructions").is_none());
+        // 别的 developer 消息不算，照旧补官方指令。
+        assert_eq!(request(developer("Sandbox rules."))["instructions"], official);
     }
 
     #[test]
