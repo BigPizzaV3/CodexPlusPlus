@@ -14,6 +14,21 @@ const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 const SECRET_KEY = /key|token|secret|password/i
 const clone = (value) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)))
 
+// Windows 上别的进程正好打开着目标（读状态、列锁目录、杀毒扫描）时，改名和删除会短暂被拒。
+// 这些操作都在同步临界区里，只能原地等一下再试。其他系统上同样的错误码是真的没权限，直接抛出。
+const BUSY_CODES = ['EPERM', 'EACCES', 'EBUSY']
+export function retryBusy(run, { platform = process.platform, timeout = 2000 } = {}) {
+  const deadline = Date.now() + timeout
+  for (;;) {
+    try {
+      return run()
+    } catch (error) {
+      if (platform !== 'win32' || !BUSY_CODES.includes(error.code) || Date.now() >= deadline) throw error
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10)
+    }
+  }
+}
+
 // MCP、常驻桥接和定时器是不同进程。先准备带唯一持有者标记的非空目录，再原子改名抢锁。
 // 只清理已退出进程的那一枚标记；并发回收者不能删掉后来者的非空目录。
 function reclaimStateLock(lock) {
@@ -33,7 +48,8 @@ function reclaimStateLock(lock) {
     }
     if (entries.length <= 1) rmdirSync(lock)
   } catch (error) {
-    if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error
+    // 占用类错误留给抢锁循环重试，超时后由它抛出。
+    if (!['ENOENT', 'ENOTEMPTY', 'EEXIST', ...BUSY_CODES].includes(error.code)) throw error
   }
 }
 
@@ -51,7 +67,7 @@ export async function withStateLock(file, update) {
         renameSync(pending, lock)
         break
       } catch (error) {
-        if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES'].includes(error.code) || Date.now() >= deadline) throw error
+        if (!['EEXIST', 'ENOTEMPTY', ...BUSY_CODES].includes(error.code) || Date.now() >= deadline) throw error
         reclaimStateLock(lock)
         await delay(10)
       }
@@ -59,11 +75,11 @@ export async function withStateLock(file, update) {
     try {
       return update()
     } finally {
-      renameSync(lock, pending)
+      retryBusy(() => renameSync(lock, pending))
     }
   } finally {
-    rmdirSync(join(pending, owner))
-    rmdirSync(pending)
+    retryBusy(() => rmdirSync(join(pending, owner)))
+    retryBusy(() => rmdirSync(pending))
   }
 }
 
@@ -73,7 +89,7 @@ export function writeState(file, value) {
   try {
     writeFileSync(temp, JSON.stringify(value), { flag: 'wx', mode: 0o600 })
     written = true
-    renameSync(temp, file)
+    retryBusy(() => renameSync(temp, file))
   } catch (error) {
     if (written || error.code !== 'EEXIST') {
       try { unlinkSync(temp) } catch {}
