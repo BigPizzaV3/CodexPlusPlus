@@ -396,7 +396,7 @@ export function ProvidersView({
       notify={notify}
       onEdit={(focus) => setForm({ mode: "edit", entry, focus })}
       loggingIn={Boolean(entry.account) && loginPending === entry.account}
-      onRelogin={() => void login(entry.account as AccountKind)}
+      onRelogin={() => void login(entry.account as AccountKind, undefined, entry.id, true)}
       onToggleExpand={() => setExpanded(expanded === entry.id ? null : entry.id)}
       payload={payload}
       run={run}
@@ -566,7 +566,7 @@ export function useAccountLogin(payload: GatewayPayload | null, run: Run, notify
   const [deviceCode, setDeviceCode] = useState<DeviceCode | null>(null);
   // 私有接口订阅：先选登录方式（或粘贴凭据），确认后才开始。
   // `providerId`：在一家里点「添加账号」，登录的账号加进这一家。
-  const [choosing, setChoosing] = useState<{ item: SubscriptionView; skip?: GatewayAgentId[]; providerId?: string } | null>(null);
+  const [choosing, setChoosing] = useState<{ item: SubscriptionView; skip?: GatewayAgentId[]; providerId?: string; relogin?: boolean } | null>(null);
   // 当前这次登录的序号：取消或开始新的登录后，旧登录的收尾不再改界面。
   const attempt = useRef(0);
   // 私有接口订阅的 `login()` 要等选登录方式 → 登录这一整段结束才返回：调用方（添加供应商）
@@ -586,7 +586,7 @@ export function useAccountLogin(payload: GatewayPayload | null, run: Run, notify
     void invoke("cancel_gateway_login").catch(() => undefined);
   };
   /** 私有接口订阅的登录：开始 → （验证码弹窗 / 浏览器）→ 等完成后加进池里。 */
-  const loginSubscription = async (item: SubscriptionView, method: SubscriptionLoginMethod, input: string, skip?: GatewayAgentId[], providerId?: string) => {
+  const loginSubscription = async (item: SubscriptionView, method: SubscriptionLoginMethod, input: string, skip?: GatewayAgentId[], providerId?: string, relogin?: boolean) => {
     const kind: AccountKind = `sub:${item.id}`;
     const id = ++attempt.current;
     const current = () => attempt.current === id;
@@ -620,7 +620,7 @@ export function useAccountLogin(payload: GatewayPayload | null, run: Run, notify
       } else if (start.openUrl) {
         void notify(title, start.message || t("已在浏览器打开登录页，登录完成后回到这里。5 分钟内有效。"), "info");
       }
-      await run(`login:${kind}`, "finish_gateway_subscription_login", { kind: item.id, start, skipAgents: skip, providerId }, title, false, { background: true });
+      await run(`login:${kind}`, "finish_gateway_subscription_login", { kind: item.id, start, skipAgents: skip, providerId, relogin }, title, false, { background: true });
     } finally {
       if (current()) {
         setPending(null);
@@ -631,7 +631,7 @@ export function useAccountLogin(payload: GatewayPayload | null, run: Run, notify
   };
   /** 登录订阅账号：ChatGPT / ChatGPT API / SuperGrok 走浏览器登录；Copilot 先显示验证码，再等你在 GitHub 上授权。
    * `skip` 是新添加时取消勾选的 Agent；重新登录已有账号时不传。`providerId` 给了时登录的账号加进这一家。 */
-  const login = async (kind: AccountKind, skip?: GatewayAgentId[], providerId?: string) => {
+  const login = async (kind: AccountKind, skip?: GatewayAgentId[], providerId?: string, relogin?: boolean) => {
     const subscription = subscriptionOf(payload, kind);
     if (kind.startsWith("sub:")) {
       if (!subscription) {
@@ -641,7 +641,7 @@ export function useAccountLogin(payload: GatewayPayload | null, run: Run, notify
       settleChooser();
       return new Promise<void>((resolve) => {
         chooserDone.current = resolve;
-        setChoosing({ item: subscription, skip, providerId });
+        setChoosing({ item: subscription, skip, providerId, relogin });
       });
     }
     const id = ++attempt.current;
@@ -666,11 +666,11 @@ export function useAccountLogin(payload: GatewayPayload | null, run: Run, notify
         // 拿验证码期间已经取消了。
         if (!current()) return;
         setDeviceCode(code);
-        await run("login:copilot", "finish_gateway_copilot_login", { code, skipAgents: skip, providerId }, title, false, { background: true });
+        await run("login:copilot", "finish_gateway_copilot_login", { code, skipAgents: skip, providerId, relogin }, title, false, { background: true });
         return;
       }
       void notify(title, t("已在浏览器打开登录页，登录完成后回到这里。5 分钟内有效。"), "info");
-      await run(`login:${kind}`, BROWSER_LOGIN_COMMANDS[kind], skip || providerId ? { skipAgents: skip, providerId } : undefined, title, false, { background: true });
+      await run(`login:${kind}`, BROWSER_LOGIN_COMMANDS[kind], skip || providerId ? { skipAgents: skip, providerId, relogin } : undefined, title, false, { background: true });
     } finally {
       if (current()) {
         setPending(null);
@@ -686,7 +686,7 @@ export function useAccountLogin(payload: GatewayPayload | null, run: Run, notify
         setChoosing(null);
         settleChooser();
       }}
-      onStart={(method, input) => void loginSubscription(choosing.item, method, input, choosing.skip, choosing.providerId)}
+      onStart={(method, input) => void loginSubscription(choosing.item, method, input, choosing.skip, choosing.providerId, choosing.relogin)}
     />
   ) : deviceCode ? (
     <DeviceCodeDialog code={deviceCode} notify={notify} onCancel={cancel} />
@@ -1315,7 +1315,8 @@ function PoolRow({
                     {t("复制导入链接")}
                   </button>
                 ) : null}
-                {entry.account ? (
+                {/* 引用直连供应商的账号由那边管理，在这里登录会被拒绝。 */}
+                {entry.account && !linked && entry.source !== "native:external" ? (
                   <button className="gw-text-button" disabled={busy !== null || loggingIn} onClick={onRelogin} type="button">
                     {loggingIn ? t("登录中…") : t("重新登录")}
                     <ChevronRight className="h-3.5 w-3.5" />

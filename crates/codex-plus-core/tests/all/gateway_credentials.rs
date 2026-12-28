@@ -315,6 +315,48 @@ fn credential_refs_find_and_update_the_right_account() {
 }
 
 #[test]
+fn chatgpt_card_relogin_preserves_other_accounts_and_rejects_wrong_workspace() {
+    use base64::Engine;
+    let primary = "one@example.test";
+    let other = "two@example.test";
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"sub":"person"}"#);
+    let mut original = chatgpt_relay("selected", &[primary, other]);
+    let mut auth: serde_json::Value = serde_json::from_str(&original.auth_contents).unwrap();
+    auth["tokens"]["id_token"] = json!(format!("test.{claims}.test"));
+    original.auth_contents = auth.to_string();
+    let (_dir, store) = store_with(vec![GatewayProvider::new(
+        original, "login:chatgpt",
+    )]);
+    let mut login = chatgpt_relay("ignored", &[primary]);
+    let refreshed = auth.to_string().replace("tok-", "refreshed-");
+    login.auth_contents = refreshed.clone();
+    credentials::relogin(&store, "selected", &login).unwrap();
+    login.auth_contents = login.auth_contents.replace("acct-", "different-workspace-");
+    assert!(credentials::relogin(&store, "selected", &login).is_err());
+    let gateway = store.load().unwrap();
+    let relay = &gateway.provider("selected").unwrap().relay;
+    assert_eq!(relay.auth_contents, refreshed);
+    assert_eq!(relay.accounts[0].auth_contents, chatgpt_auth(other));
+}
+
+#[test]
+fn card_relogin_only_updates_the_selected_primary() {
+    let (_dir, store) = store_with(vec![
+        GatewayProvider::new(copilot_relay("one", &["alice"]), "login:copilot"),
+        GatewayProvider::new(copilot_relay("two", &["alice"]), "login:copilot"),
+    ]);
+    let mut login = copilot_relay("ignored", &["alice"]);
+    login.auth_contents = login.auth_contents.replace("cp-alice", "cp-new");
+    credentials::relogin(&store, "two", &login).unwrap();
+    assert!(credentials::relogin(&store, "two", &copilot_relay("wrong", &["bob"])).is_err());
+    assert!(credentials::relogin(&store, "missing", &login).is_err());
+    let gateway = store.load().unwrap();
+    assert_eq!(gateway.provider("one").unwrap().relay.auth_contents, copilot_auth("alice"));
+    assert_eq!(gateway.provider("two").unwrap().relay.auth_contents, login.auth_contents);
+    assert!(gateway.provider("two").unwrap().relay.accounts.is_empty());
+}
+
+#[test]
 fn adding_an_account_joins_the_provider_and_relogin_only_updates() {
     let (_dir, store) = store_with(vec![
         GatewayProvider::new(copilot_relay("cred-add", &["alice"]), "login:copilot"),

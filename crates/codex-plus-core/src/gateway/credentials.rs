@@ -88,6 +88,33 @@ pub fn same_login(kind: &str, left: &str, right: &str) -> bool {
     login_identity(kind, left).is_some_and(|left| Some(left) == login_identity(kind, right))
 }
 
+/// 卡片上的重新登录只更新当前主账号，不能意外新增或改到另一家。
+pub fn relogin(store: &GatewayStore, provider_id: &str, login: &RelayProfile) -> anyhow::Result<String> {
+    let Some(kind) = login_kind(login) else { bail!("没有拿到订阅账号") };
+    let (_, name) = store.update(|gateway| {
+        let Some(provider) = gateway.providers.iter_mut().find(|p| p.relay.id == provider_id)
+            else { bail!("重新登录的供应商已移除") };
+        let matches = if kind == "chatgpt" {
+            crate::gateway::accounts::refreshes_chatgpt_login(provider, &login.auth_contents)
+        } else {
+            same_login(&kind, &provider.relay.auth_contents, &login.auth_contents)
+        };
+        if !matches || provider.linked_codex_relay.is_some()
+            || login_kind(&provider.relay).as_deref() != Some(kind.as_str()) {
+            bail!("登录身份与当前订阅不匹配，请使用原账号和工作区重新登录");
+        }
+        provider.relay.auth_contents.clone_from(&login.auth_contents);
+        Ok(provider.relay.name.clone())
+    })?;
+    key_pool::forget_key(provider_id, if kind == "chatgpt" {
+        key_pool::OFFICIAL_KEY_ID
+    } else {
+        key_pool::PRIMARY_KEY_ID
+    });
+    crate::gateway::quota::forget_credential(provider_id);
+    Ok(format!("已更新「{name}」的登录。"))
+}
+
 /// 把一次登录得到的账号加进 `provider_id` 这一家。
 ///
 /// 账号种类要和这家一样（ChatGPT 账号只能加进 ChatGPT 那家）。同一个人已经在这家里（第一个账号或其余账号）时

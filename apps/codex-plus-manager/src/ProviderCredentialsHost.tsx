@@ -2,7 +2,7 @@
  * 「账号与分配」弹窗和账号登录（浏览器 / 验证码 / 选登录方式）。按需加载：登录相关的代码在本地服务那个大模块里。
  * 打开过一次就一直挂着，关掉弹窗后进行中的登录提示条照样在。
  */
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { appConfirm } from "./app-dialog";
 import { t, tf } from "./i18n";
 import { maskAccountName, type CredentialView, type GatewayPayload } from "./gateway-model";
@@ -15,6 +15,8 @@ export function ProviderCredentialsHost({
   run,
   notify,
   openId,
+  reloginId,
+  onReloginDone,
   onClose,
 }: {
   payload: GatewayPayload | null;
@@ -22,9 +24,20 @@ export function ProviderCredentialsHost({
   notify: Notify;
   /** 打开的是哪一家；null 时只留着登录提示。 */
   openId: string | null;
+  reloginId?: string | null;
+  onReloginDone?: () => void;
   onClose: () => void;
 }) {
   const { login, pending, dialog: loginDialog } = useAccountLogin(payload, run, notify);
+  const started = useRef<string | null>(null);
+  useEffect(() => {
+    if (!reloginId) { started.current = null; return; }
+    if (started.current === reloginId) return;
+    const provider = payload?.pool.find(item => item.id === reloginId);
+    if (!provider?.account) { onReloginDone?.(); return; }
+    started.current = reloginId;
+    void login(provider.account as AccountKind, undefined, reloginId, true).finally(onReloginDone);
+  }, [reloginId, payload, login, onReloginDone]);
   const [saving, setSaving] = useState(false);
   // 登录、移除后列表会变：每次从最新的数据里取这一家。
   const entry = openId ? payload?.pool.find((item) => item.id === openId) ?? null : null;

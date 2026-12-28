@@ -4766,6 +4766,7 @@ mod login_tests {
 pub async fn login_gateway_chatgpt(
     skip_agents: Option<Vec<String>>,
     provider_id: Option<String>,
+    relogin: Option<bool>,
 ) -> CommandResult<Option<GatewayPayload>> {
     let before = GatewayStore::default().load().unwrap_or_default();
     use codex_plus_core::gateway::accounts;
@@ -4773,6 +4774,11 @@ pub async fn login_gateway_chatgpt(
     let outcome = cancellable_login(async move {
         let account = accounts::chatgpt_login(open_in_browser).await?;
         let store = GatewayStore::default();
+        if relogin == Some(true) {
+            return codex_plus_core::gateway::credentials::relogin(
+                &store, provider_id.as_deref().unwrap_or_default(), &accounts::chatgpt_relay(&account, &[]),
+            );
+        }
         // 在一家里点「添加账号」：账号加进这一家，不新建。
         if let Some(provider_id) = provider_id.filter(|id| !id.trim().is_empty()) {
             let relay = accounts::chatgpt_relay(&account, &[]);
@@ -4931,8 +4937,14 @@ fn add_account_provider(
     identity_field: &str,
     skip_agents: Option<&[String]>,
     provider_id: Option<&str>,
+    relogin: Option<bool>,
 ) -> anyhow::Result<String> {
     use codex_plus_core::gateway::accounts::ACCOUNT_KIND_FIELD;
+    if relogin == Some(true) {
+        return codex_plus_core::gateway::credentials::relogin(
+            &GatewayStore::default(), provider_id.unwrap_or_default(), &relay,
+        );
+    }
     // 在一家里点「添加账号」：账号加进这一家，不新建。
     if let Some(provider_id) = provider_id.filter(|id| !id.trim().is_empty()) {
         return codex_plus_core::gateway::credentials::add_account(
@@ -5010,6 +5022,7 @@ pub async fn start_gateway_copilot_login()
 /// Copilot 登录第二步：等用户在 GitHub 上授权，换 Copilot token，加进网关池。
 #[tauri::command]
 pub async fn finish_gateway_copilot_login(
+    relogin: Option<bool>,
     code: codex_plus_core::gateway::accounts::DeviceCode,
     skip_agents: Option<Vec<String>>,
     provider_id: Option<String>,
@@ -5023,6 +5036,7 @@ pub async fn finish_gateway_copilot_login(
             "login",
             skip_agents.as_deref(),
             provider_id.as_deref(),
+            relogin,
         )
     })
     .await;
@@ -5032,6 +5046,7 @@ pub async fn finish_gateway_copilot_login(
 /// 在网关里登录 SuperGrok：浏览器登录后加进网关池。与 Grok CLI 自己的登录互不影响。
 #[tauri::command]
 pub async fn login_gateway_grok(
+    relogin: Option<bool>,
     skip_agents: Option<Vec<String>>,
     provider_id: Option<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
@@ -5048,6 +5063,7 @@ pub async fn login_gateway_grok(
             "email",
             skip_agents.as_deref(),
             provider_id.as_deref(),
+            relogin,
         )
     })
     .await;
@@ -5058,6 +5074,7 @@ pub async fn login_gateway_grok(
 /// Agent 的指令原样保留。与 ChatGPT（Codex 订阅）是两种独立的登录。
 #[tauri::command]
 pub async fn login_gateway_chatgpt_api(
+    relogin: Option<bool>,
     skip_agents: Option<Vec<String>>,
     provider_id: Option<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
@@ -5079,6 +5096,7 @@ pub async fn login_gateway_chatgpt_api(
             "subject",
             skip_agents.as_deref(),
             provider_id.as_deref(),
+            relogin,
         )
     })
     .await;
@@ -5137,6 +5155,7 @@ pub async fn start_gateway_subscription_login(
 /// 同一个账号已在池里时只换凭据。
 #[tauri::command]
 pub async fn finish_gateway_subscription_login(
+    relogin: Option<bool>,
     kind: String,
     start: codex_plus_core::gateway::subscriptions::LoginStart,
     skip_agents: Option<Vec<String>>,
@@ -5159,6 +5178,7 @@ pub async fn finish_gateway_subscription_login(
             "account",
             skip_agents.as_deref(),
             provider_id.as_deref(),
+            relogin,
         )
     })
     .await;
@@ -5509,11 +5529,13 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
             "login_gateway_chatgpt" => to_value(tauri::async_runtime::block_on(login_gateway_chatgpt(
                 None,
                 arg(&args, "providerId")?,
+                arg(&args, "relogin")?,
             ))),
             "login_gateway_chatgpt_api" => to_value(tauri::async_runtime::block_on(
-                login_gateway_chatgpt_api(None, arg(&args, "providerId")?),
+                login_gateway_chatgpt_api(arg(&args, "relogin")?, None, arg(&args, "providerId")?),
             )),
             "login_gateway_grok" => to_value(tauri::async_runtime::block_on(login_gateway_grok(
+                arg(&args, "relogin")?,
                 None,
                 arg(&args, "providerId")?,
             ))),
