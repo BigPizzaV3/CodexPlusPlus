@@ -8971,11 +8971,13 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
         background: var(--color-secondary-ghost-hover, var(--codex-plus-bg-selected));
       }
       button[data-codex-plus-more] {
-        display: flex; justify-content: flex-start; align-items: center; width: 100%; text-align: start;
-        padding-inline-start: var(--plus-menu-inset, 12px);
+        display: grid !important; grid-template-columns: minmax(0, 1fr);
+        align-items: center; width: 100% !important; box-sizing: border-box;
+        text-align: start !important; padding-inline-start: var(--plus-menu-inset, 12px) !important;
       }
       button[data-codex-plus-more] > span {
-        display: flex; flex: 1; justify-content: flex-start; gap: var(--plus-menu-gap, 8px);
+        display: grid !important; grid-template-columns: 16px minmax(0, 1fr);
+        justify-self: stretch; align-items: center; column-gap: var(--plus-menu-gap, 8px) !important;
       }
       .sidebar-navigation[style*="--codex-plus-sidebar-rows"]:has([data-codex-plus-customize]) {
         --sidebar-customization-row-count: var(--codex-plus-sidebar-rows) !important;
