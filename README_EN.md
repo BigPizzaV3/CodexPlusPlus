@@ -43,6 +43,8 @@ The first launch shows a two-step setup (connect a model, launch Codex). You can
 2. **Pick a connection** — choose **Aggregate** or **Direct** at the top of the page. With Aggregate, switch on the providers you want and pick the default model (a model group works too); with Direct, click **Use** on one provider. Claude Code works the same way on its own **Provider** page; Grok and other agents connect under **Local service → Service & Agents** and keep working in your terminal as usual.
 3. **Launch Codex** — click **Launch Codex** on the Codex page or the start button next to Codex in the sidebar. Settings that rely on injection (most enhancements, Fast unlock) take effect after restarting Codex from Codex++.
 
+To set a proxy for Codex and its child processes, enter a reachable HTTP(S) proxy such as `http://proxy.example:8080` under **Settings → Codex → Advanced → Codex launch proxy**. Fully quit Codex and relaunch it from Codex++. A remote proxy needs no local client. A loopback address requires a running local service. Credentials are unsupported because the address appears in process arguments. This setting overrides proxy selection in extra launch arguments and leaves system and Codex++ gateway settings unchanged. Clear the field and restart to revert.
+
 See the full [guide](https://codexpp.cc/guide.html) (Chinese) on the website.
 
 The Windows installer creates Desktop and Start Menu shortcuts. On macOS, drag `Codex++.app` from the DMG into Applications.

@@ -27,6 +27,7 @@ pub const MACHINE_LOCAL_SETTINGS_KEYS: &[&str] = &[
     "weixinConnectCodexPath",
     "codexLaunchArgs",
     "codexExtraArgs",
+    "codexLaunchProxy",
     "codexAppImageOverlayPath",
     "codexAppDreamSkinImagePath",
 ];

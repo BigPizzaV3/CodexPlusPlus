@@ -26,6 +26,7 @@ const demoSettings = {
   codexAppAutoTakeoverWhenActive: "defer",
   codexAppSkipCloudSession: false,
   codexExtraArgs: [],
+  codexLaunchProxy: "",
   dictation: {
     enabled: false,
     provider: "api",

@@ -117,7 +117,7 @@ export function settingsNavEntries(codexAvailable: boolean): SettingsNavEntry[] 
       searchLabels: [
         t("应用与入口"), t("Codex 应用"), t("Codex++ 应用入口"), t("开机启动"), t("登录时自动打开"),
         t("登录时自动启动 Codex"), t("启动时自动最小化"), t("打开 Codex++ 时自动启动 Codex"),
-        t("自动接管官方 App"), t("开启自动接管"), t("高级"), t("跳过云会话连接"), t("额外启动参数"),
+        t("自动接管官方 App"), t("开启自动接管"), t("高级"), t("跳过云会话连接"), t("Codex 启动代理"), t("额外启动参数"),
         t("额外参数"), t("手动启动"), t("应用路径覆盖"), t("Debug 端口"), t("Helper 端口"),
       ],
     },

@@ -1489,6 +1489,8 @@ pub struct BackendSettings {
     pub codex_app_auto_takeover_when_active: String,
     #[serde(rename = "codexExtraArgs", default)]
     pub codex_extra_args: Vec<String>,
+    #[serde(rename = "codexLaunchProxy", default)]
+    pub codex_launch_proxy: String,
     #[serde(rename = "providerSyncEnabled", default)]
     pub provider_sync_enabled: bool,
     /// 「启动前修复会话索引」：扫描 rollout 补 `thread_items` 投影，纯增量、不改 provider。
@@ -2134,6 +2136,7 @@ impl Default for BackendSettings {
             codex_app_auto_takeover: false,
             codex_app_auto_takeover_when_active: default_auto_takeover_when_active(),
             codex_extra_args: Vec::new(),
+            codex_launch_proxy: String::new(),
             provider_sync_enabled: false,
             session_index_repair_enabled: default_session_index_repair_enabled(),
             session_source_rules: Vec::new(),
@@ -3883,6 +3886,7 @@ impl SettingsStore {
         serialize_settings_bounded(&settings)?;
         let mut settings = normalize_settings_config_sections(settings);
         settings.codex_extra_args = normalize_codex_extra_args(&settings.codex_extra_args);
+        settings.codex_launch_proxy = crate::proxy::codex_launch_proxy(&settings.codex_launch_proxy)?.to_owned();
         // 完整表单保存只保留已有授权，不能代替权限页上的明确开启。
         let requested = raw.get("usageHistoryEnabled") == Some(&Value::Bool(true));
         let consented = raw.get(USAGE_DETAIL_CONSENT_KEY) == Some(&Value::Bool(true));
@@ -3982,6 +3986,10 @@ impl SettingsStore {
         }
         check_service_credential_targets(&raw, &payload)?;
         merge_known_setting_fields(&mut raw, &payload);
+        if let Some(value) = payload.get("codexLaunchProxy").and_then(Value::as_str) {
+            let proxy = crate::proxy::codex_launch_proxy(value)?;
+            raw.insert("codexLaunchProxy".into(), Value::String(proxy.to_owned()));
+        }
         rebind_service_credentials(&original_raw, &mut raw, Some(&payload));
         if let Some(enabled) = payload.get("usageHistoryEnabled").and_then(Value::as_bool) {
             raw.insert(USAGE_DETAIL_CONSENT_KEY.into(), Value::Bool(enabled));
@@ -8349,6 +8357,32 @@ goals = true
         assert!(saved.get("codexAppPluginAutoExpand").is_none());
         assert!(saved.get("computerUseGuardEnabled").is_none());
         assert_eq!(saved["customField"], json!(1));
+    }
+
+    #[test]
+    fn codex_launch_proxy_validates_full_and_partial_saves() {
+        let path = temp_dir().join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        let mut settings = store.load().unwrap();
+        assert!(settings.codex_launch_proxy.is_empty());
+        settings.codex_launch_proxy = " https://proxy.example:443/ ".into();
+        store.save(&settings).unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["codexLaunchProxy"], "https://proxy.example:443");
+        for invalid in [
+            "http://user:pass@proxy.example:80", "http://host:80/path", "http://host:80?key=x",
+            "http://host:0", "http://host:65536", "http://host", "http://:80", "http://host:80;direct://",
+            "http://host:80\n--flag", "file://host:80",
+        ] {
+            settings.codex_launch_proxy = invalid.into();
+            assert!(store.validate_save(&settings).is_err());
+            assert!(store.update(json!({"codexLaunchProxy": invalid})).is_err());
+        }
+        assert_eq!(store.load().unwrap().codex_launch_proxy, "https://proxy.example:443");
+        store.update(json!({"codexLaunchProxy": "http://[::1]:8080"})).unwrap();
+        assert_eq!(store.load().unwrap().codex_launch_proxy, "http://[::1]:8080");
+        store.update(json!({"codexLaunchProxy": ""})).unwrap();
+        assert!(store.load().unwrap().codex_launch_proxy.is_empty());
     }
 
     #[test]

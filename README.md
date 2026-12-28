@@ -402,6 +402,8 @@ Windows 便携版请按设备架构选择 `windows-x64.zip` 或 `windows-arm64.z
 
 **4. 启动 Codex**：点 Codex 页右上角的「启动 Codex」或侧栏 Codex 行的启动按钮。依赖注入的设置（大部分增强、Fast 解锁等）改完后需从 Codex++ 重启 Codex 才生效。
 
+如需单独为 Codex 指定代理，在「设置 → Codex → 高级 → Codex 启动代理」填写可访问的 HTTP(S) 代理地址（例如 `http://proxy.example:8080`），完全退出 Codex 后从 Codex++ 重新启动。使用远程代理无需在本机运行代理软件，填写本机地址则需要对应服务正在运行。地址会出现在进程参数中，不支持账号和密码。此设置优先于额外启动参数中的代理选择，仅影响 Codex 及其子进程，不改系统或 Codex++ 网关的代理。清空并重启即可恢复。
+
 完整步骤见官网 [使用教程](https://codexpp.cc/guide.html)。
 
 <details>

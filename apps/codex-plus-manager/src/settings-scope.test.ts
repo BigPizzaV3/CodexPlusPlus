@@ -56,6 +56,36 @@ test("从设置分类实际打开配置备份和外观，操作不出现在 Agen
   assert.ok(!nodes(agent).some(n => ["界面主题", "配置备份与迁移", "配置文件路径"].includes(n.props.title)));
 });
 
+test("Codex 启动代理失焦时保存，拒绝凭据并支持清空", () => {
+  const ui = gatewayUI();
+  const writes: string[] = [];
+  const props = {
+    actions: {}, form: { ...ui.defaultSettings, codexExtraArgs: ["--lang=zh-CN"] },
+    onFormChange(next: any) {
+      assert.deepEqual(next.codexExtraArgs, ["--lang=zh-CN"]);
+      writes.push(next.codexLaunchProxy);
+      props.form = next;
+    },
+  };
+  const render = ui.mount(ui.AgentSettingsScreen, props);
+  const input = () => find(render(), p => p["aria-label"] === "Codex 启动代理").props;
+  const edit = (value: string) => {
+    const event = { currentTarget: { value } };
+    input().onChange(event);
+    input().onBlur(event);
+  };
+  assert.equal(input().value, "");
+  edit(" https://proxy.example:443/ ");
+  for (const value of ["http://user:pass@host:80", "http://host:0", "http://host:99999", "http://host:80/path"]) {
+    edit(value);
+    assert.equal(input()["aria-invalid"], true);
+  }
+  edit("http://[::1]:8080");
+  assert.equal(input()["aria-invalid"], false);
+  edit("");
+  assert.deepEqual(writes, ["https://proxy.example:443", "http://[::1]:8080", ""]);
+});
+
 test("齿轮中的 Codex 分类随可用性切换，Agent 标签和全局管理互不侵入", () => {
   const ui = gatewayUI();
   const keys = (available: boolean): string[] => ui.settingsNavEntries(available).map((e: any) => e.key);
