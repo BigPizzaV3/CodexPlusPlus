@@ -240,6 +240,42 @@ describe("renderer-inject i18n", () => {
     );
   });
 
+  it("本地项目分组、拓展开关和会话导出提示能翻成英文", async () => {
+    const h = await createI18nHarness("en-US");
+    // 96-daily-ui.js 的按钮文字和 aria，40-backend-settings.js 的开关失败提示，以及导出接口返回的状态。
+    const samples = [
+      "› 项目分组",
+      "⌄ 项目分组",
+      "标记 CodexPlusPlus",
+      "取消标记 CodexPlusPlus",
+      "移动 CodexPlusPlus",
+      "› 未分组 (3)",
+      "⌄ 未分组 (1)",
+      "拓展开关没有保存",
+      "未找到可导出的用户或助手消息",
+      "未找到对应会话",
+      "未找到对应会话的当前分片",
+      "未配置本地 Codex 数据库",
+      "不支持当前本地存储结构",
+      "本地导出仅支持本机会话",
+      "读取 rollout 失败：boom",
+      "已导出为 Markdown：chat.md",
+      "历史不完整，缺少前序分片 base.jsonl，更早的记录未导出。已导出可读取的部分：chat.md",
+      "历史不完整，缺少前序分片 base.jsonl，序号 12 之前的记录未导出。已导出可读取的部分：chat.md",
+      "历史不完整，缺少前序分片 base.jsonl，更早的记录未导出。",
+      "历史不完整，缺少前序分片 base.jsonl，序号 12 之前的记录未导出。",
+    ];
+    const untranslated = samples
+      .map((text) => [text, h.codexPlusT(text)])
+      .filter(([, out]) => /[\u4e00-\u9fff]/.test(out))
+      .map(([text, out]) => `${text} => ${out}`);
+    assert.deepEqual(untranslated, [], `发现未翻译文案：\n${untranslated.join("\n")}`);
+    assert.equal(h.codexPlusT("› 项目分组"), "› Project groups");
+    assert.equal(h.codexPlusT("取消标记 CodexPlusPlus"), "Unmark CodexPlusPlus");
+    assert.equal(h.codexPlusT("› 未分组 (3)"), "› Ungrouped (3)");
+    assert.equal(h.codexPlusT("已导出为 Markdown：chat.md"), "Exported as Markdown: chat.md");
+  });
+
   it("任务面板的关联会话、草稿冲突和提示文案能翻成英文", async () => {
     const h = await createI18nHarness("en-US");
     // 都是 47-task-board-page.js 运行时实际拼出来的文本。
