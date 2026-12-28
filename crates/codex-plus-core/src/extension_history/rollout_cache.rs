@@ -1,6 +1,6 @@
 //! #3858：同一个 rollout 的读取串行，其他会话各自进行。追加只解析上次完整换行后的内容。
 //! 文件身份、长度、时间和抽样不再符合追加特征时重新解析，绝不沿用另一份文件的进度。
-use super::parse_rollout_event;
+use super::{native, parse_rollout_event};
 use crate::rollout_history::{self, Segment};
 use crate::rollout_read_cache::{RolloutReadCache, RolloutStamp, prefix_signature};
 use anyhow::{Context, ensure};
@@ -37,7 +37,7 @@ fn event_weight(events: &[Value]) -> u64 {
 struct Checkpoint {
     offset: u64,
     next_seq: usize,
-    turn: String,
+    state: native::State,
 }
 
 struct CachedEvents {
@@ -58,25 +58,31 @@ thread_local! {
     static PARSED_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-struct EventBuffer {
+struct EventBuffer<'a> {
+    id: &'a str,
     first_seq: usize,
     required_from: usize,
-    turn: String,
+    state: native::State,
     events: Vec<Value>,
 }
 
-impl EventBuffer {
+impl EventBuffer<'_> {
     fn accept(&mut self, event: &Value) {
         // 即使只读尾部，也要跨分片确定 turn 和绝对 seq。分批释放请求范围之外的旧事件。
         if self.events.len() >= 2 * TAIL_PAGE && self.required_from.saturating_sub(self.first_seq) >= TAIL_PAGE {
             self.events.drain(..TAIL_PAGE);
             self.first_seq += TAIL_PAGE;
         }
-        parse_rollout_event(event, self.first_seq, &mut self.turn, &mut self.events);
+        parse_rollout_event(event, self.id, self.first_seq, &mut self.state, &mut self.events);
     }
 
-    fn checkpoint(&self, offset: u64) -> Checkpoint {
-        Checkpoint { offset, next_seq: self.first_seq + self.events.len(), turn: self.turn.clone() }
+    fn checkpoint(&self, offset: u64, state: native::State) -> Checkpoint {
+        Checkpoint { offset, next_seq: self.first_seq + self.events.len(), state }
+    }
+
+    fn finish(mut self, offset: u64) -> (Checkpoint, usize, Vec<Value>) {
+        let state = std::mem::take(&mut self.state);
+        (self.checkpoint(offset, state), self.first_seq, self.events)
     }
 }
 
@@ -92,9 +98,10 @@ fn read_delta(
     let rebuild = append.is_none();
     let start = append.unwrap_or_default();
     let mut buffer = EventBuffer {
+        id,
         first_seq: start.next_seq,
         required_from,
-        turn: start.turn,
+        state: start.state,
         events: Vec::new(),
     };
     if rebuild {
@@ -119,7 +126,7 @@ fn read_delta(
             buffer.accept(event);
             Ok(())
         })?;
-        return Ok((buffer.checkpoint(len), buffer.first_seq, buffer.events));
+        return Ok(buffer.finish(len));
     }
     let mut line = Vec::new();
     let mut position = start.offset;
@@ -132,8 +139,8 @@ fn read_delta(
         ensure!(read > 0, "读取会话时文件已截短");
         #[cfg(test)]
         PARSED_BYTES.with(|bytes| bytes.set(bytes.get() + read as u64));
-        // 无换行的完整 JSON 仍可见，但下次追加从这一行和此前的 turn、seq 重新开始。
-        let pending = (line.last() != Some(&b'\n')).then(|| buffer.checkpoint(position));
+        // 只有未换行的末行需复制解析状态，下一次追加从这一行前的调用关联和 seq 重新开始。
+        let pending = (line.last() != Some(&b'\n')).then(|| buffer.checkpoint(position, buffer.state.clone()));
         match std::str::from_utf8(&line) {
             Ok(text) => {
                 if let Ok(event) = serde_json::from_str::<Value>(text) {
@@ -151,7 +158,7 @@ fn read_delta(
         }
         position += read as u64;
     }
-    Ok((buffer.checkpoint(position), buffer.first_seq, buffer.events))
+    Ok(buffer.finish(position))
 }
 
 fn ancestor_stamps(parents: &[Segment]) -> std::io::Result<Vec<(Segment, RolloutStamp)>> {

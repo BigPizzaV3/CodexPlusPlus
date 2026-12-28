@@ -32,6 +32,7 @@ pub(crate) const INJECTED_PREFIXES: &[&str] = &[
     "<user_instructions>",
     "<permissions instructions>",
     "<turn_aborted>",
+    "<subagent_notification>",
     "# AGENTS.md instructions",
 ];
 
@@ -113,6 +114,7 @@ fn created_ms(columns: &HashSet<String>) -> &'static str {
 /// 线程表里我们会读的列；旧版本缺的列按空值处理。
 const THREAD_COLUMNS: &[&str] = &[
     "id", "title", "cwd", "model", "created_at", "updated_at", "archived", "first_user_message", "git_branch",
+    "source", "agent_nickname", "agent_role", "reasoning_effort",
 ];
 
 fn select_list(columns: &HashSet<String>) -> String {
@@ -142,6 +144,10 @@ fn timestamp_seconds(ms: Option<i64>) -> Value {
 fn thread_value(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let text = |index: usize| row.get::<_, Option<String>>(index).ok().flatten();
     let number = |index: usize| row.get::<_, Option<i64>>(index).ok().flatten();
+    let source = text(9).and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).unwrap_or_default();
+    let spawn = source.pointer("/subagent/thread_spawn").filter(|v| v.is_object());
+    let field = |key: &str| spawn.and_then(|s| native::field(s, key));
+    let agent = |column, key| text(column).filter(|s| !s.trim().is_empty()).or_else(|| field(key).map(str::to_owned));
     Ok(json!({
         "id": text(0).unwrap_or_default(),
         "title": text(1).unwrap_or_default(),
@@ -152,6 +158,11 @@ fn thread_value(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "archived": number(6).unwrap_or(0) != 0,
         "preview": truncate(&text(7).unwrap_or_default(), 200),
         "gitBranch": text(8).unwrap_or_default(),
+        "origin": if spawn.is_some() { "subagent" } else { "user" },
+        "parentId": field("parent_thread_id"),
+        "agentNickname": agent(10, "agent_nickname"),
+        "agentRole": agent(11, "agent_role"),
+        "reasoningEffort": text(12),
     }))
 }
 
@@ -289,21 +300,22 @@ fn output_text(output: &Value) -> String {
     }
 }
 
-/// 把 rollout 整理成事件日志：`{ type, seq, time, data }`，seq 从 0 连续编号。
-/// 类型：`turn/start`、`user/message`、`assistant/message`、`assistant/reasoning`、`tool/call`、`tool/result`、
-/// `turn/complete`（含耗时）、`turn/aborted`（含原因）、`token/usage`、`session/compacted`。
-fn parse_rollout_event(event: &Value, base_seq: usize, turn: &mut String, events: &mut Vec<Value>) {
-    let push = |events: &mut Vec<Value>, kind: &str, time: &str, data: Value| {
+mod native;
+
+/// 把 rollout 整理成事件日志：`{ type, seq, time, data }`。一行可产生多个事件，不回写已发布的游标前缀。
+fn parse_rollout_event(event: &Value, id: &str, base_seq: usize, state: &mut native::State, events: &mut Vec<Value>) {
+    let payload = &event["payload"];
+    let time = event.get("timestamp").and_then(Value::as_str).unwrap_or_default();
+    let mut push = |kind: &str, data: Value| {
         let seq = base_seq + events.len();
         events.push(json!({ "type": kind, "seq": seq, "time": time, "data": data }));
     };
-    let payload = &event["payload"];
-    let time = event.get("timestamp").and_then(Value::as_str).unwrap_or_default();
+    let turn = state.turn.as_str();
     match (event["type"].as_str(), payload["type"].as_str()) {
+        (Some("session_meta"), _) => state.metadata(payload),
         (Some("turn_context"), _) | (Some("event_msg"), Some("task_started")) => {
-            if let Some(id) = payload["turn_id"].as_str().filter(|id| *id != turn.as_str()) {
-                *turn = id.to_string();
-                push(events, "turn/start", time, json!({ "turn": turn }));
+            if let Some(start) = state.start(payload) {
+                push("turn/start", start);
             }
         }
         (Some("response_item"), Some("message")) => {
@@ -311,55 +323,50 @@ fn parse_rollout_event(event: &Value, base_seq: usize, turn: &mut String, events
             if role != "user" && role != "assistant" {
                 return;
             }
+            if role == "user" && state.notification(id, payload, &mut push) {
+                return;
+            }
             let text = content_text(&payload["content"]);
             if text.trim().is_empty() {
                 return;
             }
-            let mut data = json!({ "turn": turn, "id": payload["id"].as_str().unwrap_or_default(), "text": truncate(&text, MAX_TEXT) });
+            let mut data = json!({ "turn": state.turn, "id": payload["id"].as_str().unwrap_or_default(), "text": truncate(&text, MAX_TEXT) });
             if role == "assistant" {
-                data["phase"] = payload.get("phase").cloned().unwrap_or(Value::Null);
+                data["phase"] = json!(payload["phase"].as_str());
+            } else if let Some(source) = state.first_user_source(id) {
+                data["source"] = source;
             }
-            push(events, if role == "user" { "user/message" } else { "assistant/message" }, time, data);
+            push(if role == "user" { "user/message" } else { "assistant/message" }, data);
         }
         (Some("response_item"), Some(kind @ ("function_call" | "custom_tool_call"))) => {
             let input = if kind == "function_call" { &payload["arguments"] } else { &payload["input"] };
-            let input = input.as_str().map(str::to_string).unwrap_or_else(|| input.to_string());
-            push(events, "tool/call", time, json!({
-                "turn": turn, "name": payload["name"].as_str().unwrap_or_default(),
-                "callId": payload["call_id"].as_str().unwrap_or_default(), "input": truncate(&input, MAX_TEXT),
-            }));
+            push("tool/call", state.call(payload, input));
         }
         (Some("response_item"), Some("function_call_output" | "custom_tool_call_output")) => {
-            push(events, "tool/result", time, json!({
-                "turn": turn, "callId": payload["call_id"].as_str().unwrap_or_default(),
-                "output": truncate(&output_text(&payload["output"]), MAX_TEXT),
-            }));
+            state.result(id, payload, &mut push);
         }
-        (Some("event_msg"), Some("task_complete")) => {
-            push(events, "turn/complete", time, json!({
-                "turn": payload["turn_id"].as_str().unwrap_or(turn.as_str()),
-                "durationMs": payload.get("duration_ms").cloned().unwrap_or(Value::Null),
-                "lastMessage": truncate(payload["last_agent_message"].as_str().unwrap_or_default(), MAX_TEXT),
-            }));
+        (Some("event_msg"), Some("item_completed")) => {
+            state.item(id, payload, &mut push);
         }
-        (Some("event_msg"), Some("turn_aborted")) => {
-            push(events, "turn/aborted", time, json!({
-                "turn": payload["turn_id"].as_str().unwrap_or(turn.as_str()),
-                "reason": payload.get("reason").cloned().unwrap_or(Value::Null),
-            }));
+        (Some("event_msg"), Some("task_complete" | "turn_aborted")) => {
+            let (kind, data) = native::terminal(turn, payload);
+            push(kind, data);
         }
         (Some("event_msg"), Some("token_count")) => {
-            if let Some(info) = payload.get("info").filter(|info| !info.is_null()) {
-                push(events, "token/usage", time, json!({
+            // token_usage_record 与 token_count 可以同时出现；只转发后者，不重复累加。
+            let info = &payload["info"];
+            let last = native::usage(&info["last_token_usage"]);
+            let total = native::usage(&info["total_token_usage"]);
+            if last.is_some() || total.is_some() {
+                push("token/usage", json!({
                     "turn": turn,
-                    "total": info.get("total_token_usage").cloned().unwrap_or(Value::Null),
-                    "last": info.get("last_token_usage").cloned().unwrap_or(Value::Null),
-                    "contextWindow": info.get("model_context_window").cloned().unwrap_or(Value::Null),
+                    "source": "token_count", "total": total, "last": last,
+                    "contextWindow": info["model_context_window"].as_u64(),
                 }));
             }
         }
         (Some("compacted"), _) | (Some("event_msg"), Some("context_compacted")) => {
-            push(events, "session/compacted", time, json!({ "turn": turn }));
+            push("session/compacted", json!({ "turn": turn }));
         }
         (Some("response_item"), Some("reasoning")) => {
             let summary = payload["summary"]
@@ -370,7 +377,7 @@ fn parse_rollout_event(event: &Value, base_seq: usize, turn: &mut String, events
                 .collect::<Vec<_>>()
                 .join("\n\n");
             if !summary.trim().is_empty() {
-                push(events, "assistant/reasoning", time, json!({ "turn": turn, "text": truncate(&summary, MAX_TEXT) }));
+                push("assistant/reasoning", json!({ "turn": turn, "text": truncate(&summary, MAX_TEXT) }));
             }
         }
         _ => {}
