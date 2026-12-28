@@ -58,8 +58,8 @@ pub fn stop_windows_main_codex_processes_and_wait(
 ///
 /// 双方须属于同一用户、登录及 Windows 会话，APPDATA 相同且没有 agent 隔离覆盖。
 /// 自定义 userData 只允许精确目录匹配；默认上下文仍排除所有隔离实例。
-/// 接管会话的启动参数未知时，只允许停止实际监听者的原进程身份，不猜测默认目录。
-/// 已就绪会话的端口只用于拒绝漏停，不用于扩大停止范围。
+/// 已核验监听者时只停止其原进程；已知启动参数仍须匹配目录，未知时不猜测默认目录。
+/// 端口参数本身不能用于扩大停止范围。
 #[cfg(windows)]
 pub fn stop_windows_main_codex_processes_with_args_and_wait(
     expected_executable: &Path,
@@ -100,22 +100,14 @@ pub fn stop_windows_main_codex_processes_excluding_and_wait(
         owned_debug_port,
     )?;
     context.isolated_user_data_roots = isolated_roots(isolated_user_data_roots);
-    // 接管会话没有目录快照时，绑定真实监听者的持有身份，不按相同端口参数批量匹配。
     let listener = if let Some(port) = owned_debug_port {
         let listener =
             crate::windows_integration::capture_debug_listener(port, expected_executable)?;
         if let Some(listener) = listener.as_ref() {
-            if context.debug_port_only {
-                context.listener_identity = Some((listener.process_id, listener.birth_id));
-            }
             let held = VerifiedStopProcess::capture(listener.process_id, false)?
                 .ok_or_else(|| anyhow::anyhow!("核验时已接管的 Codex 监听进程消失"))?;
-            let facts = held.facts()?;
-            anyhow::ensure!(
-                held.alive()? && facts.birth == listener.birth_id,
-                "核验时已接管的 Codex 监听进程身份发生变化"
-            );
-            ensure_listener_matches(&facts, &context)?;
+            context =
+                context.with_verified_listener(listener.process_id, listener.birth_id, &held)?;
         } else {
             anyhow::ensure!(
                 !context.debug_port_only
@@ -127,18 +119,10 @@ pub fn stop_windows_main_codex_processes_excluding_and_wait(
     } else {
         None
     };
-    let candidates = || session_candidates(expected_name, context.owner.session_id);
-    let stopped = capture_and_stop(
-        candidates()?,
-        VerifiedStopProcess::capture,
+    let stopped = stop_and_recheck(
         &context,
-        Duration::from_millis(super::RESTART_STOP_WAIT_TIMEOUT_MS),
-        || std::thread::sleep(Duration::from_millis(super::RESTART_STOP_WAIT_INTERVAL_MS)),
-    )?;
-    ensure_no_live_targets(
-        candidates()?,
+        || session_candidates(expected_name, context.owner.session_id),
         VerifiedStopProcess::capture,
-        &context,
         Duration::from_millis(super::RESTART_STOP_WAIT_TIMEOUT_MS),
         || std::thread::sleep(Duration::from_millis(super::RESTART_STOP_WAIT_INTERVAL_MS)),
     )?;
@@ -283,6 +267,25 @@ fn ensure_debug_port_released(
             );
         }
         wait();
+    }
+}
+
+impl StopContext {
+    fn with_verified_listener(
+        mut self,
+        pid: u32,
+        birth: u64,
+        held: &impl HeldMainProcess,
+    ) -> Result<Self> {
+        let facts = held.facts()?;
+        anyhow::ensure!(
+            held.id() == pid && held.alive()? && facts.birth == birth,
+            "核验时已接管的 Codex 监听进程身份发生变化"
+        );
+        // 已知启动参数也要固定代际；是否需要精确匹配目录仍由 debug_port_only 决定。
+        self.listener_identity = Some((pid, birth));
+        ensure_listener_matches(&facts, &self)?;
+        Ok(self)
     }
 }
 
@@ -456,6 +459,23 @@ fn capture_candidate<P: HeldMainProcess>(
     anyhow::bail!("无法核验 Codex 候选 PID {id}，请完全退出 Codex 并以同一用户权限重试。{error:#}")
 }
 
+fn stop_and_recheck<P: HeldMainProcess>(
+    context: &StopContext,
+    mut scan_session: impl FnMut() -> Result<Vec<u32>>,
+    mut capture: impl FnMut(u32, bool) -> Result<Option<P>>,
+    timeout: Duration,
+    mut wait: impl FnMut(),
+) -> Result<usize> {
+    // 已确认监听者时两次取证都只查它，避免无关同名进程的权限影响重启；否则独立复扫。
+    let mut candidates = || match context.listener_identity {
+        Some((pid, _)) => Ok(vec![pid]),
+        None => scan_session(),
+    };
+    let stopped = capture_and_stop(candidates()?, &mut capture, context, timeout, &mut wait)?;
+    ensure_no_live_targets(candidates()?, capture, context, timeout, wait)?;
+    Ok(stopped)
+}
+
 fn capture_and_stop<P: HeldMainProcess>(
     ids: impl IntoIterator<Item = u32>,
     mut capture: impl FnMut(u32, bool) -> Result<Option<P>>,
@@ -519,7 +539,7 @@ fn capture_and_stop<P: HeldMainProcess>(
         }
     }
     anyhow::ensure!(
-        !context.debug_port_only || held.len() == 1,
+        (!context.debug_port_only && context.listener_identity.is_none()) || held.len() == 1,
         "无法核实已接管调试端口对应的 Codex 主进程，未按保存设置猜测停止目标"
     );
     revalidate_held(&held, context)?;
@@ -1513,6 +1533,94 @@ mod tests {
         assert!(default.alive().unwrap() && other.alive().unwrap() && agent.alive().unwrap());
     }
 
+    fn listener_context(extra_args: Option<&[String]>) -> StopContext {
+        stop_context(
+            Path::new(IMAGE),
+            extra_args,
+            context(None).owner,
+            facts(&[]).environment,
+            Some(52106),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn verified_listener_limits_stop_and_recheck_to_its_original_pid() {
+        let known: &[String] = &[];
+        for extra_args in [Some(known), None] {
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let main = fake(42, vec![facts(&[])], &events);
+            let expected = listener_context(extra_args)
+                .with_verified_listener(42, 100, &main)
+                .unwrap();
+            let mut requests = Vec::new();
+            let stopped = stop_and_recheck(
+                &expected,
+                || panic!("不应扫描无关的同名进程"),
+                |id, terminate| {
+                    assert_eq!(id, 42);
+                    requests.push((id, terminate));
+                    Ok(Some(main.clone()))
+                },
+                Duration::ZERO,
+                || panic!("零超时测试不应等待"),
+            )
+            .unwrap();
+            assert_eq!(stopped, 1);
+            assert_eq!(requests, [(42, false), (42, true), (42, false)]);
+            assert_eq!(*events.borrow(), [42]);
+        }
+    }
+
+    #[test]
+    fn verified_listener_with_known_arguments_rejects_reuse_or_disappearance() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let main = fake(42, vec![facts(&[])], &events);
+        let expected = listener_context(Some(&[]))
+            .with_verified_listener(42, 100, &main)
+            .unwrap();
+        let mut replaced = facts(&[]);
+        replaced.birth += 1;
+        let replacement = fake(42, vec![replaced], &events);
+        for candidate in [Some(replacement.clone()), None] {
+            let result = stop_and_recheck(
+                &expected,
+                || panic!("原监听者失效时不能回退到同名扫描"),
+                |id, terminate| {
+                    assert_eq!(id, 42);
+                    assert!(!terminate);
+                    Ok(candidate.clone())
+                },
+                Duration::ZERO,
+                || panic!("零超时测试不应等待"),
+            );
+            assert!(result.is_err());
+        }
+        assert_eq!(replacement.0.close_requests.get(), 0);
+        assert!(replacement.alive().unwrap());
+        assert!(events.borrow().is_empty());
+    }
+
+    #[test]
+    fn missing_listener_preserves_strict_scan_and_recheck_errors() {
+        for fail_on in [1, 2] {
+            let mut scans = 0;
+            let result = stop_and_recheck(
+                &listener_context(Some(&[])),
+                || {
+                    scans += 1;
+                    anyhow::ensure!(scans != fail_on, "模拟 ACCESS_DENIED");
+                    Ok(Vec::new())
+                },
+                |_, _| -> Result<Option<FakeProcess>> { panic!("空快照不应捕获进程") },
+                Duration::ZERO,
+                || panic!("零超时测试不应等待"),
+            );
+            assert!(result.unwrap_err().to_string().contains("ACCESS_DENIED"));
+            assert_eq!(scans, fail_on);
+        }
+    }
+
     #[test]
     fn attached_session_requires_a_verified_port_instead_of_current_settings() {
         let events = Rc::new(RefCell::new(Vec::new()));
@@ -1529,15 +1637,9 @@ mod tests {
             vec![facts(&[r"--user-data-dir=C:\changed-settings"])],
             &events,
         );
-        let mut expected = stop_context(
-            Path::new(IMAGE),
-            None,
-            context(None).owner,
-            facts(&[]).environment,
-            Some(52106),
-        )
-        .unwrap();
-        expected.listener_identity = Some((1, 100));
+        let expected = listener_context(None)
+            .with_verified_listener(1, 100, &selected)
+            .unwrap();
         let same_port = fake(
             3,
             vec![facts(&[
@@ -1571,10 +1673,9 @@ mod tests {
         let events = Rc::new(RefCell::new(Vec::new()));
         let main = fake(1, vec![facts(&[])], &events);
         let other = fake(2, vec![facts(&[])], &events);
-        let mut expected = context(None);
-        expected.debug_port_only = true;
-        expected.owned_debug_port = Some(52106);
-        expected.listener_identity = Some((1, 100));
+        let expected = listener_context(None)
+            .with_verified_listener(1, 100, &main)
+            .unwrap();
         assert_eq!(stop(vec![main, other.clone()], &expected).unwrap(), 1);
         assert!(other.alive().unwrap());
         assert_eq!(*events.borrow(), [1]);
@@ -1582,11 +1683,17 @@ mod tests {
 
     #[test]
     fn known_scope_rejects_a_listener_using_another_directory_without_a_debug_flag() {
-        let expected = context(Some(r"C:\custom"));
-        assert!(ensure_listener_matches(&facts(&[]), &expected).is_err());
-        assert!(
-            ensure_listener_matches(&facts(&[r"--user-data-dir=C:\custom"]), &expected,).is_ok()
-        );
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let args = [r"--user-data-dir=C:\custom".to_owned()];
+        let default = fake(42, vec![facts(&[])], &events);
+        let custom = fake(42, vec![facts(&[&args[0]])], &events);
+        let verify = |pid, birth, process: &FakeProcess| {
+            listener_context(Some(&args)).with_verified_listener(pid, birth, process)
+        };
+        assert!(verify(42, 100, &default).is_err());
+        assert!(verify(42, 101, &custom).is_err());
+        assert!(verify(41, 100, &custom).is_err());
+        assert!(verify(42, 100, &custom).is_ok());
     }
 
     #[test]
