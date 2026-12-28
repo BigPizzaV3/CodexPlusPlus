@@ -37326,7 +37326,8 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
         const groupNamesChanged = Object.entries(nextMetadata).some(([model, metadata]) =>
           codexPlusIsModelGroup(model, metadata?.codex_plus_group_id)
             && metadata?.displayName !== previousMetadata[model]?.displayName);
-        window.__codexPlusModelPickerGroupsRuntime?.catalogChanged?.(previousCatalog, nextCatalog);
+        // 目录每隔几秒就会重读；内容没变时不通知，否则模型菜单整份重建，正开着的窗口面板和搜索框焦点都会丢。
+        if (changed) window.__codexPlusModelPickerGroupsRuntime?.catalogChanged?.(previousCatalog, nextCatalog);
         codexModelCatalog = codexModelCatalogRuntime.catalog = nextCatalog;
         codexModelCatalogRuntime.catalogIdentity = identity;
         codexModelCatalogLoadedAt = codexModelCatalogRuntime.loadedAt = Date.now();
@@ -38271,6 +38272,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
 
   // A home choice belongs to one composer and one successful local start.
   let codexHomeContext = null;
+  let codexHomeContextObserver = null;
   const codexHomeContextStarts = new WeakMap();
   const codexDeferredContexts = new Map();
 
@@ -38287,6 +38289,35 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
     }
     if (tokens !== null && !codexThreadContextOverrideInRange(tokens)) throw new Error("请输入 8000 到 2000000 的整数");
     codexHomeContext = tokens === null ? null : { composer, model, tokens };
+    watchCodexHomeContext(codexHomeContext);
+  }
+
+  // 首页输入框换成了另一个（离开后又回到首页），界面已经显示默认窗口，旧选择必须一起作废。
+  function watchCodexHomeContext(choice) {
+    codexHomeContextObserver?.disconnect();
+    codexHomeContextObserver = null;
+    if (!choice || typeof MutationObserver !== "function") return;
+    const observer = codexHomeContextObserver = new MutationObserver(() => {
+      if (codexHomeContext === choice) {
+        // 先用不触发布局的条件挡掉绝大多数变动。
+        if (choice.composer.isConnected && choice.composer.getAttribute("data-composer-placement") === "home") return;
+        if (!document.querySelector('[data-codex-composer-root][data-composer-placement="home"]')) return;
+        const home = codexHomeComposer();
+        if (!home || home === choice.composer) return;
+        codexHomeContext = null;
+      }
+      observer.disconnect();
+    });
+    observer.observe(document.documentElement, {
+      childList: true, subtree: true, attributes: true, attributeFilter: ["data-composer-placement"],
+    });
+  }
+
+  // Codex 点发送后先把首页输入框换成会话页的，再发 startConversation：此时已经没有首页输入框，也还没有会话 ID。
+  function codexHomeContextForStart() {
+    const home = codexHomeComposer();
+    const submitted = home ? home === codexHomeContext?.composer : !codexPlusCurrentSessionId();
+    return submitted ? codexHomeContext : null;
   }
 
   function codexThreadContextFromCatalog(runtime, threadId, model, homeTokens = null) {
@@ -38468,7 +38499,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       // 原生继承分支禁止同时传 config；其父会话已持有上下文快照。
       if (method === "thread/fork" && params?.experimentalPredictionMode === true) return params;
       const choice = composerStart && method === "thread/start" && !params?.ephemeral
-        && codexHomeContext?.composer === codexHomeComposer() ? codexHomeContext : null;
+        ? codexHomeContextForStart() : null;
       const context = await codexThreadRuntimeContext(params, false, false, choice);
       if (!context) return params;
       const prepared = { ...params, config: codexThreadContextConfig(params.config, context) };

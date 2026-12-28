@@ -43,8 +43,17 @@ function runtime() {
     ref: null as null | { session_id: string; title: string; host_id?: string | null },
   };
   const trigger = { getBoundingClientRect: () => ({ width: 80 }), querySelector: () => ({ textContent: view.label }) };
-  const composer = { getBoundingClientRect: () => ({ width: 300 }), querySelectorAll: () => [trigger],
-    getAttribute: () => view.placement };
+  const newComposer = () => ({ isConnected: true, getBoundingClientRect: () => ({ width: 300 }),
+    querySelectorAll: () => [trigger], getAttribute: () => view.placement });
+  let composer = newComposer();
+  const observers = new Set<() => void>();
+  // Codex 换页时整个输入框节点都会换掉。
+  const navigate = (placement: string, id: string) => {
+    composer.isConnected = false;
+    composer = newComposer();
+    Object.assign(view, { placement, id });
+    for (const notify of [...observers]) notify();
+  };
   const events: string[] = [];
   const diagnostics: { event: string; detail: any }[] = [];
   const startNow = Date.now();
@@ -88,7 +97,15 @@ function runtime() {
     document: {
       querySelectorAll: () => [composer],
       // 侧栏选中项始终标着本机：归属不能再从它推断。
-      querySelector: () => ({ getAttribute: () => "local" }),
+      querySelector: (selector: string) => selector.includes('data-composer-placement="home"')
+        ? (view.placement === "home" ? composer : null) : { getAttribute: () => "local" },
+      documentElement: {},
+    },
+    MutationObserver: class {
+      notify: () => void;
+      constructor(callback: () => void) { this.notify = () => callback(); }
+      observe() { observers.add(this.notify); }
+      disconnect() { observers.delete(this.notify); }
     },
     codexPlusCurrentSessionId: () => view.id,
     currentSessionRef: () => view.ref ?? { session_id: view.id, title: "", host_id: view.host },
@@ -118,7 +135,7 @@ function runtime() {
   const client = { hostId: "local" };
   const turn = { threadId: "thread", collaborationMode: { settings: { model: "selected", reasoning_effort: "max" } } };
   const refresh = () => api.refresh(client, send, "turn/start", turn, { clientUserMessageId: "user-message" });
-  return { api, context, calls, state, snapshot, send, client, turn, refresh, view, events, storage, diagnostics, elapsed: () => now - startNow };
+  return { api, context, calls, state, snapshot, send, client, turn, refresh, view, events, storage, diagnostics, navigate, observers, elapsed: () => now - startNow };
 }
 
 describe("runtime context refresh", () => {
@@ -486,6 +503,34 @@ describe("runtime context refresh", () => {
     env.view.placement = "thread";
     assert.equal(env.api.session.read().override, 650000);
     assert.equal(await env.refresh(), null);
+  });
+
+  it("keeps the home choice when sending replaces the home composer before the start request", async () => {
+    const env = runtime();
+    Object.assign(env.view, { placement: "home", id: "" });
+    env.api.home("selected", 700000);
+    env.navigate("thread", "");
+    const params = await env.api.prepare("thread/start", { model: "selected" }, "local", null, true);
+    assert.equal(params.config.model_context_window, 700000);
+    env.api.note("thread/start", params, { thread: { id: "thread" } }, "local");
+    env.view.id = "thread";
+    assert.equal(env.api.session.read().override, 700000);
+    env.navigate("thread", "thread");
+    assert.equal(env.observers.size, 0, "the finished choice is no longer watched");
+  });
+
+  it("drops the home choice after leaving home without sending", async () => {
+    const env = runtime();
+    const start = async () => (await env.api.prepare("thread/start", { model: "selected" }, "local", null, true))
+      .config.model_context_window;
+    Object.assign(env.view, { placement: "home", id: "" });
+    env.api.home("selected", 700000);
+    env.navigate("thread", "existing");
+    assert.equal(await start(), 131072, "a start from an existing thread never takes the home choice");
+    env.navigate("home", "");
+    assert.equal(env.api.session.read().override, null);
+    env.navigate("thread", "");
+    assert.equal(await start(), 131072, "the next home composer showed the default window");
   });
 
   it("configures a fresh thread before its first turn without unloading it", async () => {
