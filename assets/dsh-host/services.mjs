@@ -255,7 +255,7 @@ export class SessionMirror {
   }
 
   stateOf(session, key) {
-    const definition = this.projections.get(key)
+    const definition = this.projections.get(key) ?? (key === 'tokenUsage' ? tokenUsage : undefined)
     if (!definition || !session) return undefined
     let cache = this.projectionCache.get(session)
     if (!cache) {
@@ -538,37 +538,161 @@ export class AgentRegistry {
 // 经 Codex++ 的服务
 // ---------------------------------------------------------------------------
 
-/** Codex++ 会话事件 → dsh 会话日志事件（尽量对上 dsh 的类型与 data 形状）。 */
-export function mapCodexEvents(events) {
+const isCount = value => Number.isSafeInteger(value) && value >= 0
+
+// Codex 的 input 包含缓存，output 包含推理。只拆一次，不把累计值当作本次请求。
+function requestUsage(last) {
+  const input = last?.input_tokens
+  const output = last?.output_tokens
+  const read = last?.cached_input_tokens ?? 0
+  const write = last?.cache_write_input_tokens ?? 0
+  if (![input, output, read, write].every(isCount) || read + write > input) return undefined
+  const usage = { inputTokens: input - read - write, cacheReadTokens: read, cacheWriteTokens: write, outputTokens: output }
+  if (isCount(last.reasoning_output_tokens)) usage.reasoningTokens = last.reasoning_output_tokens
+  return usage
+}
+
+const tokenUsage = {
+  init: () => undefined,
+  apply(state, event) {
+    const usage = event.type === 'assistant/message' && event.data?.usage
+    if (!usage || !isCount(usage.inputTokens) || !isCount(usage.outputTokens)) return state
+    return {
+      uncachedInputTokens: (state?.uncachedInputTokens ?? 0) + usage.inputTokens,
+      cacheReadTokens: (state?.cacheReadTokens ?? 0) + (isCount(usage.cacheReadTokens) ? usage.cacheReadTokens : 0),
+      cacheWriteTokens: (state?.cacheWriteTokens ?? 0) + (isCount(usage.cacheWriteTokens) ? usage.cacheWriteTokens : 0),
+      outputTokens: (state?.outputTokens ?? 0) + usage.outputTokens,
+    }
+  },
+}
+
+/** RPC 只取内置计数器，不跨插件暴露自定义投影的内部状态。 */
+export function tokenUsageSnapshot(events) {
+  const value = events.reduce(tokenUsage.apply, undefined)
+  return { asOfSeq: events.at(-1)?.seq ?? -1, values: value ? { tokenUsage: value } : {} }
+}
+
+const settled = new Set(['completed', 'errored', 'interrupted', 'shutdown', 'not_found'])
+
+/** Codex++ 会话事件 → dsh 会话日志事件。一次请求的块先挂在同一条回复上，最后再冻结。 */
+export function mapCodexEvents(events, session = {}) {
   const out = []
-  let turn = 0
+  const calls = new Map()
+  const activities = new Map()
+  let turn = 0, step = 0, request, previousTotal, nativeTurn
+  let model = session.model, effort = session.reasoningEffort
+  const appendBlock = (event, time, block) => {
+    if (!request) {
+      if (model || effort) {
+        const config = { ...(model ? { model } : {}), ...(effort ? { reasoningEffort: effort } : {}) }
+        out.push({ time, type: 'request/header', data: { header: { config } } })
+      }
+      const message = { id: `codex-${event.seq}`, role: 'assistant', content: [], source: { kind: 'model' } }
+      request = { turn, step: ++step, message, stream: [] }
+      out.push({ time, type: 'assistant/message', data: request, surfaceOp: 'append' })
+    }
+    if (event.data?.id) request.message.id = String(event.data.id)
+    request.message.content.push(block)
+  }
   for (const event of Array.isArray(events) ? events : []) {
     const data = event?.data ?? {}
-    const base = { time: Date.parse(event?.time) || Number(event?.time) || 0 }
+    const time = Number.isFinite(event?.time) ? event.time : Date.parse(event?.time) || 0
+    const base = { time }
     switch (event?.type) {
       case 'turn/start':
+        request = undefined
+        step = 0
+        nativeTurn = data.turn
+        calls.clear()
+        activities.clear()
+        model = data.model || session.model
+        effort = data.reasoningEffort || session.reasoningEffort
         turn += 1
         out.push({ ...base, type: 'turn/start', data: { turn } })
         break
-      case 'user/message':
-        out.push({ ...base, type: 'user/message', data: { id: String(data.id || `codex-${event.seq}`), role: 'user', content: textBlocks(data.text), source: { kind: 'user' } }, surfaceOp: 'append' })
+      case 'user/message': {
+        request = undefined
+        const source = data.source?.kind === 'agent-message' ? data.source : { kind: 'user' }
+        out.push({ ...base, type: 'user/message', data: { id: String(data.id || `codex-${event.seq}`), role: 'user', content: textBlocks(data.text), source }, surfaceOp: 'append' })
         break
+      }
       case 'assistant/message':
-        out.push({ ...base, type: 'assistant/message', data: { turn, step: 1, message: { id: String(data.id || `codex-${event.seq}`), role: 'assistant', content: textBlocks(data.text), source: { kind: 'model' } }, stream: [] }, surfaceOp: 'append' })
+        if (request?.message.content.some(block => block.type !== 'reasoning')) request = undefined
+        appendBlock(event, time, { type: 'text', text: String(data.text ?? '') })
         break
-      case 'tool/call':
-        out.push({ ...base, type: 'tool/call', data: { turn, step: 1, callId: String(data.callId ?? ''), name: String(data.name ?? ''), arguments: typeof data.input === 'string' ? data.input : JSON.stringify(data.input ?? {}) } })
+      case 'assistant/reasoning':
+        appendBlock(event, time, { type: 'reasoning', text: String(data.text ?? '') })
         break
-      case 'tool/result':
-        out.push({ ...base, type: 'tool/result', data: { turn, step: 1, message: { id: `codex-${event.seq}`, role: 'tool', toolCallId: String(data.callId ?? ''), content: textBlocks(data.output), source: { kind: 'tool', callId: String(data.callId ?? '') } } }, surfaceOp: 'append' })
+      case 'tool/call': {
+        const callId = String(data.callId ?? '')
+        const call = { name: String(data.name ?? ''), arguments: typeof data.input === 'string' ? data.input : JSON.stringify(data.input ?? {}) }
+        appendBlock(event, time, { type: 'tool-call', id: callId, ...call })
+        if (callId) calls.set(callId, { turn, step })
+        out.push({ ...base, type: 'tool/call', data: { turn, step, callId, ...call } })
         break
+      }
+      case 'tool/result': {
+        const callId = String(data.callId ?? '')
+        const at = calls.get(callId) ?? { turn, step: step || 1 }
+        const message = { id: `codex-${event.seq}`, role: 'tool', toolCallId: callId, content: textBlocks(data.output), source: { kind: 'tool', callId } }
+        out.push({ ...base, type: 'tool/result', data: { ...at, message }, surfaceOp: 'append' })
+        break
+      }
+      case 'token/usage': {
+        // 重复通知的累计值相同；不能用 last 去重，两次独立请求可能恰好同量。
+        if (nativeTurn && data.turn && nativeTurn !== data.turn) break
+        const total = data.total?.total_tokens ?? (isCount(data.total?.input_tokens) && isCount(data.total?.output_tokens)
+          ? data.total.input_tokens + data.total.output_tokens : undefined)
+        if (isCount(total) && total === previousTotal) break
+        previousTotal = total
+        const usage = requestUsage(data.last)
+        if (request && usage) request.usage = usage
+        if (isCount(data.contextWindow) && data.contextWindow > 0) out.push({ ...base, type: 'request/context', data: { contextWindow: data.contextWindow } })
+        request = undefined
+        break
+      }
+      case 'tool/item':
+      case 'item/timing': {
+        // 同一原生条目的结果和时间是一次活动，绝不把它推断成又一次工具调用。
+        const id = data.itemId || data.callId
+        if (!id) break
+        if (!activities.has(id)) {
+          const activity = { turn }
+          activities.set(id, activity)
+          out.push({ ...base, type: 'codex/activity', data: activity })
+        }
+        const activity = activities.get(id)
+        for (const key of ['itemType', 'itemId', 'callId', 'server', 'tool', 'status']) {
+          if (typeof data[key] === 'string') activity[key] = data[key]
+        }
+        if (Number.isSafeInteger(data.exitCode)) activity.exitCode = data.exitCode
+        for (const key of ['durationMs', 'startedAtMs', 'completedAtMs']) if (isCount(data[key])) activity[key] = data[key]
+        break
+      }
+      case 'agent/delegation': {
+        const mode = ['continuable', 'one-shot', 'external'].includes(data.mode) ? data.mode : 'unknown'
+        if (!data.to || !time || (mode === 'continuable' && !data.text)) break
+        const catalog = { childId: data.to, childCreatedAt: time, mode }
+        if (data.label) catalog.name = data.label
+        if (data.text) catalog.label = data.text
+        out.push({ ...base, type: 'subagent/catalog', data: catalog })
+        break
+      }
+      case 'agent/status': {
+        // 排队中的 agent/message 和未终结的状态均不是送达通知。
+        if (!settled.has(data.status) || !data.from || !data.to) break
+        const summary = `${data.label || data.from}: ${data.status}`
+        const source = { kind: 'subagent-settled', form: 'notice', senderSessionId: data.from, recipientSessionId: data.to, status: data.status, summary }
+        out.push({ ...base, type: 'user/message', surfaceOp: 'append', data: { id: `codex-agent-${event.seq}`, role: 'user', content: textBlocks(data.text || summary), source } })
+        break
+      }
       case 'turn/complete':
-        out.push({ ...base, type: 'turn/end', data: { turn, reason: { kind: 'completed' } } })
-        break
       case 'turn/aborted':
-        out.push({ ...base, type: 'turn/end', data: { turn, reason: { kind: 'aborted' } } })
+        request = undefined
+        out.push({ ...base, type: 'turn/end', data: { turn, reason: { kind: event.type === 'turn/complete' ? 'completed' : 'aborted' } } })
         break
       case 'session/compacted':
+        request = undefined
         out.push({ ...base, type: 'compaction/end', data: { compactionId: `codex-${event.seq}`, turn: turn || null } })
         break
       default:
@@ -585,16 +709,96 @@ const epochMs = (value) => {
 }
 
 function codexHeader(session) {
-  return freeze({ version: 4, id: String(session?.id ?? ''), createdAt: epochMs(session?.createdAt), cwd: session?.cwd || undefined, isSeeded: false })
+  const header = { version: 4, id: String(session?.id ?? ''), createdAt: epochMs(session?.createdAt), cwd: session?.cwd || undefined, isSeeded: false }
+  for (const key of ['model', 'reasoningEffort', 'parentId', 'origin', 'agentNickname', 'agentRole']) {
+    if (session?.[key]) header[key] = session[key]
+  }
+  return freeze(header)
 }
 
-export function createSessionQuery(mirror) {
-  const query = (method, params, signal) => hostCall('sessionQuery', method, params, { signal })
+// 钩子与 rollout 的本地轮号不一定从同一轮开始。历史是已落盘的前缀，按 callId
+// 区分请求和结果，只在同轮去重正文；插件领域事件即使早于前缀末尾也要保留。
+export function mergeSessionEvents(history, live = []) {
+  if (!history.length || !live.length) return [...history, ...live]
+  const tools = new Set()
+  const messages = new Set()
+  let end = 0, turn = 0, closed = false
+  const toolKey = e => {
+    const id = e.type === 'tool/call' ? e.data.callId : e.data.message?.toolCallId
+    return id && `${e.type}:${id}`
+  }
+  const textKey = e => `${e.type}:${messageText(e.type === 'user/message' ? e.data : e.data.message)}`
+  for (const event of history) {
+    end = Math.max(end, event.time)
+    switch (event.type) {
+      case 'turn/start': turn = event.data.turn; closed = false; messages.clear(); break
+      case 'turn/end': closed = true; break
+      case 'user/message':
+      case 'assistant/message': messages.add(textKey(event)); break
+      case 'tool/call':
+      case 'tool/result': tools.add(toolKey(event)); break
+    }
+  }
+  const tail = []
+  let nextTurn = turn
+  for (const event of live) {
+    switch (event.type) {
+      case 'tool/call':
+      case 'tool/result': {
+        const key = toolKey(event)
+        if (key && tools.has(key)) continue
+        if (key) tools.add(key)
+        break
+      }
+      case 'turn/start':
+        if (event.time < end || (turn && !closed)) continue
+        nextTurn++
+        closed = false
+        break
+      case 'turn/end':
+        if (event.time < end || closed) continue
+        closed = true
+        break
+      case 'user/message':
+      case 'assistant/message':
+        if (nextTurn === turn && (event.time < end || messages.has(textKey(event)))) continue
+        break
+      case 'compaction/start':
+      case 'compaction/end':
+        if (event.time <= end) continue
+        break
+      default:
+        tail.push(event)
+        continue
+    }
+    tail.push(event.data.turn != null && nextTurn ? { ...event, data: { ...event.data, turn: nextTurn } } : event)
+  }
+  // 原生日志自身的顺序不能按时间重排（例如相同毫秒内并行完成的工具）。
+  const merged = []
+  let index = 0
+  for (const event of history) {
+    while (index < tail.length && tail[index].time < event.time) merged.push(tail[index++])
+    merged.push(event)
+  }
+  return merged.concat(tail.slice(index)).map((event, seq) => freeze({ ...event, seq }))
+}
+
+export function createSessionQuery(mirror, { query = (method, params, signal) => hostCall('sessionQuery', method, params, { signal }) } = {}) {
   const record = (session) => ({ header: codexHeader(session), live: mirror?.sessions.has(String(session?.id)) ?? false, persisted: true, title: session?.title ?? '' })
-  const readSession = async (id) => {
-    const result = await query('readSession', { id: String(id) })
-    if (!result?.session) throw new SessionQueryError(`session not found: ${id}`, 'SESSION_NOT_FOUND')
-    return { session: codexHeader(result.session), inheritedEventCount: 0, events: mapCodexEvents(result.events) }
+  // 同一轮并发读取共用一次宿主调用；完成后立即释放，避免缓存全量日志或陈旧的计数。
+  const pending = new Map()
+  const readSession = async (value) => {
+    const id = String(value)
+    if (!pending.has(id)) {
+      const read = async () => {
+        const result = await query('readSession', { id })
+        if (result?.session?.id !== id) throw new SessionQueryError(`session not found: ${id}`, 'SESSION_NOT_FOUND')
+        return { session: codexHeader(result.session), inheritedEventCount: 0, events: mapCodexEvents(result.events, result.session) }
+      }
+      pending.set(id, read().finally(() => pending.delete(id)))
+    }
+    const read = await pending.get(id)
+    return { ...read, events: [...read.events] }
   }
   return {
     async listSessions(signal) {
@@ -650,29 +854,30 @@ export function createSessionQuery(mirror) {
      * 带上投影的当前值；否则从 Codex 的会话记录读一份 prepared 切面。之后的变化用 sessionProjections.onChanged / session/event 跟。
      */
     async observeSession(id, options = {}) {
-      const live = mirror?.sessions.get(String(id))
-      if (live) {
-        const events = freeze([...live.events])
-        const keys = [...(mirror.projections?.keys() ?? [])]
-        const observation = {
-          source: 'live',
-          header: live.header,
-          inheritedEventCount: 0,
-          events,
-          cursor: events.length ? events[events.length - 1].seq : -1,
-          ...(options?.projectionMode === 'none' || !keys.length ? {} : { projections: { asOfSeq: events.length ? events[events.length - 1].seq : -1, values: Object.fromEntries(keys.map((key) => [key, mirror.stateOf(live, key)])) } }),
-          retain: () => observation,
-          [Symbol.dispose]() {},
-        }
-        return observation
+      let read
+      try { read = await readSession(id) } catch (error) {
+        if (!mirror?.sessions.has(String(id))) throw error
       }
-      const read = await readSession(id)
+      const live = mirror?.sessions.get(String(id))
+      const header = read?.session ?? live.header
+      const events = freeze(mergeSessionEvents(read?.events ?? [], live?.events))
+      const cursor = events.at(-1)?.seq ?? -1
+      // 切面单独回放，不把历史写回有上限的钩子镜像，也不触发 session/created。
+      const snapshot = { header, events }
+      let projections
+      if (options?.projectionMode !== 'none') {
+        projections = tokenUsageSnapshot(events)
+        const keys = [...(mirror?.projections.keys() ?? [])]
+        const values = Object.fromEntries(keys.map(key => [key, mirror.stateOf(snapshot, key)]))
+        projections.values = { ...projections.values, ...values }
+      }
       const observation = {
-        source: 'prepared',
-        header: read.session,
+        source: live ? 'live' : 'prepared',
+        header,
         inheritedEventCount: 0,
-        events: read.events,
-        cursor: read.events.length ? read.events[read.events.length - 1].seq : -1,
+        events,
+        cursor,
+        ...(projections ? { projections } : {}),
         retain: () => observation,
         [Symbol.dispose]() {},
       }
@@ -685,7 +890,10 @@ export function createSessionQuery(mirror) {
     async searchEvents({ query: text, limit, cursor, sessionFilters } = {}) {
       const sessionId = sessionFilters?.find?.((filter) => filter?.kind === 'id')?.values?.[0]
       const page = await query('searchEvents', { query: String(text ?? ''), limit, cursor, ...(sessionId ? { sessionId } : {}) })
-      return { items: (page?.items ?? []).map((item) => ({ sessionId: item.sessionId, event: mapCodexEvents([item.event])[0] ?? null })), nextCursor: page?.nextCursor ?? null }
+      return { items: (page?.items ?? []).map((item) => {
+        const mapped = mapCodexEvents([item.event])
+        return { sessionId: item.sessionId, event: mapped.find(event => event.type === item.event.type) ?? mapped[0] ?? null }
+      }), nextCursor: page?.nextCursor ?? null }
     },
   }
 }

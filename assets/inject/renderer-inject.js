@@ -5008,6 +5008,7 @@
     "使用当前供应商继续？": "使用當前供應商繼續？",
     "使用所选的 ChatGPT 账号登录。": "使用所選的 ChatGPT 帳號登入。",
     "使用更严格隔离的图片解码管线处理用户与工具图片。": "使用更嚴格隔離的圖片解碼管線處理使用者與工具圖片。",
+    "使用精简上下文预测": "使用精簡上下文預測",
     "使用系统选择器": "使用系統選擇器",
     "使用要求": "使用要求",
     "使用说明": "使用說明",
@@ -5448,6 +5449,7 @@
     "在左边列表里点一个任务，或用 ↑ ↓ 切换。": "在左邊列表裡點一個任務，或用 ↑ ↓ 切換。",
     "在手机上用": "在手機上用",
     "在本地实时语音/视觉会话中推送本地画面帧。": "在本機即時語音/視覺會話中推送本機畫面幀。",
+    "在本机保留未采纳的预测": "在本機保留未採納的預測",
     "在本机按计划起会话。": "在本機按計劃起會話。",
     "在本机运行这条命令？": "在本機執行這條命令？",
     "在浏览器或手机上查看 Codex 的会话、发消息、停止，处理命令审批和模型提问，切换模型、权限和计划模式。{0}": "在瀏覽器或手機上檢視 Codex 的會話、發訊息、停止，處理命令審批和模型提問，切換模型、權限和計劃模式。{0}",
@@ -5938,6 +5940,7 @@
     "扇出": "扇出",
     "手动": "手動",
     "手动刷新": "手動重新整理",
+    "手动生成或刷新预测": "手動產生或重新整理預測",
     "手动请求当前 Statsig 客户端重新评估远程配置，并显示 enable_i18n 的结果。": "手動請求當前 Statsig 客戶端重新評估遠端組態，並顯示 enable_i18n 的結果。",
     "手动：只发给选中的那个成员，它答不了也不换；在成员列表里点一下就换成它。": "手動：只發給選中的那個成員，它答不了也不換；在成員列表裡點一下就換成它。",
     "手机上的操作都落到这个 Codex 里。没打开的会话，手机发消息时会自动在这里打开。": "手機上的操作都落到這個 Codex 裡。沒開啟的會話，手機發訊息時會自動在這裡開啟。",
@@ -64369,7 +64372,22 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       { id: "model-whitelist-unlock", name: "模型白名单解锁" },
       { id: "native-fast-unlock", name: "原生 Fast 强制解锁" },
       { id: "native-predictions", name: "原生输入预测", apply(ctx) {
-        window.__codexPlusNativePredictionsRspack?.install(ctx, { resolveRuntime: codexRspackRuntime });
+        window.__codexPlusNativePredictionsRspack?.install(ctx, {
+          resolveRuntime: codexRspackRuntime,
+          options() {
+            const s = codexPlusBackendSettings;
+            const profile = s.activeRelayProfilePublic;
+            return {
+              manual: s.codexAppPredictionManual === true,
+              cache: s.codexAppPredictionCache === true,
+              source: s.modelCatalogSourceIdentity,
+              compact: s.codexAppPredictionCompact === true,
+              managed: s.relayProfilesEnabled === true && profile?.aggregate === false &&
+                ["pureApi", "mixedApi"].includes(profile.relayMode) && profile.protocol === "responses" &&
+                s.activeRelayCodexProvider === s.nativePredictionsProvider,
+            };
+          },
+        });
       } },
       { id: "reported-usage-compaction", name: "按上报用量判断压缩（实验）" },
       { id: "reasoning-collapse", name: "第三方模型回答完自动折叠过程" },
@@ -65850,6 +65868,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
    */
   const codexPlusDshSlotEntries = new Map();
   const codexPlusDshFactories = new Map();
+  const codexPlusDshProjectionHooks = new WeakSet();
   const codexPlusDshSlotListeners = new Set();
   /** 被 renderSlot / renderSlotChain 请求过的插槽名：对不上 Codex++ 位置、也没人渲染的才算「不会显示」。 */
   const codexPlusDshRequestedSlots = new Set();
@@ -66046,6 +66065,57 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
     return { signal, effect, start };
   }
 
+  // 只提供不依赖 dsh 全局状态的基础组件。富文本和代码降级为纯文本，不执行插件提供的 HTML。
+  function codexPlusDshUiPrimitives(React) {
+    const h = React.createElement;
+    const useDismissOnOutsidePointer = (anchor, open, dismiss, panel) => {
+      React.useEffect(() => {
+        if (!open) return;
+        const outside = ({ target }) => {
+          if (!anchor?.current?.contains(target) && !panel?.current?.contains(target)) dismiss?.();
+        };
+        document.addEventListener("pointerdown", outside, true);
+        return () => document.removeEventListener("pointerdown", outside, true);
+      }, [anchor, open, dismiss, panel]);
+    };
+    const Menu = ({ anchor, open, onClose, items = [], selectedId, onSelect }) => {
+      const root = React.useRef(null);
+      const menu = React.useRef(null);
+      useDismissOnOutsidePointer(root, open, onClose);
+      React.useEffect(() => {
+        if (open && menu.current) codexPlusPositionMenuPopover(root.current, menu.current);
+      }, [open]);
+      return h("span", { ref: root, className: "codex-plus-select-menu" }, anchor, open && h("div", {
+        ref: menu, className: "codex-plus-menu-popover codex-plus-select-menu-popover", role: "menu",
+        onKeyDown: (event) => { if (event.key === "Escape") onClose?.(); },
+      }, ...items.map((item) => h("button", {
+        key: item.id, type: "button", className: "codex-plus-menu-item", role: "menuitemradio",
+        "aria-checked": item.id === selectedId, disabled: item.disabled, onClick: () => onSelect?.(item.id),
+      }, item.label ?? item.id))));
+    };
+    const icon = (path) => ({ size = 16, className }) => h("svg", {
+      className, width: size, height: size, viewBox: "0 0 16 16", fill: "none", stroke: "currentColor", "aria-hidden": true,
+    }, h("path", { d: path }));
+    return {
+      Menu, useDismissOnOutsidePointer,
+      Tooltip: ({ children, label }) => h("span", { title: typeof label === "string" ? label : undefined }, children),
+      MarkdownText: ({ text, className }) => h("pre", { className }, text),
+      JsonTree: ({ data, label }) => h("details", { open: true }, h("summary", null, label || "JSON"), h("pre", null, JSON.stringify(data, null, 2))),
+      StateDot: ({ state, size = 8, className }) => h("svg", { className, width: size, height: size, viewBox: "0 0 10 10", "aria-label": state },
+        h("circle", { cx: 5, cy: 5, r: 4, stroke: "currentColor", fill: state === "done" ? "none" : "currentColor" })),
+      IconAgentPresetOutlineRegular: icon("M8 2a3 3 0 1 0 0 6 3 3 0 1 0 0-6M2 14a6 5 0 0 1 12 0"),
+      IconUsersOutlineRegular: icon("M6 2a2.5 2.5 0 1 0 0 5 2.5 2.5 0 1 0 0-5M1 14a5 5 0 0 1 10 0M10 2a2.5 2.5 0 1 1 0 5M11 9q4 1 4 5"),
+      IconChecklistOutlineRegular: icon("M1 4l2 2 3-4M8 5h7M1 11l2 2 3-4M8 12h7"),
+      IconPanelLeftOutlineRegular: icon("M2 2h12v12H2ZM6 2v12"),
+      IconQueueOutlineRegular: icon("M2 3h12M2 8h12M2 13h12"),
+      IconRightUpOutlineRegular: icon("M3 13L13 3M4 3h9v9"),
+      useCodeHighlighter: () => () => undefined,
+      async writeClipboard(text) {
+        try { await navigator.clipboard.writeText(String(text)); return true; } catch { return false; }
+      },
+    };
+  }
+
   async function codexPlusRunDshClient(ctx, modules, options = {}) {
     const packageName = String(options.packageName || ctx.id);
     const libs = await loadCodexPlusReactModules();
@@ -66059,8 +66129,14 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
     const emptyList = { ids: [], byId: {}, phase: "loading", projectionsBySession: {} };
     const toList = (records) => {
       const byId = {};
+      const status = statuses.getSnapshot();
       for (const record of records || []) {
-        byId[record.id] = { sessionId: record.id, agentAvailable: true, updatedAt: Number(record.updatedAt) || 0, running: false, blank: false, cwd: record.cwd || undefined, title: record.title || "" };
+        const { id, parentId, origin, agentNickname, agentRole, model, reasoningEffort } = record;
+        byId[id] = {
+          sessionId: id, parentId, origin, agentNickname, agentRole, model, reasoningEffort,
+          agentAvailable: true, updatedAt: Number(record.updatedAt) || 0, running: status[id] === "running",
+          blank: false, cwd: record.cwd || undefined, title: record.title || agentNickname || "",
+        };
       }
       return { ids: Object.keys(byId), byId, phase: "ready", projectionsBySession: {} };
     };
@@ -66110,11 +66186,24 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
     };
     const sessionList = codexPlusDshSnapshotStore(emptyList, () => {
       if (!stillActive()) return () => {};
+      const stopStatus = statuses.subscribe(() => {
+        const list = sessionList.getSnapshot();
+        const status = statuses.getSnapshot();
+        let byId;
+        for (const id of list.ids) {
+          const running = status[id] === "running";
+          if (list.byId[id].running === running) continue;
+          byId ??= { ...list.byId };
+          byId[id] = { ...list.byId[id], running };
+        }
+        if (byId) sessionList.set({ ...list, byId });
+      });
       void refreshList();
       const stop = startManagedInterval(() => void refreshList(), 15000);
       return () => {
         listGeneration++;
         stop();
+        stopStatus();
       };
     });
     const workspaceList = codexPlusDshSnapshotStore({ items: [], archivedSessionIds: [], pinnedSessionIds: [] });
@@ -66610,7 +66699,33 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       return React.createElement(FactoryOutlet);
     };
     const SessionProvider = ({ children }) => children ?? null;
-    const standardProps = (sessionId) => ({
+    // 同一拓展实例的同一会话共用一次轮询；只在 React 提交订阅后分配，最后退订即丢弃在途结果。
+    const usageStores = new Map();
+    const subscribeUsage = (sessionId, listener) => {
+      if (!stillActive()) return;
+      let store = usageStores.get(sessionId);
+      if (!store) {
+        store = codexPlusDshSnapshotStore(undefined, (set) => {
+          let pending = false;
+          const refresh = async () => {
+            if (pending || !stillActive()) return;
+            pending = true;
+            const result = await connection.rpc.call("/api", "$codexpp/session-projections", { sessionId, keys: ["tokenUsage"] });
+            pending = false;
+            if (result.ok && stillActive() && usageStores.get(sessionId) === store) set(result.value?.values?.tokenUsage);
+          };
+          void refresh();
+          const stop = startManagedInterval(refresh, 5000);
+          return () => {
+            usageStores.delete(sessionId);
+            stop();
+          };
+        });
+        usageStores.set(sessionId, store);
+      }
+      return store.subscribe(listener);
+    };
+    const standardProps = (sessionId, scope) => ({
       renderSlot,
       renderSlotChain,
       SessionProvider,
@@ -66627,14 +66742,29 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       },
       useWorkspaces: () => React.useSyncExternalStore(workspaceList.subscribe, workspaceList.getSnapshot),
       usePanelInfo: () => ({ visible: true }),
-      useProjection: () => undefined,
+      useProjection: (key) => {
+        // 未支持的键也保持 Hook 顺序，不向宿主查询自定义投影或整条时间线。
+        const enabled = key === "tokenUsage" && typeof sessionId === "string" && !!sessionId;
+        const subscribe = React.useMemo(() => (listener) => enabled
+          ? scope.effect(() => subscribeUsage(sessionId, listener)) : () => {}, [enabled, sessionId, scope]);
+        return React.useSyncExternalStore(subscribe, () => enabled && !scope.signal.aborted && stillActive()
+          ? usageStores.get(sessionId)?.getSnapshot() : undefined);
+      },
       renderFactorySlot,
     });
+    const componentProps = (scope, face, extra) => {
+      const props = standardProps(extra.sessionId ?? (codexPlusCurrentSessionId() || undefined), scope);
+      // 父插槽转发整份 props 时，不能把自己的后端和订阅生命周期一并传给别的包。显式注入的 hook 仍可覆盖。
+      codexPlusDshProjectionHooks.add(props.useProjection);
+      const merged = { ...props, ...face, ...extra };
+      if (codexPlusDshProjectionHooks.has(extra.useProjection)) merged.useProjection = face.useProjection ?? props.useProjection;
+      return merged;
+    };
     // 本包登记的、对不上 Codex++ 位置的插槽：全部 apply 后过一会儿还没有任何组件渲染它，才记「不会显示」。
     const unmappedNames = new Set();
 
     let anonymous = 0;
-    const register = (options = {}, Component) => {
+    const register = (scope, options = {}, Component) => {
       const name = String(options?.name || "");
       const target = codexPlusDshSlotMap[name];
       if (typeof Component !== "function" && typeof Component !== "object") {
@@ -66654,7 +66784,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
         }
       }
       const order = Number.isFinite(options.order) ? Number(options.order) : 0;
-      const props = (extra) => ({ ...standardProps(extra.sessionId ?? (codexPlusCurrentSessionId() || undefined)), t, ...face, ...extra });
+      const props = (extra) => componentProps(scope, { t, ...face }, extra);
       const label = typeof options.label === "function" ? options.label() : String(options.label || options.id || packageName);
       const id = `dsh-${name}-${options.id || options.key || ++anonymous}`;
       // 先登记进跨包登记表：父组件的 renderSlot 能渲染它；对得上 Codex++ 位置的再挂到那里。
@@ -66778,7 +66908,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
         return () => codexPlusDshSlotListeners.delete(listener);
       },
       // factory：别的插件经 renderFactorySlot(name, props, { slots }) 渲染，useFactorySlot 取局部子插槽。
-      registerFactory(options = {}, Component) {
+      registerFactory(scope, options = {}, Component) {
         const name = String(options?.name || "");
         if (!name || (typeof Component !== "function" && typeof Component !== "object")) return () => {};
         let face = {};
@@ -66797,9 +66927,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
         } catch {}
         const factory = {
           localSlots: options.slots && typeof options.slots === "object" ? {} : undefined,
-          element: (extra) => React.createElement(Boundary, null, React.createElement(Component, {
-            ...standardProps(codexPlusCurrentSessionId() || undefined), t, store, ...face, ...extra,
-          })),
+          element: (extra) => React.createElement(Boundary, null, React.createElement(Component, componentProps(scope, { t, store, ...face }, extra))),
         };
         return codexPlusDshRegisterValue(codexPlusDshFactories, name, factory, codexPlusDshSlotsChanged);
       },
@@ -66925,7 +67053,11 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
         },
       });
       const services = {
-        slots: scoped(slots, ["register", "inject", "subscribe", "registerFactory"]),
+        slots: {
+          ...scoped(slots, ["inject", "subscribe"]),
+          register: (...args) => scope.effect(() => slots.register(scope, ...args)),
+          registerFactory: (...args) => scope.effect(() => slots.registerFactory(scope, ...args)),
+        },
         locale: scoped(localeService, ["register", "subscribe"]),
         sessions: { ...clientSessions, list: store(sessionList) },
         workspaces: { list: store(workspaceList) },
@@ -66998,10 +67130,11 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       "react/jsx-dev-runtime": libs.jsxRuntime,
       "react-dom": libs.reactDom,
       "react-dom/client": reactDomClient,
+      "@deepseek-ai/dsh-client-ui-primitives": codexPlusDshUiPrimitives(React),
     };
     const require = (name) => {
-      if (name in builtinModules && builtinModules[name]) return builtinModules[name];
-      throw new Error(`dsh 前端插件 require 了 ${name}，Codex++ 只提供 React 与 ReactDOM`);
+      if (Object.hasOwn(builtinModules, name) && builtinModules[name]) return builtinModules[name];
+      throw new Error(`dsh 前端插件 require 了 ${name}，Codex++ 只提供 React、ReactDOM 与部分 dsh UI primitives`);
     };
     // 先求出各模块的插件对象：要用 remote 的话先向宿主半边要一次 typert 描述，remote.<namespace> 才能被 inject。
     const loaded = [];

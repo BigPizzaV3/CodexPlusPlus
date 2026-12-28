@@ -2648,6 +2648,8 @@ pub(crate) enum HelperListener {
     Loopback,
     /// Windows 上 WSL 虚拟网卡的额外监听（#2773）：只放行网关路径，见 [`crate::wsl_network`]。
     Wsl,
+    /// 局域网共享的监听（#4011）：只放行共享路径，见 [`crate::gateway::lan_share`]。
+    Lan,
 }
 
 /// `/diagnostics/log` 单次上报正文上限（256 KiB），避免日志被异常大包撑爆。
@@ -2722,7 +2724,9 @@ async fn dispatch_helper_connection(
 ) -> anyhow::Result<()> {
     // 即使上层传入 Loopback，若实际监听绑定到了非回环地址（如 CODEX_PLUS_HELPER_BIND=0.0.0.0
     // 上的局域网网卡），也降级为受限的非回环通道。
-    let listener = if listener == HelperListener::Loopback
+    let listener = if listener == HelperListener::Lan {
+        HelperListener::Lan
+    } else if listener == HelperListener::Loopback
         && stream
             .local_addr()
             .is_ok_and(|addr| addr.ip().is_loopback())
@@ -2789,7 +2793,8 @@ async fn dispatch_helper_connection(
         serde_json::json!({
             "method": method,
             "path": path,
-            "request_line": request_line,
+            // 局域网请求的查询串可能带设备密钥，不进日志。
+            "request_line": if listener == HelperListener::Lan { "" } else { request_line },
             "remote_addr": remote_addr_text,
             "body_bytes": request.body.len()
         }),
@@ -2797,7 +2802,12 @@ async fn dispatch_helper_connection(
 
     // WSL 网卡上的监听只服务网关：网关逐个请求校验 token；helper 其它接口（状态、设置、听写、
     // 不带 token 的本地协议代理）都只给本机回环用，一律拒绝。
-    if listener == HelperListener::Wsl && !crate::wsl_network::wsl_listener_allows(path) {
+    let allowed = match listener {
+        HelperListener::Loopback => true,
+        HelperListener::Wsl => crate::wsl_network::wsl_listener_allows(path),
+        HelperListener::Lan => crate::gateway::lan_share::listener_allows(path),
+    };
+    if !allowed {
         let body = serde_json::to_vec(&serde_json::json!({
             "status": "forbidden",
             "message": "WSL 网卡上只开放 Codex++ 本地服务接口。"

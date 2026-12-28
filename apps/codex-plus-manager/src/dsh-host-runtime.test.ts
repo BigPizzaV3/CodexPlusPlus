@@ -10,7 +10,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 const hostModule = (file: string) => new URL(`../../../assets/dsh-host/${file}`, import.meta.url).href;
-const { createSettings } = await import(hostModule("settings-services.mjs"));
+const { createSettings, retryBusy } = await import(hostModule("settings-services.mjs"));
 const { createJobs, createSchedule, createStorageDomain } = await import(hostModule("services.mjs"));
 const runNode = promisify(execFile);
 
@@ -247,6 +247,22 @@ it("DSH 多进程并发修改同一目录，任务只交付一次，设置字段
     { all: 15, a: 4, b: 4, c: 4 });
   assert.deepEqual((await readdir(root)).sort(), ["schedules.json", "settings", "storage"]);
   assert.deepEqual(await readdir(join(root, "settings")), ["demo.json"]);
+});
+
+it("DSH 状态文件被其他进程短暂占用时只在 Windows 上重试，一直占用则报错", () => {
+  const busy = (failures: number, code = "EPERM") => {
+    let calls = 0;
+    return { run: () => { if (++calls <= failures) throw Object.assign(new Error(code), { code }); return calls; }, calls: () => calls };
+  };
+  assert.equal(retryBusy(busy(2).run, { platform: "win32" }), 3);
+  for (const [op, options] of [
+    [busy(1), { platform: "linux" }],
+    [busy(1, "ENOSPC"), { platform: "win32" }],
+  ] as const) {
+    assert.throws(() => retryBusy(op.run, options));
+    assert.equal(op.calls(), 1);
+  }
+  assert.throws(() => retryBusy(busy(Infinity, "EBUSY").run, { platform: "win32", timeout: 30 }), { code: "EBUSY" });
 });
 
 it("同一 DSH 宿主中的插件按包共用自己的定时任务目录", async (t) => {

@@ -5,6 +5,24 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "局域网共享": "LAN sharing",
+  "开启后，同一局域网里持有设备密钥的设备可以使用你勾选的供应商，费用算在你的 Key 上。连接是未加密的 HTTP，请只在可信网络中使用。确定开启？": "Devices on the same LAN that hold a device key will be able to use the providers you select, billed to your keys. The connection is unencrypted HTTP, so use it only on a trusted network. Turn it on?",
+  "端口要在 1024 到 65535 之间": "The port must be between 1024 and 65535",
+  "共享中": "Sharing",
+  "还没有设备": "No devices yet",
+  "让其他设备使用本机的供应商": "Let other devices use this computer's providers",
+  "默认关闭。只共享下面勾选的 API Key 供应商，每台设备用单独的密钥，费用算在你的 Key 上。登录账号和订阅不能共享。": "Off by default. Shares only the API key providers selected below. Each device gets its own key, and usage is billed to your keys. Signed-in accounts and subscriptions can't be shared.",
+  "允许局域网设备连接": "Allow LAN devices to connect",
+  "和本机端口分开，只提供共享接口。系统防火墙询问时需要放行。": "Separate from the local port and serves only the sharing API. Allow it if the system firewall asks.",
+  "共享端口": "Sharing port",
+  "共享的供应商": "Shared providers",
+  "没有可以共享的供应商。先在共享供应商里添加一家用 API Key 的。": "No providers can be shared. Add one that uses an API key first.",
+  "设备": "Devices",
+  "设备名": "Device name",
+  "设备名，例如 书房电脑": "Device name, such as Study PC",
+  "复制密钥": "Copy key",
+  "其他设备填写的地址": "Address for other devices",
+  "OpenAI 兼容客户端填这个地址。Claude Code 等 Anthropic 客户端去掉末尾的 /v1。": "Use this address in OpenAI-compatible clients. For Claude Code and other Anthropic clients, drop the trailing /v1.",
   "在 Codex++ 设置页选择新任务模式、新项目目录和可见侧栏项目，收藏消息以便回看": "Choose the mode for new tasks, the folder for new projects and visible sidebar entries in Codex++ settings, and bookmark messages to revisit them.",
   "模型选择器里按供应商分组折叠": "Groups models by provider in the model picker, with collapsible groups",
   "Codex 窗口的皮肤与壁纸": "Skins and wallpapers for the Codex window",
@@ -2696,6 +2714,12 @@ export const EN_PLAIN: Record<string, string> = {
   "没有找到 Codex 应用，请先安装 Codex": "Codex app not found. Install Codex first.",
   "Codex 暂未接入，无法从这里启动": "Codex isn't set up yet, so it can't be launched from here",
   "原生输入预测（实验）": "Native composer predictions (experimental)",
+  "手动生成或刷新预测": "Generate or refresh predictions manually",
+  "默认关闭。在新版输入框的加号旁添加预测按钮，可在旧对话中生成或刷新建议。每次请求可能消耗供应商额度。刷新失败时保留原建议。": "Off by default. Add a prediction button next to the plus in the new composer, including in older conversations. Each request may use provider quota. A failed refresh keeps the previous suggestion.",
+  "在本机保留未采纳的预测": "Keep unused predictions on this device",
+  "默认关闭。新版输入框按供应商和对话在本机加密保留一条建议，总共最多 200 条，无固定过期时间。采纳或新回合后失效，恢复不消耗额度。关闭后停止读写，已有记录保留。": "Off by default. The new composer encrypts one unused suggestion per provider and conversation locally, up to 200 in total, without a fixed expiry. Acceptance or a new turn invalidates it. Restoring uses no quota. Disabling leaves existing records on this device.",
+  "使用精简上下文预测": "Predict with shorter context",
+  "默认关闭。新版输入框改用会话模型，将最近 32 轮内过滤后的问答摘录（最多 32,000 字）另发给当前供应商，可能计费，过滤无法保证完全脱敏。限 Codex++ 管理的单一 Responses 供应商，校验失败时不发请求。": "Off by default. In the new composer, resend filtered excerpts from up to 32 turns (32,000 characters) to the current provider and conversation model. Charges may apply. Filtering may miss sensitive data. Requires one verified Codex++ managed Responses provider.",
   "实验功能，默认关闭。开启客户端的建议显示偏好后，按 Tab 可将灰字填入可编辑草稿。仅适用于使用 API Key / 自定义供应商的本机对话。混合登录需为当前会话使用的自定义 Responses 供应商配置独立认证。每次自动预测会消耗一次该供应商的请求额度。重新启动 Codex 后生效。": "Experimental, off by default. Enable suggestions in Codex and press Tab to accept a prediction as an editable draft. Supports local conversations with an API key or a custom provider. With ChatGPT sign-in, the conversation must use a custom Responses provider with separate credentials. Each prediction consumes one request from that provider’s quota. Restart Codex to apply.",
   "第三方模型回答完自动折叠过程": "Collapse third-party model work after the answer",
   "拿不到远程开关时补开「替我审批」": "Restore \"Approve for me\" when remote flags are unavailable",
@@ -6009,6 +6033,8 @@ export const EN_PLAIN: Record<string, string> = {
 
 // Interpolated strings: tf("前缀 {0}", [x]) -> EN_TEMPLATE["前缀 {0}"] with {0} filled.
 export const EN_TEMPLATE: Record<string, string> = {
+  "移除「{0}」后，它的密钥立即失效。确定移除？": "Removing \"{0}\" disables its key immediately. Remove it?",
+  "「{0}」的密钥只显示这一次，请现在复制：": "The key for \"{0}\" is shown only once. Copy it now:",
   "Claude Code 按钮：{0}": "Claude Code buttons: {0}",
   "Claude Code 工具：{0}": "Claude Code tools: {0}",
   "Claude Code 事件：{0}": "Claude Code events: {0}",

@@ -1746,6 +1746,12 @@ pub struct BackendSettings {
     /// 原生输入预测（实验）：自定义 API 的本机对话使用 Codex 自带的灰字预测与 Tab 接受。默认关。
     #[serde(rename = "codexAppNativePredictions", default)]
     pub codex_app_native_predictions: bool,
+    #[serde(rename = "codexAppPredictionManual", default)]
+    pub codex_app_prediction_manual: bool,
+    #[serde(rename = "codexAppPredictionCache", default)]
+    pub codex_app_prediction_cache: bool,
+    #[serde(rename = "codexAppPredictionCompact", default)]
+    pub codex_app_prediction_compact: bool,
     /// 第三方模型回答完自动折叠过程（#2659）：本地代理给没带阶段标记的助手消息补 `phase`。默认关。
     #[serde(rename = "codexAppThirdPartyReasoningCollapse", default)]
     pub codex_app_third_party_reasoning_collapse: bool,
@@ -2198,6 +2204,9 @@ impl Default for BackendSettings {
             codex_app_native_browser_require_identification: false,
             codex_app_native_fast_unlock: false,
             codex_app_native_predictions: false,
+            codex_app_prediction_manual: false,
+            codex_app_prediction_cache: false,
+            codex_app_prediction_compact: false,
             codex_app_third_party_reasoning_collapse: false,
             codex_app_offline_auto_review: false,
             codex_app_offline_personal_chat: false,
@@ -4611,6 +4620,9 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     merge_bool_setting(target, source, "codexAppNativeBrowserRequireIdentification");
     merge_bool_setting(target, source, "codexAppNativeFastUnlock");
     merge_bool_setting(target, source, "codexAppNativePredictions");
+    merge_bool_setting(target, source, "codexAppPredictionManual");
+    merge_bool_setting(target, source, "codexAppPredictionCache");
+    merge_bool_setting(target, source, "codexAppPredictionCompact");
     merge_bool_setting(target, source, "codexAppThirdPartyReasoningCollapse");
     merge_bool_setting(target, source, "codexAppOfflineAutoReview");
     merge_bool_setting(target, source, "codexAppOfflinePersonalChat");

@@ -8,11 +8,19 @@ async function runtime(services = new Map()) {
   const source = await readFile(new URL("../../../assets/inject/renderer-inject/96-dsh-client.js", import.meta.url), "utf8");
   // 极简的 React：createElement 只记结构，renderTree 把函数组件 / 类组件递归展开成纯数据，测试读结果。
   const Fragment = Symbol("Fragment");
+  const stores: Array<{ subscribe: (notify: () => void) => () => void; get: () => unknown }> = [];
+  const effects: Array<() => void> = [];
   const React = {
     Fragment,
     Component: class { props: any; constructor(props: any) { this.props = props; } },
     createElement: (type: unknown, props: Record<string, unknown> | null, ...children: unknown[]) => ({ type, props: { ...(props ?? {}), children } }),
-    useSyncExternalStore: (_subscribe: unknown, get: () => unknown) => get(),
+    useMemo: (create: () => unknown) => create(),
+    useRef: (current: unknown) => ({ current }),
+    useEffect: (run: () => (() => void) | undefined) => { const cleanup = run(); if (cleanup) effects.push(cleanup); },
+    useSyncExternalStore: (subscribe: (notify: () => void) => () => void, get: () => unknown) => {
+      stores.push({ subscribe, get });
+      return get();
+    },
   };
   const roots: number[] = [];
   const reactDomClient = {
@@ -61,14 +69,19 @@ async function runtime(services = new Map()) {
   const calls: Array<[string, any]> = [];
   const failures: string[] = [];
   const disposers: Array<() => void> = [];
+  const events = new Map<string, Set<(value: unknown) => void>>();
   const ctx = {
     id: "dsh-demo",
     disposed: false,
     locale: { current: "zh-CN", register: () => () => {}, bind: () => (key: string) => key, resolve: (text: string) => text },
     fail: (error: Error) => failures.push(error.message),
     effect: (fn: () => () => void) => { const dispose = fn(); disposers.push(dispose); return dispose; },
-    on: () => () => {},
-    emit() {},
+    on(event: string, handler: (value: unknown) => void) {
+      if (!events.has(event)) events.set(event, new Set());
+      events.get(event)!.add(handler);
+      return () => events.get(event)?.delete(handler);
+    },
+    emit(event: string, value: unknown) { events.get(event)?.forEach((handler) => handler(value)); },
     setTimeout: () => () => {},
     setInterval: (tick: () => void) => { intervals.add(tick); return () => intervals.delete(tick); },
     ask: async (question: any) => ({ value: question.options[1].value, text: null }),
@@ -79,7 +92,7 @@ async function runtime(services = new Map()) {
     registerSidePanel: (definition: any) => { calls.push(["sidePanel", definition]); return () => {}; },
     registerToolView: (definition: any) => { calls.push(["toolView", definition]); return () => {}; },
   };
-  return { ...run, ctx, calls, failures, themeCalls, key, roots, view, intervals };
+  return { ...run, ctx, calls, failures, themeCalls, key, roots, view, intervals, stores, events, effects, documentListeners };
 }
 
 const modules = (plugin: unknown) => [{ id: "demo", factory: () => plugin }];
@@ -521,6 +534,146 @@ describe("dsh 前端插件运行时", () => {
     await assert.rejects(stream.next(), /send interrupted/);
     cleanup.resolve();
     assert.deepEqual(k.failures, []);
+  });
+
+  it("原生父子会话传递编队字段，实时状态跨刷新保留，未订阅时不启动监听", async () => {
+    const child = { parentId: "parent", origin: "subagent", agentNickname: "Scout", agentRole: "worker", model: "demo", reasoningEffort: "high" };
+    const query = { listSessions: async () => [{ id: "parent", title: "Project" }, { id: "child", title: "Review", ...child, internal: "omit" }] };
+    const k = await runtime(new Map([["sessionQuery", { value: query }]]));
+    let sessions: any;
+    await k.run(k.ctx, modules({ apply(ctx: any) { sessions = ctx.sessions; } }));
+    await sessions.refresh();
+    const list = () => sessions.list.getSnapshot().byId;
+    assert.equal(list().parent.title, "Project");
+    for (const [key, value] of Object.entries(child)) assert.equal(list().child[key], value, key);
+    assert.equal(list().child.internal, undefined);
+    assert.equal(k.events.has("agent/status"), false);
+    const stop = sessions.list.subscribe(() => {});
+    k.ctx.emit("agent/status", { sessionId: "child", status: "running" });
+    assert.equal(list().child.running, true);
+    assert.equal(list().parent.running, false);
+    await sessions.refresh();
+    assert.equal(list().child.running, true);
+    k.ctx.emit("agent/status", { sessionId: "child", status: "aborted" });
+    assert.equal(list().child.running, false);
+    stop();
+    assert.equal(k.events.get("agent/status")?.size, 0);
+    assert.equal(k.intervals.size, 0);
+  });
+
+  it("投影只在订阅 tokenUsage 时按会话合并请求；退订重挂丢弃旧响应", async () => {
+    const k = await runtime();
+    const usage = { uncachedInputTokens: 3, cacheReadTokens: 2, cacheWriteTokens: 0, outputTokens: 1 };
+    const slow = deferred<void>();
+    const requests: unknown[] = [];
+    (k.ctx as any).backend = { async call(method: string, payload: any) {
+      requests.push([method, payload]);
+      if (requests.length === 1) {
+        await slow.promise;
+        return { ok: true, value: { values: { tokenUsage: { ...usage, outputTokens: 99 } } } };
+      }
+      return { ok: true, value: { values: { tokenUsage: usage, privateData: "omit" } } };
+    } };
+    let props: any;
+    await k.run(k.ctx, modules({ apply(ctx: any) {
+      ctx.slots.register({ name: "conversation.view" }, (value: any) => { props = value; return null; });
+    } }));
+    const slot = k.calls.find(([kind]) => kind === "slot")![1];
+    slot.render({ container: {}, sessionId: "child" });
+    for (const key of ["contextTimeline", "contextPressure", "privateData", "__proto__"]) {
+      assert.equal(props.useProjection(key), undefined);
+      k.stores.pop()?.subscribe(() => {})();
+    }
+    assert.equal(props.useProjection("tokenUsage"), undefined);
+    const store = k.stores.pop()!;
+    assert.ok(store, "投影须接入 React 的订阅");
+    assert.deepEqual(requests, []);
+    const first = store.subscribe(() => {});
+    const second = store.subscribe(() => {});
+    k.intervals.forEach((tick) => tick());
+    assert.deepEqual(requests, [["rpc", { channel: "/api", endpoint: "$codexpp/session-projections", payload: { sessionId: "child", keys: ["tokenUsage"] } }]]);
+    first();
+    assert.equal(k.intervals.size, 1);
+    second();
+    assert.equal(k.intervals.size, 0);
+    const current = store.subscribe(() => {});
+    await new Promise((done) => setImmediate(done));
+    assert.deepEqual(store.get(), usage);
+    slow.resolve();
+    await new Promise((done) => setImmediate(done));
+    assert.deepEqual(props.useProjection("tokenUsage"), usage);
+    assert.equal(props.useProjection("privateData"), undefined);
+    slot.render({ container: {}, sessionId: "other" });
+    assert.equal(props.useProjection("tokenUsage"), undefined);
+    current();
+    assert.equal(k.intervals.size, 0);
+    assert.deepEqual(k.failures, []);
+  });
+
+  it("跨包子插槽和工厂使用自己的投影订阅，模块卸载不影响另一包的同名会话", async () => {
+    const k = await runtime();
+    const calls: string[] = [];
+    const backend = (owner: string) => ({ async call(_method: string, params: any) {
+      calls.push(`${owner}:${params.payload.sessionId}`);
+      return { ok: true, value: { values: { tokenUsage: { outputTokens: owner === "first" ? 1 : 2 } } } };
+    } });
+    let parent: any;
+    let child: any;
+    let factory: any;
+    await k.run({ ...k.ctx, backend: backend("first") }, modules({ apply(ctx: any) {
+      ctx.slots.register({ name: "conversation.view" }, (props: any) => { parent = props; return null; });
+    } }));
+    const host = await extensionHost(async (path, payload) => path === "/extensions/backend/call"
+      ? { result: await backend("second").call(payload.method, payload.params) } : {});
+    await k.run(host.ctx, modules({ apply(ctx: any) {
+      ctx.slots.register({ name: "demo.child" }, (props: any) => { child = props; return null; });
+      ctx.slots.registerFactory({ name: "demo.factory" }, (props: any) => { factory = props; return null; });
+    } }));
+    k.calls.find(([kind]) => kind === "slot")![1].render({ container: {} });
+    renderTree(parent.renderSlot("demo.child", parent));
+    renderTree(parent.renderFactorySlot("demo.factory", { ...parent, sessionId: "s-2" }));
+    const subscribe = (props: any) => {
+      props.useProjection("tokenUsage");
+      return k.stores.at(-1)!.subscribe(() => {});
+    };
+    const stops = [parent, child, factory].map(subscribe);
+    try {
+      await new Promise((done) => setImmediate(done));
+      assert.deepEqual(calls, ["first:s-1", "second:s-1", "second:s-2"]);
+      assert.equal(child.useProjection("tokenUsage").outputTokens, 2);
+      await host.ctx.dispose();
+      assert.equal(child.useProjection("tokenUsage"), undefined);
+      subscribe(child)();
+      assert.equal(calls.length, 3, "卸载后的回调不能重新开始轮询");
+      assert.equal(parent.useProjection("tokenUsage").outputTokens, 1);
+    } finally {
+      stops.forEach((stop) => stop());
+      await host.ctx.dispose();
+    }
+    assert.deepEqual(host.failures, []);
+    assert.equal(k.intervals.size, 0);
+  });
+
+  it("插件工厂可 require UI primitives，外部点击监听随组件卸载，未知模块仍拒绝", async () => {
+    const k = await runtime();
+    let ui: any;
+    await k.run(k.ctx, [{ id: "sample", factory(require: any) {
+      ui = require("@deepseek-ai/dsh-client-ui-primitives");
+      assert.throws(() => require("@deepseek-ai/unknown"), /require/);
+      return { apply() {} };
+    } }]);
+    assert.deepEqual(k.failures, []);
+    for (const name of ["Tooltip", "Menu", "StateDot", "MarkdownText", "JsonTree", "useCodeHighlighter", "writeClipboard", "IconUsersOutlineRegular"]) {
+      assert.equal(typeof ui[name], "function", name);
+    }
+    let closed = 0;
+    const anchor = { current: { contains: (target: string) => target === "anchor" } };
+    const panel = { current: { contains: (target: string) => target === "panel" } };
+    ui.useDismissOnOutsidePointer(anchor, true, () => closed++, panel);
+    for (const target of ["anchor", "panel", "outside"]) k.documentListeners.get("pointerdown")?.forEach((fn) => fn({ target }));
+    assert.equal(closed, 1);
+    k.effects.forEach((cleanup) => cleanup());
+    assert.equal(k.documentListeners.get("pointerdown")?.size, 0);
   });
 
   it("会话列表丢弃上轮订阅和主动刷新之前的慢查询，最后退订使在途结果失效", async () => {

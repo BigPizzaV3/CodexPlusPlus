@@ -1765,7 +1765,7 @@ fn model_catalog_fingerprint(settings: &BackendSettings) -> String {
 }
 
 /// 只供内部载荷比较连接来源，不向第三方拓展暴露。
-fn model_catalog_source_identity(settings: &BackendSettings) -> String {
+pub(crate) fn model_catalog_source_identity(settings: &BackendSettings) -> String {
     use sha2::{Digest, Sha256};
 
     let profile = settings.active_relay_profile();

@@ -13,7 +13,7 @@
     {
       "name": "01-i18n-tw.generated.js",
       "description": "注入页繁体中文词典（由 assemble-inject-i18n-tw.mjs 生成）",
-      "lines": 3479
+      "lines": 3482
     },
     {
       "name": "01-registry.js",
@@ -298,7 +298,7 @@
     {
       "name": "96-builtin-extensions.js",
       "description": "内置拓展：自带功能挂到拓展内核（可停用、可被 replaces 顶替）、多开身份提示、会话标题中间件",
-      "lines": 543
+      "lines": 558
     },
     {
       "name": "96-project-picker.js",
@@ -323,7 +323,7 @@
     {
       "name": "96-dsh-client.js",
       "description": "dsh 前端插件运行时：用 Codex 的 React 渲染 dsh 插槽组件，映射到 Codex++ 的界面插槽",
-      "lines": 1371
+      "lines": 1486
     },
     {
       "name": "98-scan-schedule.js",

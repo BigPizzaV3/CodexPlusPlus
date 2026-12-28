@@ -29,6 +29,19 @@ test("native predictions is an experimental opt-in shown only on the Codex setti
   assert.match(app, /codexAppNativePredictions: false,/);
 });
 
+test("optional prediction controls are off by default and belong to the native switch", () => {
+  for (const key of ["codexAppPredictionManual", "codexAppPredictionCache", "codexAppPredictionCompact"]) {
+    const option = catalog.items.find((entry: { key: string }) => entry.key === key);
+    assert.equal(option.parent, "native-predictions");
+    assert.equal(option.group, "input");
+    assert.deepEqual(option.surfaces, ["codex"]);
+    assert.ok(app.includes(key + ": false,"));
+    assert.ok(EN_PLAIN[option.title]);
+    assert.equal(EN_PLAIN[option.description], option.descriptionEn);
+    assert.match(option.description, /默认关闭/);
+  }
+});
+
 test("backend loads and saves publish only native prediction flags and the effective provider id", async () => {
   const extract = (fragment: string, name: string) => {
     const body = fragment.match(new RegExp(`^  async function ${name}\\([^]*?^  \\}`, "m"))?.[0];

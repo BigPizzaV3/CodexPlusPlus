@@ -1318,6 +1318,9 @@ pub struct GatewaySettings {
         skip_serializing_if = "crate::gateway::otlp::OtlpSettings::is_default"
     )]
     pub otlp: crate::gateway::otlp::OtlpSettings,
+    /// 局域网共享（#4011）：默认关闭。
+    #[serde(default, skip_serializing_if = "crate::gateway::lan_share::LanShareSettings::is_default")]
+    pub lan_share: crate::gateway::lan_share::LanShareSettings,
     /// 旧版的全局生图模型，读的时候迁移给 Codex（见 [`read_store`]），之后不再写。
     #[serde(default, skip_serializing)]
     pub image_model: String,
@@ -1377,6 +1380,7 @@ impl Default for GatewaySettings {
             dynamic_routing: crate::gateway::dynamic_route::DynamicRoutingSettings::default(),
             tool_output_compression: crate::gateway::tool_compress::ToolOutputCompressionSettings::default(),
             otlp: crate::gateway::otlp::OtlpSettings::default(),
+            lan_share: Default::default(),
             image_model: String::new(),
             app_version: String::new(),
             extra: Map::new(),
@@ -1452,7 +1456,7 @@ impl GatewaySettings {
     /// 模型目录都按这一份算。只读：不能存回 gateway.json。没单独配置过、也没换过视角时原样借用，不复制。
     pub fn for_agent(&self, agent: &ToolId) -> std::borrow::Cow<'_, GatewaySettings> {
         let name = group_owner(agent.as_str());
-        if !self.needs_group_scope(name) {
+        if name != super::lan_share::AGENT_ID && !self.needs_group_scope(name) {
             std::borrow::Cow::Borrowed(self)
         } else {
             std::borrow::Cow::Owned(self.clone().into_agent_scope(agent))
@@ -1462,6 +1466,9 @@ impl GatewaySettings {
     /// 同 [`Self::for_agent`]，拿走所有权、不复制（每个请求现读的设置用它）。
     pub fn into_agent_scope(mut self, agent: &ToolId) -> GatewaySettings {
         let name = group_owner(agent.as_str());
+        if name == super::lan_share::AGENT_ID {
+            return super::lan_share::scope(self);
+        }
         if !self.needs_group_scope(name) {
             return self;
         }

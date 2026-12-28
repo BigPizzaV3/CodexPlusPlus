@@ -1384,6 +1384,13 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
         exportTraces: true, exportMetrics: true, headers: [{ key: "Authorization", value: "********" }], timeoutMs: 5000,
       };
       const demoOtlpStatus = { enabled: true, exportedCount: 42, failedCount: 0, droppedCount: 0, lastExportAtMs: Date.now() - 15_000, lastError: null };
+      if (action.endsWith("LanShare") || action.endsWith("LanDevice")) {
+        return ok({ token: action === "addLanDevice" ? "cpx-lan-demo" : null, lanShare: {
+          enabled: true, port: 57371, running: true, error: null, addresses: ["192.168.1.20"],
+          providers: [{ id: "demo", name: "Demo", shared: true }, { id: "backup", name: "Backup", shared: false }],
+          devices: [{ id: "study", name: L("书房电脑", "Study PC"), createdAtMs: Date.now() }],
+        } }) as T;
+      }
       if (action === "previewToolCompression") {
         return ok({ skippedByWhitelist: false, beforeChars: 6420, afterChars: 1840, savedChars: 4580, estimatedTokensSaved: 1145, strategies: ["strip_ansi", "compact_test_logs"], compressedText: "running 120 tests\n... [Codex++ 已折叠 118 条通过用例] ...\ntest result: ok. 120 passed; 0 failed" }) as T;
       }
