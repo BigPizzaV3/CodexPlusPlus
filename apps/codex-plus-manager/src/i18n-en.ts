@@ -7373,6 +7373,7 @@ export const EN_BACKEND: Record<string, string> = {
   "最近 53 周": "Last 53 weeks",
   "查看筛选内的请求": "View filtered requests",
   "没有匹配的请求记录": "No matching requests recorded",
+  "历史": "History",
   "走势": "Trends",
   "日历": "Calendar",
   "额度视图": "Quota view",

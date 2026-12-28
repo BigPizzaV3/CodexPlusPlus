@@ -300,7 +300,7 @@ function QuotaChart({ entry, history, windows, values, localIntervals, now }: { 
           event.currentTarget.querySelector<HTMLButtonElement>(`[data-view="${next}"]`)?.focus();
           choosePage(next);
         }}>
-        {([{ id: "history", label: locale === "en-US" ? "History" : "历史", Icon: ChartColumn }, { id: "trend", label: "走势", Icon: ChartLine }, { id: "calendar", label: "日历", Icon: CalendarDays }] as const).map(({ id, label, Icon }) =>
+        {([{ id: "history", label: "历史", Icon: ChartColumn }, { id: "trend", label: "走势", Icon: ChartLine }, { id: "calendar", label: "日历", Icon: CalendarDays }] as const).map(({ id, label, Icon }) =>
           <button key={id} type="button" role="tab" id={`${tooltipId}-${id}`} data-view={id} aria-selected={page === id}
             aria-controls={`${tooltipId}-panel`} data-active={page === id} tabIndex={page === id ? 0 : -1} onClick={() => choosePage(id)}>
             <Icon aria-hidden="true" />{t(label)}
