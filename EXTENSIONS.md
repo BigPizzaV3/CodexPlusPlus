@@ -639,11 +639,16 @@ codexPlus.extension({ inject: ["sessionQuery"], async apply(ctx) {
 | `project(id, { init, apply })` | 把事件日志折叠成状态：`apply(state, event)` 返回新状态 |
 | `observeSession(id, handler, { intervalMs?, fromSeq? })` | 订阅新事件（默认从当前末尾开始，每 2 秒增量读），返回撤销函数；页面与后台可用 |
 
-- 会话：`{ id, title, cwd, model, createdAt, updatedAt, archived, preview, gitBranch }`。
+- 会话：`{ id, title, cwd, model, createdAt, updatedAt, archived, preview, gitBranch }`。原生子代理会话另可用
+  `origin: "subagent"`、`parentId` 关联父会话；`agentNickname`、`agentRole`、`reasoningEffort` 缺少记录时为 `null`。
 - 事件：`{ type, seq, time, data }`。`type` 有 `turn/start`、`user/message`、`assistant/message`（`data.phase`）、
   `assistant/reasoning`（只有摘要）、`tool/call`（`name`、`callId`、`input`）、`tool/result`（`callId`、`output`）、
   `turn/complete`（`durationMs`、`lastMessage`）、`turn/aborted`（`reason`）、`token/usage`（`total`、`last`、`contextWindow`）、
   `session/compacted`。
+  原生日志还可提供 `agent/delegation`、`agent/message`、`agent/status`（`from`、`to`、`status`）；
+  `queued` 只表示已入队，不能据此判定对方已收到。`session/event` 中的协作状态与下方的 `ctx.on("agent/status")` 回合状态不是同一个事件。
+  `tool/item` 提供完成条目的摘要，`item/timing` 只在起止时间齐全时返回，不能把整轮耗时当作模型生成时长。
+  `token/usage.last` 是单次用量，`total` 是累计快照，不要把多次 `total` 相加。
   Codex 注入的环境上下文、开发者消息、加密推理不返回；单条文本超过 2 万字截断。
 - 全程只读：数据库只读打开，rollout 文件只读。
 
@@ -967,6 +972,14 @@ codexPlus.extension((ctx) => {
 （`ctx.emit` / `serial` / `waterfall` …）跨包也能收到；包导出的 `./typert` 会自动登记，前端半边用 `ctx.remote.<namespace>.<method>()` 调；
 `ctx.webServer.registerUpgrade` 注册的 WebSocket 经 `/ext/dsh-<插件>/<路径>` 可用（Host 必须是本机回环地址，网页只接受同源）。
 支持情况见 `docs/plans/2026-10-30-dsh-plugin-import-design.md`（第 14 节是最新一期）。
+
+配套脚本把 `fetch('api/…')` 和 `fetch('/api/…')` 都交给该插件注册的路由，绝对 URL 仍走浏览器。
+旧插件如需更新配套脚本，在管理器重新分析并同步插件即可。前端可加载 `@deepseek-ai/dsh-client-ui-primitives`
+的部分基础组件，Markdown 和代码以纯文本显示，不提供完整的 dsh 主题或语法高亮。
+
+宿主行声明 `sessionQuery` 并注册连接后，会话插槽的 `useProjection('tokenUsage')` 可读取已记录的
+`uncachedInputTokens`、`cacheReadTokens`、`cacheWriteTokens` 和 `outputTokens`。只读该内置投影，
+不转发其他插件投影；没有可靠用量时返回 `undefined`。这些计数不是计费账单。
 
 ### 拓展间服务
 

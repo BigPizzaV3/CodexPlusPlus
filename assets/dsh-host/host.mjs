@@ -24,7 +24,7 @@ import { createLoader, createSessionPersistence, createSettings } from './settin
 import {
   AgentRegistry, MIRROR_SERVICES, messageText, SUPPORTED_SERVICES, SessionMirror, createCredentials, createFs, createJobs, createLlm, createSchedule,
   createApproval, createAttachments, createFileReferences, createGoals, createPlanMode, createSubagents, PLAN_MODE_WRITE_TOOLS, createSessionTelemetry, createSessionTitle, createShellEnv, createSpillStore, createStorage, createTokenMeter, createSessionQuery, createShell, createStorageDomain, createSubprocess, createUserQuestions, createWeb, createWebhookRuntime,
-  createWorkspaceRegistry,
+  createWorkspaceRegistry, tokenUsageSnapshot,
 } from './services.mjs'
 
 const HOST_VERSION = '6'
@@ -739,7 +739,7 @@ function createPluginScope() {
 }
 
 export class Host {
-  /** @param {{ mirrorDir?: string }} options mirrorDir：会话镜像落盘目录（钩子常驻进程给；MCP / 分析进程不给，只在内存里）。 */
+  /** @param {{ mirrorDir?: string, nativeSessionQuery?: Function }} options mirrorDir：会话镜像落盘目录（钩子常驻进程给；MCP / 分析进程不给，只在内存里）。 */
   constructor(options = {}) {
     /** name → { def, pluginKey } */
     this.tools = new Map()
@@ -772,6 +772,8 @@ export class Host {
     this.mcpResources = new Map()
     const emit = (event, args) => this.emitEvent(event, args)
     this.mirror = new SessionMirror({ dataDir: options.mirrorDir, emit })
+    this.sessionQuery = createSessionQuery(this.mirror, { query: options.nativeSessionQuery })
+    this.projectionReaders = new Set()
     /** 插件经 ctx.webhookRuntime 注册的规则（配套拓展包的后台把 /webhook/<kind> 请求转过来）。 */
     this.webhooks = createWebhookRuntime()
     this.agentRegistry = new AgentRegistry({ mirror: this.mirror, emit, serial: (event, args) => this.serial(event, args) })
@@ -960,7 +962,7 @@ export class Host {
     }
     this.shared = {
       sessions,
-      sessionQuery: createSessionQuery(mirror),
+      sessionQuery: this.sessionQuery,
       sessionProjections,
       agents: this.agentRegistry.service(),
       llm: createLlm(),
@@ -1351,6 +1353,25 @@ export class Host {
   async runRpc({ channel, endpoint, payload } = {}) {
     const key = String(channel ?? '')
     const target = String(endpoint ?? '')
+    if (key === '/api' && target === '$codexpp/session-projections') {
+      // bridge 已按包校验启用状态和 connection 映射。只允许仍在作用域内的会话读取行，
+      // 不接受任意投影名，不取插件自定义的同名投影，也不把原始日志或异常送往客户端。
+      const unavailable = { ok: false, error: { code: 'UNAVAILABLE', message: '会话用量不可用', details: {} } }
+      const canRead = () => !this.disposed && [...this.projectionReaders].some(state =>
+        !state.scope.closed && state.mappings.includes(CONNECTION_TARGET) && this.findService('sessionQuery', state) === undefined)
+      if (!canRead()) return unavailable
+      const { sessionId, keys } = payload ?? {}
+      if (typeof sessionId !== 'string' || !sessionId.trim() || !Array.isArray(keys) || keys.length !== 1 || keys[0] !== 'tokenUsage') {
+        return { ok: false, error: { code: 'INVALID_ARGUMENT', message: '需要 sessionId 和 tokenUsage', details: {} } }
+      }
+      try {
+        const { events } = await this.sessionQuery.readSession(sessionId)
+        if (!canRead()) return unavailable
+        return { ok: true, value: tokenUsageSnapshot(events) }
+      } catch {
+        return unavailable
+      }
+    }
     // typert：`/api` 通道上登记过的 endpoint 由宿主按调用描述派发（同 dsh 的 Typert Gateway 拦截 /api）。
     if (key === '/api' && target === '$codexpp/typert-descriptors') return { ok: true, value: this.typertDescriptors() }
     if (key === '/api' && this.typertInvocations.has(target)) {
@@ -2360,7 +2381,7 @@ export class Host {
     const mirrorNotes = {
       sessions: 'ctx.sessions 是 Codex 会话的镜像（由 Codex 钩子事件生成）：没有模型的流式内容与推理，Codex 自己的会话日志请用 sessionQuery',
       agents: 'ctx.agents 里的 agent 是 Codex 会话的替身：steer / inject 在钩子里翻成补充上下文或要求继续，钩子之外经 Codex++ 往会话里插话',
-      sessionProjections: 'sessionProjections 在会话镜像上折叠；客户端 useProjection 视图不提供',
+      sessionProjections: 'sessionProjections 在镜像上折叠；observeSession 合并原生历史。声明 sessionQuery 并注册连接的插件可读取客户端 tokenUsage 投影',
       llm: 'ctx.llm.stream 经 Codex++ 协议代理边收边吐，工具调用与用量在回复结束时给出；registerAdapter 注册的供应商只给宿主进程里的 ctx.llm 用，Codex 自己的请求不经过它',
       fs: 'ctx.fs 是本机文件系统，不做沙箱与「先读后写」策略',
       shell: 'ctx.shell 用本机 shell 执行，不做沙箱',
@@ -2443,6 +2464,10 @@ export class Host {
       }
     } catch (error) {
       record.notes.push(`typert 清单登记失败：${errorText(error)}`)
+    }
+    if ([...inject.required, ...inject.optional].includes('sessionQuery')) {
+      this.projectionReaders.add(state)
+      state.scope.track(() => this.projectionReaders.delete(state))
     }
     if (options.afterReady) options.afterReady.push(() => this.describeRow(record, state, plugin))
     else await this.describeRow(record, state, plugin)
