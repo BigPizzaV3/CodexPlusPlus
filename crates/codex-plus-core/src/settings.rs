@@ -1746,6 +1746,8 @@ pub struct BackendSettings {
     /// 原生输入预测（实验）：自定义 API 的本机对话使用 Codex 自带的灰字预测与 Tab 接受。默认关。
     #[serde(rename = "codexAppNativePredictions", default)]
     pub codex_app_native_predictions: bool,
+    #[serde(rename = "codexAppPredictionManual", default)]
+    pub codex_app_prediction_manual: bool,
     #[serde(rename = "codexAppPredictionCache", default)]
     pub codex_app_prediction_cache: bool,
     /// 第三方模型回答完自动折叠过程（#2659）：本地代理给没带阶段标记的助手消息补 `phase`。默认关。
@@ -1755,6 +1757,8 @@ pub struct BackendSettings {
     /// 自动审批入口被隐藏；审批请求本身走当前供应商。默认关。
     #[serde(rename = "codexAppOfflineAutoReview", default)]
     pub codex_app_offline_auto_review: bool,
+    #[serde(rename = "codexAppOfflinePersonalChat", default)]
+    pub codex_app_offline_personal_chat: bool,
     /// Statsig 界面增强：强制几项远程开关（隐藏升级/额度推销、放宽网络与流式超时、补开记忆）。
     /// 只改本机界面与超时参数，服务端能力不变。默认关。
     #[serde(rename = "codexAppStatsigOverrides", default)]
@@ -2198,9 +2202,11 @@ impl Default for BackendSettings {
             codex_app_native_browser_require_identification: false,
             codex_app_native_fast_unlock: false,
             codex_app_native_predictions: false,
+            codex_app_prediction_manual: false,
             codex_app_prediction_cache: false,
             codex_app_third_party_reasoning_collapse: false,
             codex_app_offline_auto_review: false,
+            codex_app_offline_personal_chat: false,
             codex_app_statsig_overrides: false,
             codex_app_statsig_gate_overrides: BTreeMap::new(),
             codex_app_reported_usage_compaction: false,
@@ -4611,9 +4617,11 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     merge_bool_setting(target, source, "codexAppNativeBrowserRequireIdentification");
     merge_bool_setting(target, source, "codexAppNativeFastUnlock");
     merge_bool_setting(target, source, "codexAppNativePredictions");
+    merge_bool_setting(target, source, "codexAppPredictionManual");
     merge_bool_setting(target, source, "codexAppPredictionCache");
     merge_bool_setting(target, source, "codexAppThirdPartyReasoningCollapse");
     merge_bool_setting(target, source, "codexAppOfflineAutoReview");
+    merge_bool_setting(target, source, "codexAppOfflinePersonalChat");
     merge_bool_setting(target, source, "codexAppStatsigOverrides");
     if let Some(map) = source
         .get("codexAppStatsigGateOverrides")
@@ -7581,6 +7589,19 @@ experimental_bearer_token = "sk-existing""#
             guarded.hidden_sidebar_agents,
             vec!["claude".to_string(), "claude-desktop".to_string()]
         );
+    }
+
+    #[test]
+    fn settings_store_update_persists_offline_personal_chat_flag() {
+        let store = SettingsStore::new(temp_dir().join("settings.json"));
+        let old: BackendSettings =
+            serde_json::from_value(json!({ "enhancementsEnabled": true })).unwrap();
+        assert!(!old.codex_app_offline_personal_chat);
+        store.save(&old).unwrap();
+        for enabled in [true, false] {
+            store.update(json!({ "codexAppOfflinePersonalChat": enabled })).unwrap();
+            assert_eq!(store.load().unwrap().codex_app_offline_personal_chat, enabled);
+        }
     }
 
     #[test]

@@ -1510,6 +1510,15 @@ fn gateway_end_to_end() {
     assert_eq!(error["type"], "error");
     assert_eq!(error["error"]["type"], "invalid_request_error");
     assert!(good_seen.lock().unwrap().is_empty(), "400 不应切到其它成员");
+    // 响应读完时上一条失败记录可能仍在写入，先等它完成再发下一条。
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !codex_plus_core::gateway::activity::snapshot().agents.iter().any(|a| {
+            a.agent == "claude" && a.in_flight.is_empty()
+                && a.last.as_ref().is_some_and(|r| r.steps.last().is_some_and(|s| s.status == Some(400)))
+        }) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await.expect("400 路由记录应在下一次请求前完成");
     let (status, text) = post(port, "/gw/claude/v1/messages", token, &claude_request(true)).await;
     assert_eq!(status, 200, "{text}");
     assert!(text.contains("备用成员"), "{text}");
@@ -1530,7 +1539,7 @@ fn gateway_end_to_end() {
                 .iter()
                 .find(|agent| agent.agent == "claude")
                 .expect("claude 有路由动态");
-            if claude.in_flight.is_empty() {
+            if claude.in_flight.is_empty() && claude.last.as_ref().is_some_and(|r| r.result == "answered") {
                 break activity;
             }
             assert!(

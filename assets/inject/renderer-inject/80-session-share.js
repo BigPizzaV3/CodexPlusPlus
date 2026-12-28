@@ -316,7 +316,7 @@
       .replaceAll("'", "&#39;");
   }
 
-  function confirmDelete(title, hostId = "local", uncreated = false) {
+  function confirmDelete(title, hostId = "local", uncreated = false, loaded = false) {
     document.querySelectorAll(".codex-delete-confirm-overlay").forEach((node) => {
       node.__codexDeleteConfirmCleanup?.();
       node.remove();
@@ -328,7 +328,7 @@
       overlay.innerHTML = `
         <div class="codex-delete-confirm-content" role="dialog" aria-modal="true" aria-label="删除会话">
           <div class="codex-delete-confirm-title">删除会话</div>
-          <div class="codex-delete-confirm-message">删除“${escapeHtml(title)}”？${uncreated ? "这将关闭尚未创建成功的会话，无法撤销。" : hostId !== "local" ? "这将永久删除远端任务及其子任务，无法撤销。" : ""}</div>
+          <div class="codex-delete-confirm-message">删除“${escapeHtml(title)}”？${uncreated ? "这将关闭尚未创建成功的会话，无法撤销。" : hostId !== "local" ? "这将永久删除远端任务及其子任务，无法撤销。" : loaded ? "Codex 还在使用这个会话，只能由 Codex 永久删除，它的子任务也会一起删除，无法撤销。" : ""}</div>
           <div class="codex-delete-confirm-actions">
             <button type="button" data-codex-delete-cancel="true">取消</button>
             <button type="button" data-codex-delete-confirm="true">删除</button>
@@ -664,7 +664,12 @@
       }
       releaseDeleteFocus(row, button);
       const requestContext = { wasCurrent: !archived && isCurrentSessionRow(row, ref), locationHref: window.location.href };
-      const result = await postJson("/delete", ref) ?? { status: "failed" };
+      let result = await postJson("/delete", ref) ?? { status: "failed" };
+      if (ref.host_id === "local" && result.status === "writer_busy") {
+        // 后端什么都没改。交给 Codex 删就没有备份了，即使开了「不再确认」也要再问一次。
+        if (!await confirmDelete(ref.title, ref.host_id, false, true)) return;
+        result = await deleteLoadedLocalSession(ref);
+      }
       const matchesRequest = !result.session_id || result.session_id === ref.session_id
         || (ref.host_id === "local" && result.session_id === ref.session_id.replace(/^local:/, ""));
       if (result.status === "server_deleted" || result.status === "local_deleted") {

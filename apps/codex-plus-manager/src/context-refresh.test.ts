@@ -43,8 +43,17 @@ function runtime() {
     ref: null as null | { session_id: string; title: string; host_id?: string | null },
   };
   const trigger = { getBoundingClientRect: () => ({ width: 80 }), querySelector: () => ({ textContent: view.label }) };
-  const composer = { getBoundingClientRect: () => ({ width: 300 }), querySelectorAll: () => [trigger],
-    getAttribute: () => view.placement };
+  const newComposer = () => ({ isConnected: true, getBoundingClientRect: () => ({ width: 300 }),
+    querySelectorAll: () => [trigger], getAttribute: () => view.placement });
+  let composer = newComposer();
+  const observers = new Set<() => void>();
+  // Codex 换页时整个输入框节点都会换掉。
+  const navigate = (placement: string, id: string) => {
+    composer.isConnected = false;
+    composer = newComposer();
+    Object.assign(view, { placement, id });
+    for (const notify of [...observers]) notify();
+  };
   const events: string[] = [];
   const diagnostics: { event: string; detail: any }[] = [];
   const startNow = Date.now();
@@ -88,7 +97,15 @@ function runtime() {
     document: {
       querySelectorAll: () => [composer],
       // 侧栏选中项始终标着本机：归属不能再从它推断。
-      querySelector: () => ({ getAttribute: () => "local" }),
+      querySelector: (selector: string) => selector.includes('data-composer-placement="home"')
+        ? (view.placement === "home" ? composer : null) : { getAttribute: () => "local" },
+      documentElement: {},
+    },
+    MutationObserver: class {
+      notify: () => void;
+      constructor(callback: () => void) { this.notify = () => callback(); }
+      observe() { observers.add(this.notify); }
+      disconnect() { observers.delete(this.notify); }
     },
     codexPlusCurrentSessionId: () => view.id,
     currentSessionRef: () => view.ref ?? { session_id: view.id, title: "", host_id: view.host },
@@ -113,12 +130,12 @@ function runtime() {
     sendCodexPlusDiagnostic(event: string, detail: any) { diagnostics.push({ event, detail }); },
   });
   vm.runInContext(reload + helpers
-    + "\nglobalThis.api = { prepare: prepareCodexThreadContextStart, preload: typeof preloadCodexThreadColdContext === 'function' ? preloadCodexThreadColdContext : null, note: noteCodexThreadRuntimeContext, refresh: refreshCodexThreadModelBeforeTurn, session: codexSessionContextService() };", context);
+    + "\nglobalThis.api = { home: codexSetHomeContext, open: preloadCodexThreadColdContext, prepare: prepareCodexThreadContextStart, preload: typeof preloadCodexThreadColdContext === 'function' ? preloadCodexThreadColdContext : null, note: noteCodexThreadRuntimeContext, refresh: refreshCodexThreadModelBeforeTurn, session: codexSessionContextService() };", context);
   const api = context.api;
   const client = { hostId: "local" };
   const turn = { threadId: "thread", collaborationMode: { settings: { model: "selected", reasoning_effort: "max" } } };
   const refresh = () => api.refresh(client, send, "turn/start", turn, { clientUserMessageId: "user-message" });
-  return { api, context, calls, state, snapshot, send, client, turn, refresh, view, events, storage, diagnostics, elapsed: () => now - startNow };
+  return { api, context, calls, state, snapshot, send, client, turn, refresh, view, events, storage, diagnostics, navigate, observers, elapsed: () => now - startNow };
 }
 
 describe("runtime context refresh", () => {
@@ -202,7 +219,7 @@ describe("runtime context refresh", () => {
     assert.equal(env.calls.filter((call) => call.method === "thread/loaded/list").length, 3);
   });
 
-  it("does not send, cache or lose a deferred edit if another subscriber prevents unloading", async () => {
+  it("restores the subscription and sends once on the old window until a cold load", async () => {
     const env = runtime();
     env.state.status = "active";
     await env.api.session.set("thread", "selected", 400000);
@@ -212,13 +229,77 @@ describe("runtime context refresh", () => {
       await env.refresh();
       await env.send("turn/start", env.turn, {});
     };
-    await assert.rejects(submit(), /重启 Codex.*恢复默认/);
-    assert.equal(env.context.window.__codexPlusThreadContexts.size, 0);
-    assert.deepEqual(env.state.sentWindows, []);
-    assert.equal(env.api.session.read().override, 400000);
-    env.state.unloadPolls = 1;
     await submit();
-    assert.deepEqual(env.state.sentWindows, [400000]);
+    assert.equal(env.state.unsubscribed, false);
+    assert.equal(env.context.window.__codexPlusThreadContexts.size, 0);
+    assert.deepEqual(env.state.sentWindows, [131072]);
+    assert.equal(env.api.session.read().override, 400000);
+    await submit();
+    assert.equal(env.calls.filter(c => c.method === "thread/unsubscribe").length, 1);
+    env.state.unloaded = true;
+    await submit();
+    assert.deepEqual(env.state.sentWindows, [131072, 131072, 400000]);
+  });
+
+  it("uses the saved window on a cold desktop open without warming unrelated sessions", async () => {
+    const env = runtime();
+    const open = (id: string, host = "local") => env.api.open({ conversationId: id }, host,
+      async (method: string, params: any, options: any) => {
+        const result = await env.send(method, params, options);
+        if (method === "thread/read") Object.assign(result.thread!, { id, model: "selected" });
+        return result;
+      });
+    await env.api.session.set("thread", "selected", 500000);
+    await open("other", "remote");
+    await open("thread", "remote");
+    assert.equal(env.calls.length, 0);
+    await open("thread");
+    assert.deepEqual(env.calls.map(c => c.method), ["thread/read"]);
+    env.state.unloaded = true;
+    await open("thread");
+    assert.equal(env.state.nativeWindow, 500000);
+    assert.equal(await env.refresh(), null);
+    assert.equal(env.calls.some(c => c.method === "thread/unsubscribe"), false);
+  });
+
+  it("checks later loaded pages before accepting a new window", async () => {
+    const env = runtime();
+    env.state.unloadPolls = Infinity;
+    await env.api.session.set("thread", "selected", 500000);
+    let nextPages = 0;
+    const paged = async (method: string, params: any, options: any) => {
+      if (method === "thread/loaded/list") {
+        if (!params.cursor) return { data: ["other"], nextCursor: "more" };
+        assert.equal(params.cursor, "more");
+        nextPages++;
+      }
+      return env.send(method, params, options);
+    };
+    assert.equal(await env.api.refresh(env.client, paged, "turn/start", env.turn, {}), false);
+    assert.ok(nextPages > 0);
+    assert.equal(env.state.unsubscribed, false);
+    assert.equal(env.context.window.__codexPlusThreadContexts.size, 0);
+    assert.equal(env.state.nativeWindow, 131072);
+  });
+
+  it("never sends with a lost or mismatched subscription on timeout", async () => {
+    for (const invalid of ["missing", "wrong", "busy", "provider"]) {
+      const env = runtime();
+      env.state.unloadPolls = Infinity;
+      await env.api.session.set("thread", "selected", 500000);
+      const send = Object.assign(env.send, {
+        restore: async () => {
+          if (invalid === "missing") throw new Error("lost subscription");
+          return {
+            thread: { id: invalid === "wrong" ? "other" : "thread", status: { type: invalid === "busy" ? "active" : "idle" } },
+            modelProvider: invalid === "provider" ? "other" : "fixture",
+          };
+        },
+      });
+      await assert.rejects(env.api.refresh(env.client, send, "turn/start", env.turn, {}), /lost subscription|无法确认会话/);
+      assert.deepEqual(env.state.sentWindows, []);
+      assert.equal(env.context.window.__codexPlusContextRefreshPending.size, 0);
+    }
   });
 
   it("rejects sending when the native startup catalog is missing the selected model", async () => {
@@ -364,13 +445,19 @@ describe("runtime context refresh", () => {
     assert.equal(env.storage.size, 1);
   });
 
-  it("does not promise to apply an explicit edit before the first turn is persisted", async () => {
+  it("keeps a late edit pending without blocking the first unsaved turn", async () => {
     const env = runtime();
     env.state.turns = 0;
     await env.api.session.set("thread", "selected", 250000);
-    await assert.rejects(env.refresh(), /尚未保存首轮/);
+    assert.equal(await env.refresh(), false);
     assert.deepEqual(env.calls.map((call) => call.method), ["thread/read", "model/list", "thread/turns/list"]);
     assert.equal(env.api.session.read().override, 250000);
+    assert.equal(env.context.window.__codexPlusThreadContexts.size, 0);
+    await env.send("turn/start", env.turn, {});
+    env.state.turns = 1;
+    assert.equal(await env.refresh(), true);
+    await env.send("turn/start", env.turn, {});
+    assert.deepEqual(env.state.sentWindows, [131072, 250000]);
   });
 
   it("ignores undated and expired overrides and bounds storage", async () => {
@@ -395,6 +482,55 @@ describe("runtime context refresh", () => {
     assert.equal(env.storage.has('codex-plus:thread-context:["undated","selected"]'), false);
     assert.equal(env.storage.has('codex-plus:thread-context:["other-255","selected"]'), false);
     assert.equal(session.read().override, 200000);
+  });
+
+  it("applies the home choice to the matching local composer only and binds it on success", async () => {
+    const env = runtime();
+    env.view.placement = "home";
+    env.api.home("selected", 650000);
+    const prepare = (model: string, host = "local", composer = true) =>
+      env.api.prepare("thread/start", { model }, host, null, composer);
+    assert.equal((await prepare("selected", "remote")).config, undefined);
+    assert.equal((await prepare("other")).config.model_context_window, 65536);
+    assert.equal((await prepare("selected", "local", false)).config.model_context_window, 131072);
+    const params = await prepare("selected");
+    assert.equal(params.config.model_context_window, 650000);
+    assert.equal(params.config.thread_unload_delay_secs, 0);
+    assert.equal(params.config.model_auto_compact_token_limit, Math.floor(650000 * (117964 / 131072)));
+    assert.equal(env.storage.size, 0);
+    env.api.note("thread/start", params, { thread: { id: "thread" } }, "local");
+    assert.equal((await prepare("selected")).config.model_context_window, 131072);
+    env.view.placement = "thread";
+    assert.equal(env.api.session.read().override, 650000);
+    assert.equal(await env.refresh(), null);
+  });
+
+  it("keeps the home choice when sending replaces the home composer before the start request", async () => {
+    const env = runtime();
+    Object.assign(env.view, { placement: "home", id: "" });
+    env.api.home("selected", 700000);
+    env.navigate("thread", "");
+    const params = await env.api.prepare("thread/start", { model: "selected" }, "local", null, true);
+    assert.equal(params.config.model_context_window, 700000);
+    env.api.note("thread/start", params, { thread: { id: "thread" } }, "local");
+    env.view.id = "thread";
+    assert.equal(env.api.session.read().override, 700000);
+    env.navigate("thread", "thread");
+    assert.equal(env.observers.size, 0, "the finished choice is no longer watched");
+  });
+
+  it("drops the home choice after leaving home without sending", async () => {
+    const env = runtime();
+    const start = async () => (await env.api.prepare("thread/start", { model: "selected" }, "local", null, true))
+      .config.model_context_window;
+    Object.assign(env.view, { placement: "home", id: "" });
+    env.api.home("selected", 700000);
+    env.navigate("thread", "existing");
+    assert.equal(await start(), 131072, "a start from an existing thread never takes the home choice");
+    env.navigate("home", "");
+    assert.equal(env.api.session.read().override, null);
+    env.navigate("thread", "");
+    assert.equal(await start(), 131072, "the next home composer showed the default window");
   });
 
   it("configures a fresh thread before its first turn without unloading it", async () => {
@@ -912,22 +1048,15 @@ describe("runtime context refresh", () => {
     assert.equal(restores[0].config.model_context_window, undefined);
   });
 
-  it("restores subscription and gives an accurate error without blaming other windows when an explicit override cannot unload (#3915)", async () => {
+  it("restores subscription and defers the window change when an explicit override cannot unload (#3915)", async () => {
     const env = runtime();
     await env.api.session.set("thread", "selected", 400000);
     env.state.unloadPolls = Infinity;
 
-    let caught: Error | null = null;
-    try {
-      await env.refresh();
-    } catch (error: any) {
-      caught = error;
-    }
-    assert.ok(caught, "explicit override must not be silently ignored");
-    assert.match(caught.message, /重启 Codex.*恢复默认/);
-    assert.doesNotMatch(caught.message, /其他.*窗口/, "must not falsely claim another window is using the session");
+    assert.equal(await env.refresh(), false);
+    assert.equal(env.state.nativeWindow, 131072);
     assert.ok(env.elapsed() <= 10000, `override unload wait must fail quickly, got ${env.elapsed()}ms`);
-    assert.equal(env.state.unsubscribed, false, "must restore subscription before rejecting");
+    assert.equal(env.state.unsubscribed, false, "must restore subscription before continuing");
     assert.equal(env.context.window.__codexPlusContextRefreshPending?.size ?? 0, 0, "pending lock must be cleared");
     assert.equal(env.api.session.read().override, 400000, "override must remain saved for retry or reset");
 

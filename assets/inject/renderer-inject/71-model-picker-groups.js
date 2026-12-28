@@ -450,6 +450,7 @@
       });
       controls.appendChild(button);
     }
+    if (state.viewMode === "list") codexPlusModelPickerContext(heading);
     heading.appendChild(controls);
   }
 
@@ -2271,6 +2272,22 @@
     if (!list?.isConnected) return;
     const container = codexPlusModelPickerContainer(list);
     if (!container.contains(event.target)) return;
+    // The native menu and composer both listen on document in the capture phase.
+    const windowControl = event.target.closest?.(".codex-plus-window-pane, .codex-plus-window-toggle");
+    if (windowControl) {
+      const toggle = windowControl.parentElement.querySelector(".codex-plus-window-toggle");
+      if (event.key === "Escape" && !event.isComposing) {
+        if (toggle?.getAttribute("aria-expanded") !== "true") return;
+        event.preventDefault();
+        toggle.click();
+        toggle.focus();
+      } else if (event.key === "Enter" && !event.isComposing && event.target.tagName === "INPUT") {
+        event.preventDefault();
+        windowControl.querySelector(".codex-plus-window-apply")?.click();
+      }
+      event.stopPropagation();
+      return;
+    }
     const inSearch = !!event.target?.classList?.contains?.("codex-plus-model-search-input");
     if (inSearch) {
       if (event.isComposing) {
@@ -2390,6 +2407,128 @@
     return rail;
   }
 
+  function codexPlusModelPickerContext(bar) {
+    if (typeof codexSessionContextSelection !== "function" || !codexPerModelContextEnabled()) return;
+    const zh = (document.documentElement.lang || navigator.language).startsWith("zh");
+    const label = zh ? "上下文窗口" : "Context window";
+    const fmt = n => n === 1000000 ? "1M" : n % 1000 ? String(n) : n / 1000 + "K";
+    const add = (parent, tag, name, text = "") => {
+      const node = codexPlusModelPickerElement(tag, "codex-plus-window-" + name);
+      if (tag === "button") node.type = "button";
+      node.textContent = text;
+      parent.append(node);
+      return node;
+    };
+    const toggle = add(bar, "button", "toggle");
+    toggle.setAttribute("aria-label", label);
+    const pane = add(bar, "div", "pane");
+    const head = add(pane, "div", "head");
+    add(head, "span", "label", label);
+    const value = add(head, "input", "value");
+    value.inputMode = "numeric";
+    value.setAttribute("aria-label", zh ? "自定义 token 数" : "Custom token count");
+    const reset = add(head, "button", "reset", zh ? "恢复默认" : "Reset");
+    const track = add(pane, "div", "track");
+    const slider = add(track, "input", "slider");
+    slider.type = "range";
+    slider.min = "0";
+    slider.max = "1000000";
+    slider.step = "25000";
+    slider.setAttribute("aria-label", label);
+    const ticks = add(pane, "div", "ticks");
+    const controls = add(pane, "div", "controls");
+    const hint = add(controls, "span", "hint");
+    const apply = add(controls, "button", "apply", zh ? "应用" : "Apply");
+    const marks = [200000, 500000, 1000000].map(n => {
+      const mark = add(ticks, "button", "mark", fmt(n));
+      mark.style.left = n / 10000 + "%";
+      mark.onclick = () => preview(n);
+      return mark;
+    });
+    let selected, draft, guidance;
+    const rangeHelp = zh ? "请输入 8,000 至 2,000,000 的整数" : "Enter 8,000 to 2,000,000 tokens";
+    value.title = rangeHelp;
+    function preview(n) {
+      draft = n;
+      hint.textContent = guidance;
+      value.removeAttribute("aria-invalid");
+      value.value = fmt(n);
+      slider.value = String(n);
+      slider.setAttribute("aria-valuetext", fmt(n));
+      track.style.setProperty("--at", Math.max(2, Math.min(100, n / 10000)) + "%");
+      marks.forEach(mark => mark.setAttribute("aria-pressed", String(mark.textContent === fmt(n))));
+      apply.disabled = n === selected.config.model_context_window;
+      reset.disabled = selected.override == null && apply.disabled;
+    }
+    function render(open) {
+      selected = codexSessionContextSelection();
+      toggle.hidden = !selected;
+      pane.hidden = !open || !selected;
+      toggle.setAttribute("aria-expanded", String(!pane.hidden));
+      if (!selected) return;
+      const n = selected.config.model_context_window;
+      const signature = codexThreadContextSignature(selected.config);
+      const last = window.__codexPlusThreadContexts?.get(selected.threadId);
+      const observed = window.__codexPlusObservedContextWindows?.get(selected.threadId);
+      const deferred = codexDeferredContexts.get(selected.threadId) === signature;
+      const pending = deferred || (selected.threadId && (last || selected.override != null) && last !== signature);
+      toggle.textContent = fmt(n) + (pending ? (zh ? " 待生效" : " pending") : "") + (pane.hidden ? " ▾" : " ▴");
+      const previous = observed ? (zh ? "上轮可用 " : "Last turn ") + observed.toLocaleString() : "";
+      guidance = deferred ? (zh ? "仍用原窗口，待重新加载" : "Pending reload")
+        : !selected.threadId ? (zh ? "每格 25K · 本地新对话首轮使用" : "25K steps · new local chat")
+        : pending ? (zh ? "下轮尝试应用" : "Apply next turn") : (zh ? "每格 25K" : "25K steps");
+      if (previous) guidance = previous + " · " + guidance;
+      toggle.title = [label + " " + fmt(n), selected.label, previous].filter(Boolean).join(" · ");
+      hint.title = guidance;
+      preview(n);
+    }
+    async function save(n) {
+      try {
+        if (selected.threadId) await codexSessionContextService().set(selected.threadId, selected.model, n);
+        else codexSetHomeContext(selected.model, n);
+        render(false);
+      } catch (error) {
+        render(true);
+        if (typeof showToast === "function") showToast(error.message, { type: "warn" });
+      }
+    }
+    function parseValue() {
+      const match = /^(\d+)([km]?)$/i.exec(value.value.trim());
+      const n = match && Number(match[1]) * ({ k: 1000, m: 1000000 }[match[2].toLowerCase()] || 1);
+      return codexThreadContextOverrideInRange(n) ? n : null;
+    }
+    toggle.onclick = () => render(pane.hidden);
+    reset.onclick = () => save(null);
+    apply.onclick = () => {
+      const n = parseValue();
+      if (n) save(n === selected.defaultWindow ? null : n);
+    };
+    slider.oninput = () => preview(Math.max(25000, Number(slider.value)));
+    ticks.onclick = event => {
+      if (event.target !== ticks) return;
+      const rect = ticks.getBoundingClientRect();
+      const slot = Math.round((event.clientX - rect.left) / rect.width * 40);
+      preview(Math.max(1, Math.min(40, slot)) * 25000);
+    };
+    value.onfocus = () => { value.value = String(draft); value.select(); };
+    value.oninput = () => {
+      const n = parseValue();
+      apply.disabled = !n || n === selected.config.model_context_window;
+      value.setAttribute("aria-invalid", String(!n));
+      hint.textContent = n ? guidance : rangeHelp;
+    };
+    value.onchange = () => {
+      const n = parseValue();
+      if (n) preview(n);
+    };
+    for (const node of [toggle, pane]) {
+      for (const type of ["click", "mousedown", "pointerdown", "input", "keyup"]) {
+        node.addEventListener(type, event => event.stopPropagation());
+      }
+    }
+    render(false);
+  }
+
   function codexPlusModelPickerSearchBar(list) {
     const text = codexPlusModelPickerText();
     const bar = codexPlusModelPickerElement("div", "codex-plus-model-search");
@@ -2413,6 +2552,7 @@
       codexPlusModelPickerSyncNavigation(list, freshGroups);
     });
     bar.append(icon, input);
+    codexPlusModelPickerContext(bar);
     return bar;
   }
 
@@ -2633,6 +2773,31 @@
       .codex-plus-model-rail .codex-plus-model-provider-icon svg{display:block;width:19px;height:19px}
       .codex-plus-model-rail .codex-plus-model-group-title,.codex-plus-model-rail .codex-plus-model-group-count,.codex-plus-model-rail .codex-plus-model-group-default{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
       .codex-plus-model-search{position:sticky;top:0;z-index:2;display:flex;align-items:center;gap:8px;height:40px;margin:0 -6px 6px;padding:0 8px 0 12px;border-bottom:1px solid var(--color-border,rgba(255,255,255,.08));background:var(--color-surface-elevated-secondary,var(--color-token-bg-primary,#1b1b1c));transition:border-color .12s ease}
+      [data-codex-plus-model-heading]>.codex-plus-window-toggle{margin-inline-start:auto;padding-inline-start:6px}
+      [data-codex-plus-model-heading]:has(>.codex-plus-window-pane:not([hidden])){height:145px!important;min-height:145px;padding-bottom:113px!important;box-sizing:border-box}
+      [data-codex-plus-model-heading]:has(>.codex-plus-window-pane:not([hidden]))>.codex-plus-model-view-controls{top:20px}
+      .codex-plus-model-search:has(.codex-plus-window-pane:not([hidden])){height:145px;min-height:145px;box-sizing:border-box;padding-bottom:105px}
+      .codex-plus-window-pane{position:absolute;inset:auto 12px 0;height:105px;border-top:1px solid color-mix(in srgb,currentColor 10%,transparent);font-size:12px;font-variant-numeric:tabular-nums;--window-accent:var(--color-text-link,var(--color-token-text-link,var(--codex-plus-switch-on,#2563eb)))}
+      .codex-plus-window-pane[hidden],.codex-plus-window-toggle[hidden]{display:none!important}
+      .codex-plus-window-toggle,.codex-plus-window-pane button,.codex-plus-window-value{font:inherit;color:inherit;cursor:pointer;background:none;border:0;padding:0;white-space:nowrap}
+      .codex-plus-window-toggle{font-size:12px;flex:none}
+      .codex-plus-window-head,.codex-plus-window-controls{display:flex;align-items:center;gap:6px;height:29px;white-space:nowrap}
+      .codex-plus-window-value[aria-invalid="true"]{outline:1px solid var(--color-text-error,#bd4949)}
+      .codex-plus-window-value{margin-left:auto;width:62px;text-align:right;font-weight:600;cursor:text}
+      .codex-plus-window-hint,.codex-plus-window-pane .codex-plus-window-reset{font-size:11px;opacity:.72}
+      .codex-plus-window-hint,.codex-plus-window-label{overflow:hidden;text-overflow:ellipsis}
+      .codex-plus-window-pane .codex-plus-window-apply{margin-left:auto;background:color-mix(in srgb,var(--window-accent) 12%,transparent);color:var(--window-accent);padding:2px 7px;border-radius:5px}
+      .codex-plus-window-pane button:disabled{opacity:.4;cursor:default}
+      .codex-plus-window-track{position:relative;height:20px;background:color-mix(in srgb,currentColor 5%,transparent);border-radius:5px}
+      .codex-plus-window-track::before,.codex-plus-window-track::after{content:"";position:absolute;inset:0 auto 0 0;width:var(--at);background:color-mix(in srgb,var(--window-accent) 21%,transparent);border-radius:5px}
+      .codex-plus-window-track::after{inset:3px auto 3px calc(var(--at) - 5px);width:3px;background:var(--window-accent)}
+      .codex-plus-window-slider{position:absolute;z-index:1;inset:0;width:100%;height:100%;opacity:0;cursor:ew-resize;margin:0;appearance:none}
+      .codex-plus-window-slider::-webkit-slider-thumb{appearance:none;width:1px;height:20px}
+      .codex-plus-window-track:has(:focus-visible){outline:1px solid var(--window-accent)}
+      .codex-plus-window-ticks{height:23px;position:relative;cursor:pointer;background:repeating-linear-gradient(90deg,color-mix(in srgb,currentColor 18%,transparent) 0 1px,transparent 1px 2.5%) top 2px left/100% 6px no-repeat}
+      .codex-plus-window-ticks .codex-plus-window-mark{position:absolute;bottom:0;height:15px;font-size:11px;padding:0 4px;transform:translateX(-50%);background:var(--color-surface-elevated-secondary,var(--color-token-bg-primary,Canvas))}
+      .codex-plus-window-mark[aria-pressed="true"]{font-weight:650;color:var(--window-accent)}
+      .codex-plus-window-ticks .codex-plus-window-mark:last-child{transform:translateX(-100%);padding-right:0}
       .codex-plus-model-search:focus-within{border-bottom-color:var(--color-text-link,var(--color-token-text-link,var(--codex-plus-switch-on,#2563eb)))}
       .codex-plus-model-search-icon{display:grid;place-items:center;flex:none;color:var(--color-text-tertiary,rgba(205,205,215,.55))}
       .codex-plus-model-search-icon svg{display:block;width:14px;height:14px}

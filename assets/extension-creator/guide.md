@@ -470,8 +470,8 @@ Codex++ 自带的功能都是内置拓展（会话删除、Markdown 导出、语
 做法时，在 `codexpp_extension_write` 的 `replaces` 参数里写内置拓展 id（如 `["model-picker-groups"]`）：你的拓展启用时
 那个内置拓展让位，停用时它回来。内置拓展能做的你都能用同样的 ctx 接口做（`onScan`、`registerSlot`、
 `registerRowAction`、`settings/changed`……）。
-用量状态栏、请求状态条已改成官方拓展包，`replaces` 里写 `usage-statusline` / `proxy-request-status` 时让位的是对应的官方拓展包；
-它们的数据作为服务提供（`inject: ["codexpp.usage"]`、`["codexpp.proxyStatus"]`），也可以直接调白名单路由
+请求状态条已改成官方拓展包，`replaces` 里写 `proxy-request-status` 时让位的是它；用量状态栏已下架，不随 Codex++ 下发，
+写 `usage-statusline` 仍合法。请求状态条的数据作为服务提供（`inject: ["codexpp.proxyStatus"]`），也可以直接调白名单路由
 `/thread-usage-live`、`/proxy-status`，自己画界面即可。
 
 ## 赶在 Codex 之前（preload）与启动前后（launch）

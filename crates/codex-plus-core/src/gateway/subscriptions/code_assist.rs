@@ -1,4 +1,4 @@
-//! Google Code Assist（Gemini CLI 与 Antigravity 共用的私有接口）的请求 / 响应转换。
+//! Google Code Assist（Gemini CLI 用的私有接口）的请求 / 响应转换。
 //!
 //! ```text
 //! Chat Completions 请求 ──► { model, project, request: GenerateContentRequest }
@@ -6,9 +6,6 @@
 //! streamGenerateContent?alt=sse 的 { response: { candidates[].content.parts, usageMetadata } }
 //!                         ──► Chat SSE（文本 / 推理 / 工具调用 / 结束 / 用量）
 //! ```
-//!
-//! 两家只在细节上不同（[`Flavor`]）：Antigravity 的函数结果放在 `result` 下、工具调用 id 只能用
-//! 字母数字和 `_-`、它的 Claude 模型要求工具结果和用户的话在同一个 turn 里，信封里还多几个字段。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
@@ -20,13 +17,6 @@ use sha2::{Digest, Sha256};
 
 use crate::gateway::subscriptions::chat::{ChatSse, SseReader, Usage, message_text};
 use crate::gateway::subscriptions::{ChatStream, fail};
-
-/// 走哪家的 Code Assist。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Flavor {
-    GeminiCli,
-    Antigravity,
-}
 
 /// 历史里的函数调用没有思维签名时用的占位值：Google 文档里给「不是它签的历史」用的，
 /// Gemini 3 看到它就不校验签名。
@@ -103,23 +93,6 @@ struct Turn {
 
 fn is_claude(model: &str) -> bool {
     model.to_ascii_lowercase().contains("claude")
-}
-
-/// Antigravity 的调用 id 只能有字母、数字、`_`、`-`。
-fn wire_call_id(flavor: Flavor, id: &str) -> String {
-    match flavor {
-        Flavor::GeminiCli => id.to_string(),
-        Flavor::Antigravity => id
-            .chars()
-            .map(|ch| {
-                if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-                    ch
-                } else {
-                    '_'
-                }
-            })
-            .collect(),
-    }
 }
 
 /// `data:image/png;base64,xxxx` → (mime, data)。
@@ -230,21 +203,19 @@ fn call_args(arguments: Option<&Value>) -> Value {
     }
 }
 
-/// 加一个 turn：和上一个同角色时合并。用户的话和函数结果分开放（Gemini 不接受混在一起的 turn），
-/// Antigravity 的 Claude 例外：它要的是 Anthropic 的 tool_result turn，结果和用户的话在一起。
+/// 加一个 turn：和上一个同角色时合并。用户的话和函数结果分开放（Gemini 不接受混在一起的 turn）。
 fn push_turn(
     turns: &mut Vec<Turn>,
     role: &'static str,
     parts: Vec<Value>,
     responses: bool,
-    merge_all: bool,
 ) {
     if parts.is_empty() {
         return;
     }
     if let Some(last) = turns.last_mut()
         && last.role == role
-        && (role == "model" || merge_all || last.responses == responses)
+        && (role == "model" || last.responses == responses)
     {
         last.parts.extend(parts);
         last.responses |= responses;
@@ -258,8 +229,7 @@ fn push_turn(
 }
 
 /// 每个模型 turn 里的函数调用都要在紧跟着的用户 turn 里有结果；没有的（被打断的调用）补一个。
-fn pair_function_turns(turns: Vec<Turn>, flavor: Flavor, merge_all: bool) -> Vec<Turn> {
-    let key = response_key(flavor);
+fn pair_function_turns(turns: Vec<Turn>) -> Vec<Turn> {
     let mut answered_ids = HashSet::new();
     let mut answered_names = HashSet::new();
     for turn in &turns {
@@ -301,7 +271,7 @@ fn pair_function_turns(turns: Vec<Turn>, flavor: Flavor, merge_all: bool) -> Vec
                 .map(|call| {
                     let mut response = json!({
                         "name": call.get("name").cloned().unwrap_or(json!("")),
-                        "response": { key: INTERRUPTED_RESULT },
+                        "response": { "output": INTERRUPTED_RESULT },
                     });
                     if let Some(id) = call
                         .get("id")
@@ -321,7 +291,7 @@ fn pair_function_turns(turns: Vec<Turn>, flavor: Flavor, merge_all: bool) -> Vec
             continue;
         }
         match iter.peek_mut() {
-            Some(next) if next.role == "user" && (next.responses || merge_all) => {
+            Some(next) if next.role == "user" && next.responses => {
                 let mut parts = missing;
                 parts.append(&mut next.parts);
                 next.parts = parts;
@@ -335,13 +305,6 @@ fn pair_function_turns(turns: Vec<Turn>, flavor: Flavor, merge_all: bool) -> Vec
         }
     }
     out
-}
-
-fn response_key(flavor: Flavor) -> &'static str {
-    match flavor {
-        Flavor::GeminiCli => "output",
-        Flavor::Antigravity => "result",
-    }
 }
 
 /// Chat 请求的推理强度（`reasoning_effort` 或 `reasoning.effort`）。
@@ -386,26 +349,6 @@ fn gemini_generation(model: &str) -> u32 {
         .unwrap_or(0)
 }
 
-/// Antigravity 的模型 id 自己带着思考档位（`gemini-3.8-flash-low`）。
-fn level_in_id(model: &str) -> Option<&'static str> {
-    let lower = model.to_ascii_lowercase();
-    if lower.ends_with("-extra-low") || lower.ends_with("-minimal") {
-        Some(if lower.contains("flash") {
-            "minimal"
-        } else {
-            "low"
-        })
-    } else if lower.ends_with("-low") {
-        Some("low")
-    } else if lower.ends_with("-medium") {
-        Some("medium")
-    } else if lower.ends_with("-high") {
-        Some("high")
-    } else {
-        None
-    }
-}
-
 /// 思考配置：Gemini 3 起用档位（`thinkingLevel`），2.x 和 Claude 用预算（`thinkingBudget`）。
 /// 显式关闭思考（`effort: none/off/disabled`）或摘要（`reasoning.summary: none/off/disabled`）时，
 /// 不再强制 `includeThoughts: true`。
@@ -413,7 +356,6 @@ fn thinking_config(
     model: &str,
     effort: Option<&str>,
     summary: Option<&str>,
-    flavor: Flavor,
     max_tokens: Option<u64>,
 ) -> Option<Value> {
     let lower = model.to_ascii_lowercase();
@@ -450,24 +392,17 @@ fn thinking_config(
     }
     let mut config = json!({ "includeThoughts": include_thoughts });
     if generation >= 3 || agent_pro {
-        let pinned = if flavor == Flavor::Antigravity {
-            level_in_id(model)
-        } else {
-            None
-        };
-        let level = pinned.or_else(|| {
-            effort.map(|effort| match effort {
-                "none" | "off" | "disabled" | "minimal" => {
-                    if lower.contains("flash") {
-                        "minimal"
-                    } else {
-                        "low"
-                    }
+        let level = effort.map(|effort| match effort {
+            "none" | "off" | "disabled" | "minimal" => {
+                if lower.contains("flash") {
+                    "minimal"
+                } else {
+                    "low"
                 }
-                "low" => "low",
-                "medium" if lower.contains("flash") || generation > 3 => "medium",
-                _ => "high",
-            })
+            }
+            "low" => "low",
+            "medium" if lower.contains("flash") || generation > 3 => "medium",
+            _ => "high",
         });
         if let Some(level) = level {
             config["thinkingLevel"] = json!(level);
@@ -542,7 +477,7 @@ fn function_declarations(chat: &Value) -> Vec<Value> {
 }
 
 /// `tool_choice` → `functionCallingConfig`。
-fn function_calling_config(chat: &Value, antigravity_claude: bool) -> Value {
+fn function_calling_config(chat: &Value) -> Value {
     match chat.get("tool_choice") {
         Some(Value::String(choice)) if choice == "none" => json!({ "mode": "NONE" }),
         Some(Value::String(choice)) if choice == "required" || choice == "any" => {
@@ -558,76 +493,13 @@ fn function_calling_config(chat: &Value, antigravity_claude: bool) -> Value {
                 None => json!({ "mode": "AUTO" }),
             }
         }
-        // Antigravity 的 Claude 要求按 schema 校验调用。
-        _ if antigravity_claude => json!({ "mode": "VALIDATED" }),
         _ => json!({ "mode": "AUTO" }),
     }
 }
 
-/// 去掉 Codex 身份句里的「based on GPT-N」。
-///
-/// Codex 目录的系统提示词以 `You are Codex, a coding agent based on GPT-5.` 开头（另一种写法是
-/// `an agent based on GPT-5.`）。Antigravity 上游收到这句开头的请求回 429 `Resource has been
-/// exhausted`，只把这半句去掉、其余不变就正常（#3194 报告人的对照实验）。只改开头这一句。
-fn without_gpt_lineage(text: &str) -> String {
-    const OPENING: &str = "You are Codex, ";
-    const LINEAGE: &str = " based on GPT-";
-    let body = text.trim_start();
-    let first_line = &body[..body.find('\n').unwrap_or(body.len())];
-    let Some(at) = first_line.find(LINEAGE).filter(|_| first_line.starts_with(OPENING)) else {
-        return text.to_string();
-    };
-    let after = &body[at + LINEAGE.len()..];
-    // 版本号：数字，以及后面还跟着数字的小数点（`5`、`5.5`）；句末的句号留着。
-    let version = after
-        .char_indices()
-        .find(|&(index, c)| {
-            !(c.is_ascii_digit()
-                || c == '.' && after[index + 1..].starts_with(|next: char| next.is_ascii_digit()))
-        })
-        .map_or(after.len(), |(index, _)| index);
-    let leading = &text[..text.len() - body.len()];
-    format!("{leading}{}{}", &body[..at], &after[version..])
-}
-
-/// 去掉开头的 Claude Code 身份声明句。
-///
-/// Claude Code / Claude 桌面端的系统提示词以 `You are Claude Code, Anthropic's official CLI for Claude.`
-/// 开头（Agent SDK 里是 `…for Claude, running within the Claude Agent SDK.`；Anthropic 入站把 system
-/// 各块用空行拼起来，这句通常自成一段）。Antigravity 上游收到带这句的请求同样回 429，不带就正常
-/// （#3194 评论里的对照实验，报告人写的是没有 `'s` 的 `Anthropic official CLI`，两种都认）。
-/// 只去掉开头这一句，其余原样；整段只有这一句时得到空串，调用方就不发 system。
-fn without_claude_code_identity(text: &str) -> String {
-    const OPENING: &str = "You are Claude Code, Anthropic";
-    const MARK: &str = "official CLI for Claude";
-    let body = text.trim_start();
-    if !body.starts_with(OPENING) {
-        return text.to_string();
-    }
-    let first_line = &body[..body.find('\n').unwrap_or(body.len())];
-    // 句末：第一个后面是空白或行尾的句号。
-    let Some(end) = first_line
-        .char_indices()
-        .find(|&(index, c)| {
-            c == '.'
-                && first_line[index + 1..]
-                    .chars()
-                    .next()
-                    .is_none_or(char::is_whitespace)
-        })
-        .map(|(index, _)| index + 1)
-        .filter(|&end| first_line[..end].contains(MARK))
-    else {
-        return text.to_string();
-    };
-    let leading = &text[..text.len() - body.len()];
-    format!("{leading}{}", body[end..].trim_start())
-}
-
 /// Chat Completions 请求 → Code Assist 信封里的 `request`（GenerateContentRequest）。
-pub fn build_request(chat: &Value, flavor: Flavor, model: &str) -> Value {
+pub fn build_request(chat: &Value, model: &str) -> Value {
     let claude = is_claude(model);
-    let antigravity_claude = flavor == Flavor::Antigravity && claude;
     let empty = Vec::new();
     let messages = chat
         .get("messages")
@@ -647,10 +519,7 @@ pub fn build_request(chat: &Value, flavor: Flavor, model: &str) -> Value {
             .unwrap_or("user");
         match role {
             "system" | "developer" => {
-                let mut text = message_text(message);
-                if flavor == Flavor::Antigravity {
-                    text = without_claude_code_identity(&without_gpt_lineage(&text));
-                }
+                let text = message_text(message);
                 if !text.trim().is_empty() {
                     system.push(text);
                 }
@@ -694,7 +563,7 @@ pub fn build_request(chat: &Value, flavor: Flavor, model: &str) -> Value {
                         "args": call_args(call.pointer("/function/arguments")),
                     });
                     if !id.is_empty() {
-                        function_call["id"] = json!(wire_call_id(flavor, id));
+                        function_call["id"] = json!(id);
                     }
                     let mut part = json!({ "functionCall": function_call });
                     // Gemini 3 校验调用上的思维签名：有自己记下的原样带回，没有的用占位值；
@@ -713,7 +582,7 @@ pub fn build_request(chat: &Value, flavor: Flavor, model: &str) -> Value {
                     }
                     parts.push(part);
                 }
-                push_turn(&mut turns, "model", parts, false, antigravity_claude);
+                push_turn(&mut turns, "model", parts, false);
             }
             "tool" | "function" => {
                 let id = message
@@ -752,7 +621,7 @@ pub fn build_request(chat: &Value, flavor: Flavor, model: &str) -> Value {
                     let mut parts =
                         vec![json!({ "text": format!("[Result of {label}]\n{output}") })];
                     parts.extend(media);
-                    push_turn(&mut turns, "user", parts, false, antigravity_claude);
+                    push_turn(&mut turns, "user", parts, false);
                     continue;
                 }
                 if !id.is_empty() && !answered.insert(id.to_string()) {
@@ -761,34 +630,24 @@ pub fn build_request(chat: &Value, flavor: Flavor, model: &str) -> Value {
                 }
                 let mut response = json!({
                     "name": name,
-                    "response": { response_key(flavor): output },
+                    "response": { "output": output },
                 });
                 if !id.is_empty() {
-                    response["id"] = json!(wire_call_id(flavor, id));
+                    response["id"] = json!(id);
                 }
                 let mut parts = vec![json!({ "functionResponse": response })];
                 parts.extend(media);
-                push_turn(&mut turns, "user", parts, true, antigravity_claude);
+                push_turn(&mut turns, "user", parts, true);
             }
             _ => {
                 let (mut texts, media) = content_parts(message.get("content"));
                 texts.extend(media);
-                push_turn(&mut turns, "user", texts, false, antigravity_claude);
+                push_turn(&mut turns, "user", texts, false);
             }
         }
     }
 
-    let mut turns = pair_function_turns(turns, flavor, antigravity_claude);
-    if antigravity_claude {
-        // Anthropic 的 tool_result 要排在 turn 最前面：函数结果先，图片和用户的话在后。
-        for turn in turns.iter_mut().filter(|turn| turn.responses) {
-            let (mut lead, rest): (Vec<Value>, Vec<Value>) = std::mem::take(&mut turn.parts)
-                .into_iter()
-                .partition(|part| part.get("functionResponse").is_some());
-            lead.extend(rest);
-            turn.parts = lead;
-        }
-    }
+    let mut turns = pair_function_turns(turns);
     if turns.first().is_some_and(|turn| turn.role == "model") {
         turns.insert(
             0,
@@ -822,7 +681,7 @@ pub fn build_request(chat: &Value, flavor: Flavor, model: &str) -> Value {
     if !declarations.is_empty() {
         request["tools"] = json!([{ "functionDeclarations": declarations }]);
         request["toolConfig"] = json!({
-            "functionCallingConfig": function_calling_config(chat, antigravity_claude),
+            "functionCallingConfig": function_calling_config(chat),
         });
     }
 
@@ -832,9 +691,7 @@ pub fn build_request(chat: &Value, flavor: Flavor, model: &str) -> Value {
         .or_else(|| chat.get("max_tokens"))
         .and_then(Value::as_u64)
         .filter(|max| *max > 0);
-    // Antigravity 的 Gemini 自己定输出上限，传了反而会被截短；Claude 要传。
-    let send_max = flavor == Flavor::GeminiCli || claude;
-    if let Some(max) = max_tokens.filter(|_| send_max) {
+    if let Some(max) = max_tokens {
         generation.insert("maxOutputTokens".into(), json!(max));
     }
     if let Some(temperature) = chat.get("temperature").filter(|value| value.is_number()) {
@@ -873,7 +730,6 @@ pub fn build_request(chat: &Value, flavor: Flavor, model: &str) -> Value {
         model,
         effort.as_deref(),
         summary.as_deref(),
-        flavor,
         max_tokens,
     ) {
         // Claude 的答复要在思考预算之外还有空间。
@@ -891,63 +747,14 @@ pub fn build_request(chat: &Value, flavor: Flavor, model: &str) -> Value {
     request
 }
 
-/// 第一条用户消息的文字（会话 id 用它算，同一个对话每一轮都一样）。
-fn first_user_text(request: &Value) -> String {
-    request
-        .get("contents")
-        .and_then(Value::as_array)
-        .and_then(|contents| {
-            contents
-                .iter()
-                .find(|content| content.get("role").and_then(Value::as_str) == Some("user"))
-        })
-        .and_then(|content| content.get("parts").and_then(Value::as_array))
-        .and_then(|parts| {
-            parts.iter().find_map(|part| {
-                part.get("text")
-                    .and_then(Value::as_str)
-                    .filter(|text| !text.is_empty())
-            })
-        })
-        .unwrap_or_default()
-        .to_string()
-}
-
-/// 由第一条用户消息算出的会话 id（`-` 加 63 位正整数，和 Antigravity 自己的形式一致）。
-pub fn session_id(request: &Value) -> String {
-    let mut first = first_user_text(request);
-    if first.is_empty() {
-        first = uuid::Uuid::new_v4().to_string();
-    }
-    let digest = Sha256::digest(first.as_bytes());
-    let mut head = [0_u8; 8];
-    head.copy_from_slice(&digest[..8]);
-    let number = u64::from_be_bytes(head) & 0x7fff_ffff_ffff_ffff;
-    format!("-{number}")
-}
-
 /// 包成 Code Assist 的信封：`{model, project, request, ...}`。
-pub fn envelope(flavor: Flavor, model: &str, project: &str, mut request: Value) -> Value {
-    let id = uuid::Uuid::new_v4().simple().to_string();
-    match flavor {
-        Flavor::GeminiCli => json!({
-            "model": model,
-            "project": project,
-            "user_prompt_id": id,
-            "request": request,
-        }),
-        Flavor::Antigravity => {
-            request["sessionId"] = json!(session_id(&request));
-            json!({
-                "model": model,
-                "project": project,
-                "request": request,
-                "userAgent": "antigravity",
-                "requestType": "agent",
-                "requestId": format!("agent-{id}"),
-            })
-        }
-    }
+pub fn envelope(model: &str, project: &str, request: Value) -> Value {
+    json!({
+        "model": model,
+        "project": project,
+        "user_prompt_id": uuid::Uuid::new_v4().simple().to_string(),
+        "request": request,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1574,7 +1381,7 @@ mod tests {
             "temperature": 0.2,
             "stop": "END",
         });
-        let request = build_request(&chat, Flavor::GeminiCli, "gemini-2.5-pro");
+        let request = build_request(&chat, "gemini-2.5-pro");
         assert_eq!(
             request["systemInstruction"]["parts"][0]["text"],
             "你是助手\n\n用中文"
@@ -1593,98 +1400,6 @@ mod tests {
         assert!(request.get("tools").is_none());
     }
 
-    /// #3194：Antigravity 上游看到「based on GPT-5」开头的系统提示词回 429，转发前去掉这半句。
-    #[test]
-    fn antigravity_drops_the_gpt_lineage_from_the_codex_identity() {
-        let system_for = |flavor, system: &str| {
-            let chat = json!({
-                "messages": [
-                    { "role": "system", "content": system },
-                    { "role": "user", "content": "hi" },
-                ],
-            });
-            build_request(&chat, flavor, "gemini-3-pro")["systemInstruction"]["parts"][0]["text"]
-                .as_str()
-                .unwrap()
-                .to_string()
-        };
-        let rest = " You and the user share one workspace.\n\n# Personality\n\nbased on GPT-5 stays here.";
-        for (identity, neutral) in [
-            ("You are Codex, a coding agent based on GPT-5.", "You are Codex, a coding agent."),
-            ("You are Codex, an agent based on GPT-5.", "You are Codex, an agent."),
-            ("You are Codex, an agent based on GPT-5.5.", "You are Codex, an agent."),
-            ("You are Codex, an agent based on GPT-6.", "You are Codex, an agent."),
-        ] {
-            assert_eq!(
-                system_for(Flavor::Antigravity, &format!("{identity}{rest}")),
-                format!("{neutral}{rest}")
-            );
-            // Gemini CLI 没有这个问题，原样转发。
-            assert_eq!(
-                system_for(Flavor::GeminiCli, &format!("{identity}{rest}")),
-                format!("{identity}{rest}")
-            );
-        }
-        // 别的提示词不动，哪怕后文提到 GPT。
-        for untouched in [
-            "You are Codex, a coding agent.",
-            "You are Codex, a coding agent based on MiniMax-M3.",
-            "你是助手。\nYou are Codex, an agent based on GPT-5.",
-        ] {
-            assert_eq!(system_for(Flavor::Antigravity, untouched), untouched);
-        }
-    }
-
-    /// #3194 评论：Claude 桌面端 / Claude Code 的身份句同样让 Antigravity 回 429，转发前去掉这一句。
-    #[test]
-    fn antigravity_drops_the_claude_code_identity() {
-        let request_for = |flavor, system: &str| {
-            let chat = json!({
-                "messages": [
-                    { "role": "system", "content": system },
-                    { "role": "user", "content": "hi" },
-                ],
-            });
-            build_request(&chat, flavor, "gemini-3-pro")
-        };
-        let system_for = |flavor, system: &str| {
-            request_for(flavor, system)["systemInstruction"]["parts"][0]["text"]
-                .as_str()
-                .unwrap()
-                .to_string()
-        };
-        // Anthropic 入站把 system 各块用空行拼起来，身份句自成一段。
-        let rest = "You are an interactive agent.\n\nYou are Claude Code, Anthropic's official CLI for Claude. stays here.";
-        for identity in [
-            "You are Claude Code, Anthropic's official CLI for Claude.",
-            "You are Claude Code, Anthropic official CLI for Claude.",
-            "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.",
-        ] {
-            for separator in ["\n\n", " ", "\n"] {
-                let system = format!("{identity}{separator}{rest}");
-                assert_eq!(system_for(Flavor::Antigravity, &system), rest, "{system:?}");
-                // Gemini CLI 没有这个问题，原样转发。
-                assert_eq!(system_for(Flavor::GeminiCli, &system), system);
-            }
-            // 整段只有这一句（报告人的复现请求）：去掉后不再发 systemInstruction。
-            assert!(
-                request_for(Flavor::Antigravity, identity)
-                    .get("systemInstruction")
-                    .is_none(),
-                "{identity}"
-            );
-            assert_eq!(system_for(Flavor::GeminiCli, identity), identity);
-        }
-        // 别的提示词不动：不是开头、不是这句身份声明。
-        for untouched in [
-            "You are Claude Code.",
-            "You are Claude Code, Anthropic's helper.",
-            "你是助手。\nYou are Claude Code, Anthropic's official CLI for Claude.",
-        ] {
-            assert_eq!(system_for(Flavor::Antigravity, untouched), untouched);
-        }
-    }
-
     #[test]
     fn multi_turn_tool_calls_pair_with_results_by_id() {
         let chat = json!({
@@ -1701,7 +1416,7 @@ mod tests {
             ],
             "tools": [tool("shell", json!({ "type": "object", "properties": { "cmd": { "type": "string" } } })), tool("read", json!({}))],
         });
-        let request = build_request(&chat, Flavor::GeminiCli, "gemini-3-pro-preview");
+        let request = build_request(&chat, "gemini-3-pro-preview");
         let contents = request["contents"].as_array().unwrap();
         assert_eq!(contents.len(), 4, "{contents:#?}");
         assert_eq!(contents[1]["role"], "model");
@@ -1753,20 +1468,18 @@ mod tests {
                 { "role": "assistant", "content": "好" },
             ],
         });
-        let request = build_request(&chat, Flavor::Antigravity, "gemini-3-flash");
+        let request = build_request(&chat, "gemini-3-flash");
         let contents = request["contents"].as_array().unwrap();
         assert_eq!(contents[0]["parts"][0]["text"], LEADING_USER_TEXT);
         assert_eq!(contents[1]["role"], "model");
         assert_eq!(contents[2]["parts"][0]["functionResponse"]["id"], "c1");
         assert_eq!(
-            contents[2]["parts"][0]["functionResponse"]["response"]["result"],
+            contents[2]["parts"][0]["functionResponse"]["response"]["output"],
             INTERRUPTED_RESULT
         );
         assert_eq!(contents[3]["parts"][0]["text"], "算了");
         assert_eq!(contents[4]["role"], "model");
         assert_eq!(contents[5]["parts"][0]["text"], TRAILING_USER_TEXT);
-        // Antigravity 的 Gemini 不传输出上限。
-        assert!(request["generationConfig"].get("maxOutputTokens").is_none());
     }
 
     #[test]
@@ -1777,49 +1490,10 @@ mod tests {
                 { "role": "tool", "tool_call_id": "gone", "name": "shell", "content": "out" },
             ],
         });
-        let request = build_request(&chat, Flavor::GeminiCli, "gemini-2.5-flash");
+        let request = build_request(&chat, "gemini-2.5-flash");
         let contents = request["contents"].as_array().unwrap();
         assert_eq!(contents.len(), 1);
         assert_eq!(contents[0]["parts"][1]["text"], "[Result of shell]\nout");
-    }
-
-    #[test]
-    fn antigravity_claude_keeps_results_and_text_together_and_sanitizes_ids() {
-        let chat = json!({
-            "messages": [
-                { "role": "user", "content": "go" },
-                { "role": "assistant", "tool_calls": [
-                    { "id": "toolu.01:x", "type": "function", "function": { "name": "shell", "arguments": "{}" } },
-                ] },
-                { "role": "tool", "tool_call_id": "toolu.01:x", "content": [
-                    { "type": "text", "text": "截图如下" },
-                    { "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,AAA" } },
-                ] },
-                { "role": "user", "content": "看看" },
-            ],
-            "tools": [tool("shell", json!({ "type": "object" }))],
-            "reasoning_effort": "low",
-        });
-        let request = build_request(&chat, Flavor::Antigravity, "claude-opus-4-6-thinking");
-        let contents = request["contents"].as_array().unwrap();
-        assert_eq!(contents.len(), 3);
-        assert_eq!(contents[1]["parts"][0]["functionCall"]["id"], "toolu_01_x");
-        assert_eq!(contents[1]["parts"][0]["thoughtSignature"], SKIP_SIGNATURE);
-        let parts = contents[2]["parts"].as_array().unwrap();
-        assert_eq!(parts[0]["functionResponse"]["id"], "toolu_01_x");
-        assert_eq!(
-            parts[0]["functionResponse"]["response"]["result"],
-            "截图如下"
-        );
-        assert_eq!(parts[1]["inlineData"]["mimeType"], "image/jpeg");
-        assert_eq!(parts[2]["text"], "看看");
-        assert_eq!(
-            request["toolConfig"]["functionCallingConfig"]["mode"],
-            "VALIDATED"
-        );
-        let generation = &request["generationConfig"];
-        assert_eq!(generation["thinkingConfig"]["thinkingBudget"], 4096);
-        assert_eq!(generation["maxOutputTokens"], 4096 + 32_000);
     }
 
     #[test]
@@ -1836,7 +1510,7 @@ mod tests {
                 { "role": "tool", "tool_call_id": "sig_call_2", "content": "2" },
             ],
         });
-        let request = build_request(&chat, Flavor::GeminiCli, "gemini-3-pro-preview");
+        let request = build_request(&chat, "gemini-3-pro-preview");
         let parts = &request["contents"][1]["parts"];
         assert_eq!(parts[0]["thoughtSignature"], "SIG");
         assert!(parts[1].get("thoughtSignature").is_none());
@@ -1850,7 +1524,7 @@ mod tests {
             "tool_choice": { "type": "function", "function": { "name": "a" } },
             "reasoning_effort": "medium",
         });
-        let request = build_request(&chat, Flavor::GeminiCli, "gemini-3-flash-preview");
+        let request = build_request(&chat, "gemini-3-flash-preview");
         assert_eq!(
             request["toolConfig"]["functionCallingConfig"]["mode"],
             "ANY"
@@ -1864,7 +1538,7 @@ mod tests {
             "medium"
         );
         chat["tool_choice"] = json!("none");
-        let request = build_request(&chat, Flavor::GeminiCli, "gemini-3-pro-preview");
+        let request = build_request(&chat, "gemini-3-pro-preview");
         assert_eq!(
             request["toolConfig"]["functionCallingConfig"]["mode"],
             "NONE"
@@ -1873,23 +1547,17 @@ mod tests {
             request["generationConfig"]["thinkingConfig"]["thinkingLevel"],
             "high"
         );
-        let request = build_request(&chat, Flavor::GeminiCli, "gemini-2.5-pro");
+        let request = build_request(&chat, "gemini-2.5-pro");
         assert_eq!(
             request["generationConfig"]["thinkingConfig"]["thinkingBudget"],
             8192
-        );
-        // Antigravity 的档位写在 id 里。
-        let request = build_request(&chat, Flavor::Antigravity, "gemini-3.8-flash-low");
-        assert_eq!(
-            request["generationConfig"]["thinkingConfig"]["thinkingLevel"],
-            "low"
         );
         // 显式关闭思考或推理摘要时，includeThoughts 置为 false，Flash 退到 minimal。
         let disabled_effort = json!({
             "messages": [{ "role": "user", "content": "x" }],
             "reasoning_effort": "none",
         });
-        let request = build_request(&disabled_effort, Flavor::GeminiCli, "gemini-3.8-flash");
+        let request = build_request(&disabled_effort, "gemini-3.8-flash");
         assert_eq!(
             request["generationConfig"]["thinkingConfig"],
             json!({ "includeThoughts": false, "thinkingLevel": "minimal" })
@@ -1898,13 +1566,13 @@ mod tests {
             "messages": [{ "role": "user", "content": "x" }],
             "reasoning": { "effort": "high", "summary": "none" },
         });
-        let request = build_request(&disabled_summary, Flavor::Antigravity, "gemini-3.8-flash-high");
+        let request = build_request(&disabled_summary, "gemini-3.8-flash-high");
         assert_eq!(
             request["generationConfig"]["thinkingConfig"],
             json!({ "includeThoughts": false, "thinkingLevel": "high" })
         );
         // gpt-oss 不发思考配置。
-        let request = build_request(&chat, Flavor::Antigravity, "gpt-oss-120b-medium");
+        let request = build_request(&chat, "gpt-oss-120b-medium");
         assert!(request.get("generationConfig").is_none());
     }
 
@@ -2097,28 +1765,11 @@ mod tests {
     }
 
     #[test]
-    fn envelopes_differ_by_flavor() {
-        let request = build_request(
-            &json!({ "messages": [{ "role": "user", "content": "同一个对话" }] }),
-            Flavor::Antigravity,
-            "gemini-3-flash",
-        );
-        let wrapped = envelope(
-            Flavor::Antigravity,
-            "gemini-3-flash",
-            "proj-1",
-            request.clone(),
-        );
-        assert_eq!(wrapped["project"], "proj-1");
-        assert_eq!(wrapped["userAgent"], "antigravity");
-        assert_eq!(wrapped["requestType"], "agent");
-        assert!(wrapped["requestId"].as_str().unwrap().starts_with("agent-"));
-        let session = wrapped["request"]["sessionId"].as_str().unwrap();
-        assert!(session.starts_with('-'));
-        assert_eq!(session, session_id(&request));
-        let wrapped = envelope(Flavor::GeminiCli, "gemini-2.5-pro", "proj-2", request);
+    fn envelope_wraps_the_request() {
+        let wrapped = envelope("gemini-2.5-pro", "proj-2", json!({ "contents": [] }));
         assert_eq!(wrapped["model"], "gemini-2.5-pro");
-        assert!(wrapped.get("userAgent").is_none());
+        assert_eq!(wrapped["project"], "proj-2");
+        assert_eq!(wrapped["request"], json!({ "contents": [] }));
         assert!(wrapped["user_prompt_id"].is_string());
     }
 

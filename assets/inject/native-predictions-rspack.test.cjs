@@ -13,12 +13,20 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 const response = text => ({ text: JSON.stringify({ suggestion: text }), sourceTurnId: "next", sourceThreadId: "thread" });
 
 function harness(options = {}) {
+  const nodes = new Set();
+  const node = () => ({
+    dataset: {}, setAttribute() {}, append() {}, querySelector: () => ({ setAttribute() {} }),
+    remove() { nodes.delete(this); this.isConnected = false; },
+    after(el) { nodes.add(el); el.isConnected = true; },
+  });
+  const document = { createElement: node, createElementNS: node, documentElement: { lang: "zh" }, querySelector: () => null };
+  const click = () => [...nodes][0]?.onclick({ detail: 1, preventDefault() {}, stopPropagation() {} });
   const timers = new Map();
   const window = {
     setTimeout(fn, ms) { timers.set(ms, fn); return ms; },
     clearTimeout(ms) { timers.delete(ms); },
   };
-  const env = vm.createContext({ window, document: { querySelector: () => null }, URL, AbortController, queueMicrotask });
+  const env = vm.createContext({ window, document, URL, AbortController, queueMicrotask });
   for (const file of ["native-fast-unlock", "native-predictions", "native-predictions-rspack"]) {
     vm.runInContext(readFileSync(require.resolve("./" + file + ".js"), "utf8"), env);
   }
@@ -86,7 +94,7 @@ function harness(options = {}) {
       view.state.installed = plugin.plugin;
       return () => { delete view.state.installed; };
     },
-    show(_, result) { displayed.push(result.text); },
+    show(_, result) { displayed.push(result?.text); },
   };
   function install() {
     adapter.install(ctx, { native, options: () => options, surface: () => surface, context: () => ({ controller: { view }, scope: {} }) });
@@ -102,7 +110,8 @@ function harness(options = {}) {
     setTurn("completed");
     handlers["codex/turn/completed"]();
   }
-  return { api, adapter, window, options, timers, calls, client, lifecycle, abandoned, thread, target, handlers, checks, doc, view, surface, native,
+  return { api, adapter, window, options, node, nodes, click, timers, calls, client, lifecycle, abandoned,
+    thread, target, handlers, checks, doc, view, surface, native,
     displayed, install, setTurn, complete, watching: () => !!listener };
 }
 
@@ -487,6 +496,66 @@ test("只重读尚未空闲的本机元数据，校验回合、结果格式并�
   }
 });
 
+test("手动开关独立，旧对话只在点击时采样，失败保留上一条，Esc 后免费恢复", async () => {
+  const h = harness();
+  h.surface.anchor = h.node();
+  h.install();
+  h.setTurn("completed");
+  assert.equal(h.nodes.size, 0);
+  h.options.manual = true;
+  h.handlers.scan();
+  assert.equal(h.nodes.size, 1);
+  assert.equal(h.calls.length, 0);
+  h.click();
+  h.click();
+  await flush();
+  assert.deepEqual(h.displayed, ["请补充边界测试"]);
+  h.client.sample = () => response(null);
+  h.click();
+  await flush();
+  assert.deepEqual(h.displayed, ["请补充边界测试"]);
+  h.handlers.keydown({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  h.click();
+  assert.deepEqual(h.displayed, ["请补充边界测试", undefined, "请补充边界测试"]);
+  assert.equal(h.calls.filter(c => c.method === "thread/sample").length, 2);
+  h.client.sample = () => response("做一下对照");
+  h.click();
+  await flush();
+  assert.equal(h.displayed.at(-1), "做一下对照");
+  h.options.manual = false;
+  h.handlers.scan();
+  assert.equal(h.nodes.size, 0);
+});
+
+test("自动完成与手动共享锁，遇到忙碌窗口不排队，切换时丢弃迟到结果", async () => {
+  const h = harness({ manual: true });
+  h.surface.anchor = h.node();
+  const locks = [];
+  h.window.navigator = { locks: { request(key, opts, fn) {
+    locks.push([key, opts.ifAvailable]);
+    return fn(locks.length === 1 ? null : {});
+  } } };
+  h.install();
+  h.complete();
+  await flush();
+  assert.equal(h.calls.length, 0);
+  const { promise, resolve } = Promise.withResolvers();
+  h.client.sample = () => promise;
+  h.click();
+  await flush();
+  assert.equal(locks.length, 2);
+  assert.deepEqual(locks[0], locks[1]);
+  assert.equal(locks[0][1], true);
+  h.handlers.beforeinput({ target: h.surface.editor });
+  resolve(response("旧回复"));
+  await flush();
+  assert.deepEqual(h.displayed, []);
+  assert.deepEqual(h.calls.map(c => c.method), ["thread/read", "thread/sample", "thread/sample/cancel"]);
+  assert.equal(h.calls[2].params.requestId, h.calls[1].id);
+  assert.deepEqual(h.abandoned, [h.calls[1].id]);
+  assert.equal(h.lifecycle.size, 0);
+});
+
 function saved(storage) {
   const h = harness({ cache: true, source: "profile" });
   h.window.__codexPlusCreatePredictionCache = () => ({
@@ -604,4 +673,28 @@ test("新回合使缓存失效，关闭保留停止读取", async () => {
   await flush();
   assert.equal(storage.get("thread").text, "测试");
   assert.deepEqual(h.displayed, ["请补充边界测试"]);
+});
+
+test("手动刷新与本机保留同时开启时，恢复的建议可刷新，新结果覆盖旧记录", async () => {
+  const storage = new Map([["thread", { turn: "next", text: "旧建议" }]]);
+  const h = saved(storage);
+  h.surface.anchor = h.node();
+  h.options.manual = true;
+  h.setTurn("completed");
+  h.handlers.scan();
+  await flush();
+  assert.deepEqual(h.displayed, ["旧建议"]);
+  assert.deepEqual(h.calls.map(c => c.method), ["thread/read"]);
+  assert.equal(h.nodes.size, 1);
+  h.client.sample = () => response("新建议");
+  h.click();
+  await flush();
+  assert.equal(h.displayed.at(-1), "新建议");
+  assert.equal(storage.get("thread").text, "新建议");
+  h.handlers.keydown({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  h.handlers.scan();
+  assert.equal(h.displayed.at(-1), undefined);
+  h.click();
+  assert.equal(h.displayed.at(-1), "新建议");
+  assert.equal(h.calls.filter(c => c.method === "thread/sample").length, 1);
 });

@@ -1,9 +1,11 @@
 (() => {
+  const maxRecords = 200;
   // 仅显式启用时持久化未采纳的建议。密钥不可导出，不能防止同源脚本读取。
   // 密钥或存储不可用时退回内存，绝不写入明文。
   function createPredictionCache(root, profile, warn) {
     if (typeof profile !== "string" || !profile) throw Error("missing profile");
-    const prefix = "cpp.native-predictions.v1." + encodeURIComponent(profile) + ":";
+    const family = "cpp.native-predictions.v1.";
+    const prefix = family + encodeURIComponent(profile) + ":";
     const name = id => prefix + id;
     const encode = value => new TextEncoder().encode(value);
     let keyPromise, warned = false;
@@ -50,6 +52,19 @@
         if (revision && revision.length < 14000 && JSON.parse(revision)?.turn === turn) drop(id, revision);
       } catch { /* 损坏的记录由 read 清理 */ }
     }
+    // 每个对话留一条，长期使用会越积越多。localStorage 与 Codex 共用配额，超出上限时先删最早的。
+    function trim() {
+      try {
+        const names = Array.from({ length: root.localStorage.length }, (_, i) => root.localStorage.key(i))
+          .filter(key => key?.startsWith(family));
+        if (names.length <= maxRecords) return;
+        const age = key => {
+          try { return Number(JSON.parse(root.localStorage.getItem(key))?.at) || 0; } catch { return 0; }
+        };
+        names.map(key => [age(key), key]).sort((a, b) => a[0] - b[0]).slice(0, names.length - maxRecords)
+          .forEach(([, key]) => root.localStorage.removeItem(key));
+      } catch { /* 清理失败不影响刚写入的记录 */ }
+    }
     const params = (id, turn, iv) => ({
       name: "AES-GCM", iv, additionalData: encode(JSON.stringify([name(id), turn])),
     });
@@ -81,7 +96,8 @@
         const iv = root.crypto.getRandomValues(new Uint8Array(12));
         const data = await root.crypto.subtle.encrypt(params(id, turn, iv), await storageKey(), encode(text));
         if (!live() || snapshot(id) !== revision) return false;
-        root.localStorage.setItem(name(id), JSON.stringify({ turn, iv: [...iv], data: [...new Uint8Array(data)] }));
+        root.localStorage.setItem(name(id), JSON.stringify({ turn, at: Date.now(), iv: [...iv], data: [...new Uint8Array(data)] }));
+        trim();
         return true;
       } catch {
         if (live()) { drop(id, revision); unavailable(); }

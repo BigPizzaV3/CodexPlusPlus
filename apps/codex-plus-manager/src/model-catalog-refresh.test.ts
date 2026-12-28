@@ -530,6 +530,21 @@ it("catalog changes notify the installed picker without requiring it during init
   assert.deepEqual(Array.from(notifications[1][1].models), ["b/terra"]);
 });
 
+it("re-reading an unchanged catalog does not rebuild an open model picker", async () => {
+  const r = runtime();
+  await load(r, ["a/sol"]);
+  const notifications: any[] = [];
+  r.window.__codexPlusModelPickerGroupsRuntime = { catalogChanged: (...args: any[]) => { notifications.push(args); } };
+  const same = r.api.load(true);
+  r.pending.shift()!.resolve(catalog(["a/sol"]));
+  await same;
+  assert.equal(notifications.length, 0);
+  const changed = r.api.load(true);
+  r.pending.shift()!.resolve(catalog(["a/sol", "a/terra"]));
+  await changed;
+  assert.equal(notifications.length, 1);
+});
+
 it("catalog patches respect hidden entries and never alter selected model or reasoning fields", async () => {
   const r = runtime();
   const first = r.api.load();

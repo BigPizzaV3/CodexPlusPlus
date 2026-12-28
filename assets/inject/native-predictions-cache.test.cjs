@@ -12,6 +12,8 @@ function fixture() {
       getItem: name => records.get(name) ?? null,
       setItem: (name, value) => records.set(name, value),
       removeItem: name => records.delete(name),
+      key: i => [...records.keys()][i] ?? null,
+      get length() { return records.size; },
     },
     indexedDB: {
       open() {
@@ -103,4 +105,18 @@ test("unreadable rows and unavailable storage never fall back to plaintext", asy
     assert.equal(warnings, 1);
     assert.equal(records.size, 0);
   }
+});
+
+test("超出上限时只清理最早的预测记录，不动其他键", async () => {
+  const { root, records } = fixture();
+  const a = create(root, "one");
+  records.set("codex-own-key", "keep");
+  for (let i = 0; i < 200; i++) {
+    records.set("cpp.native-predictions.v1.other:" + i, JSON.stringify({ turn: "t", at: 1000 + (i + 100) % 200 }));
+  }
+  assert.ok(await a.write("thread", "now", "最新建议", null, live));
+  assert.equal(records.size, 201);
+  assert.equal(records.get("codex-own-key"), "keep");
+  assert.equal(records.has("cpp.native-predictions.v1.other:100"), false);
+  assert.equal(await read(a), "最新建议");
 });

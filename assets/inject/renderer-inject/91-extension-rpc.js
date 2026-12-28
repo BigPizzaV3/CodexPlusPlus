@@ -629,7 +629,7 @@
         const nextArgs = nextExpr[3];
         let params = codexPlusRpcDecode(nextArgs[0]);
         if (startNotes) params = await codexPlusRpcPrepareConversationStart(params, hostId);
-        if (refreshContext) params = await prepareCodexThreadContextStart("thread/start", params, hostId);
+        if (refreshContext) params = await prepareCodexThreadContextStart("thread/start", params, hostId, null, true);
         if (startNotes || refreshContext) {
           const generation = startNotes && typeof prepareCodexGatewayReconnect === "function"
             ? await prepareCodexGatewayReconnect("thread/start", params, hostId) : undefined;

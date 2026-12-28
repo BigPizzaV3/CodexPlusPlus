@@ -6731,6 +6731,12 @@ where
 pub(crate) const STREAM_CUT_MESSAGE: &str =
     "上游在完成事件前结束了响应流（stream ended before completion event）";
 
+/// 读上游正文失败的完整原因。reqwest 的 `Display` 只有一句「error decoding response body」，
+/// 连接重置、分块截断、HTTP/2 重置这些真正的原因都在 source 链里（#4005）。
+pub(crate) fn upstream_read_error(error: reqwest::Error) -> String {
+    crate::protocol_proxy::error_chain(&anyhow::Error::new(error.without_url()))
+}
+
 pub(crate) async fn next_upstream_chunk_cancellable<T, S>(
     chunks: &mut S,
     idle: std::time::Duration,
@@ -6740,7 +6746,7 @@ where
     S: futures_util::Stream<Item = std::result::Result<T, reqwest::Error>> + Unpin,
 {
     match (UpstreamWait { live_request_id, idle }).run(chunks.next()).await {
-        Ok(chunk) => chunk.map(|result| result.map_err(|error| error.without_url().to_string())),
+        Ok(chunk) => chunk.map(|result| result.map_err(upstream_read_error)),
         Err(error) => Some(Err(error.to_string())),
     }
 }
@@ -12936,6 +12942,20 @@ mod proxy_stream_tests {
             assert!(!output.contains("event: response.completed"));
             assert!(output.contains("你好"));
         }
+    }
+
+    /// 断流原因要带上底层错误，光一句「error decoding response body」分不清是谁断的（#4005）。
+    #[tokio::test]
+    async fn cut_stream_reports_the_underlying_transport_error() {
+        let created = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n";
+        let (failure, output) =
+            forward_fixture(created, true, UpstreamWireApi::Responses).await;
+        let failure = failure.expect("流中途断开必须报错");
+        assert!(failure.starts_with("error decoding response body: "), "{failure}");
+        assert!(failure.contains("unexpected EOF"), "{failure}");
+        assert!(!failure.contains("fixture-secret"), "{failure}");
+        assert!(crate::gateway::pipeline::stream_cut_off(&failure), "{failure}");
+        assert!(output.contains("event: response.failed"), "{output}");
     }
 
     #[tokio::test]

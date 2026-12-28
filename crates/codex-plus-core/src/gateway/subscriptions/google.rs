@@ -1,4 +1,4 @@
-//! Google 登录与 Code Assist 接口（Gemini Code Assist、Antigravity 共用）。
+//! Google 登录与 Code Assist 接口（Gemini Code Assist）。
 //!
 //! - 登录：Google OAuth（PKCE + 本机回调），用各家官方客户端的 OAuth 客户端 id；
 //!   拿到 access / refresh token 后查邮箱，再按官方客户端的流程找到（或开通）Code Assist 的项目。
@@ -6,7 +6,6 @@
 //! - 请求：`POST {base}/v1internal:<方法>`，带 Bearer token 和官方客户端的 User-Agent。
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -14,8 +13,7 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::codex_cli_version::CodexVersion;
-use crate::gateway::subscriptions::code_assist::{self, Flavor};
+use crate::gateway::subscriptions::code_assist;
 use crate::gateway::subscriptions::{
     ChatStream, LoginDone, LoginStart, SubscriptionError, chat, fail, oauth,
 };
@@ -24,7 +22,6 @@ const AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo?alt=json";
 pub const CODE_ASSIST_PROD: &str = "https://cloudcode-pa.googleapis.com";
-pub const CODE_ASSIST_DAILY: &str = "https://daily-cloudcode-pa.googleapis.com";
 
 /// access token 离过期不到这么久就刷新。
 const REFRESH_AHEAD_MS: u64 = 5 * 60 * 1000;
@@ -35,7 +32,6 @@ const ONBOARD_INTERVAL: Duration = Duration::from_secs(3);
 
 /// 借用登录的官方客户端。
 pub struct GoogleApp {
-    pub flavor: Flavor,
     /// 报错里用的名字。
     pub label: &'static str,
     /// 官方客户端的 OAuth 客户端（桌面应用类型，secret 随客户端分发，不是机密）。
@@ -53,7 +49,6 @@ pub struct GoogleApp {
 
 /// Gemini CLI 的 OAuth 客户端（与 Gemini CLI 源码里的一致）。
 pub static GEMINI_CLI: GoogleApp = GoogleApp {
-    flavor: Flavor::GeminiCli,
     label: "Gemini Code Assist",
     client_id: "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com",
     client_secret: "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",
@@ -68,89 +63,8 @@ pub static GEMINI_CLI: GoogleApp = GoogleApp {
     load_base: CODE_ASSIST_PROD,
 };
 
-/// Antigravity 的 OAuth 客户端。
-pub static ANTIGRAVITY: GoogleApp = GoogleApp {
-    flavor: Flavor::Antigravity,
-    label: "Antigravity",
-    client_id: "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com",
-    client_secret: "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",
-    scopes: &[
-        "https://www.googleapis.com/auth/cloud-platform",
-        "https://www.googleapis.com/auth/userinfo.email",
-        "https://www.googleapis.com/auth/userinfo.profile",
-        "https://www.googleapis.com/auth/cclog",
-        "https://www.googleapis.com/auth/experimentsandconfigs",
-    ],
-    callback_host: "localhost",
-    callback_path: "/oauth-callback",
-    base: CODE_ASSIST_DAILY,
-    load_base: CODE_ASSIST_PROD,
-};
-
 /// 冒充的 Gemini CLI 版本。
 const GEMINI_CLI_VERSION: &str = "0.61.0";
-/// 冒充的 Antigravity 版本基线（未探测到更高本机版本时使用；过旧会导致上游过滤新模型）。
-const ANTIGRAVITY_VERSION: &str = "2.40.0";
-
-/// 从 macOS `Info.plist` XML 中读取 `CFBundleShortVersionString` 并归一化为 `X.Y.Z`。
-fn parse_plist_short_version(plist_xml: &str) -> Option<String> {
-    let (_, after_key) = plist_xml.split_once("<key>CFBundleShortVersionString</key>")?;
-    let rest = after_key.trim_start().strip_prefix("<string>")?;
-    let (value, _) = rest.split_once("</string>")?;
-    let parsed = CodexVersion::parse(value.trim())?;
-    Some(parsed.whole())
-}
-
-/// 从候选 `Info.plist` 路径中读取最高的合法 Antigravity 版本号。
-fn detect_antigravity_version_from_plists(paths: &[PathBuf]) -> Option<String> {
-    paths
-        .iter()
-        .filter_map(|path| std::fs::read_to_string(path).ok())
-        .filter_map(|xml| parse_plist_short_version(&xml))
-        .filter_map(|text| CodexVersion::parse(&text))
-        .max()
-        .map(|version| version.whole())
-}
-
-/// 本机已安装 Antigravity Desktop 的 `Info.plist` 候选路径。
-fn antigravity_plist_candidates() -> Vec<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        let mut paths = vec![PathBuf::from(
-            "/Applications/Antigravity.app/Contents/Info.plist",
-        )];
-        if let Some(dirs) = crate::user_dirs::BaseDirs::new() {
-            paths.push(
-                dirs.home_dir()
-                    .join("Applications/Antigravity.app/Contents/Info.plist"),
-            );
-        }
-        paths
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Vec::new()
-    }
-}
-
-/// 在内置基线与本机已探测版本之间取较新者，避免降级也避免再次落后于新版本。
-fn pick_antigravity_version(detected: Option<&str>) -> String {
-    if let (Some(detected), Some(baseline)) = (
-        detected.and_then(CodexVersion::parse),
-        CodexVersion::parse(ANTIGRAVITY_VERSION),
-    ) && detected > baseline
-    {
-        return detected.whole();
-    }
-    ANTIGRAVITY_VERSION.to_string()
-}
-
-/// 请求 Antigravity Code Assist 时自报的客户端版本。
-fn antigravity_version() -> String {
-    let candidates = antigravity_plist_candidates();
-    let detected = detect_antigravity_version_from_plists(&candidates);
-    pick_antigravity_version(detected.as_deref())
-}
 
 /// 存在 gateway.json 里的凭据。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,39 +113,22 @@ impl GoogleCredentials {
 impl GoogleApp {
     /// 官方客户端发给 Code Assist 的 User-Agent。
     pub fn user_agent(&self, model: &str) -> String {
-        match self.flavor {
-            Flavor::GeminiCli => {
-                let platform = match std::env::consts::OS {
-                    "macos" => "darwin",
-                    "windows" => "win32",
-                    other => other,
-                };
-                let arch = match std::env::consts::ARCH {
-                    "x86_64" => "x64",
-                    "aarch64" => "arm64",
-                    other => other,
-                };
-                let model = if model.is_empty() {
-                    "gemini-2.5-pro"
-                } else {
-                    model
-                };
-                format!("GeminiCLI/{GEMINI_CLI_VERSION}/{model} ({platform}; {arch}; terminal)")
-            }
-            Flavor::Antigravity => {
-                let os = match std::env::consts::OS {
-                    "macos" => "darwin",
-                    other => other,
-                };
-                let arch = match std::env::consts::ARCH {
-                    "x86_64" => "amd64",
-                    "aarch64" => "arm64",
-                    other => other,
-                };
-                let version = antigravity_version();
-                format!("antigravity/hub/{version} {os}/{arch}")
-            }
-        }
+        let platform = match std::env::consts::OS {
+            "macos" => "darwin",
+            "windows" => "win32",
+            other => other,
+        };
+        let arch = match std::env::consts::ARCH {
+            "x86_64" => "x64",
+            "aarch64" => "arm64",
+            other => other,
+        };
+        let model = if model.is_empty() {
+            "gemini-2.5-pro"
+        } else {
+            model
+        };
+        format!("GeminiCLI/{GEMINI_CLI_VERSION}/{model} ({platform}; {arch}; terminal)")
     }
 
     /// Google 登录页地址。
@@ -499,22 +396,10 @@ impl GoogleApp {
             .map_err(|error| relabel(error, self.label, method))
     }
 
-    /// 找到这个账号请求要用的项目（第一次用时按官方客户端的流程开通 Code Assist）。
-    pub async fn setup(
-        &self,
-        http: &reqwest::Client,
-        credentials: &GoogleCredentials,
-    ) -> anyhow::Result<Setup> {
-        match self.flavor {
-            Flavor::GeminiCli => self.setup_gemini(http, credentials).await,
-            Flavor::Antigravity => self.setup_antigravity(http, credentials).await,
-        }
-    }
-
-    /// Gemini CLI 的流程（它的 setupUser）：loadCodeAssist；已开通就用它给的项目或用户指定的；
+    /// 找到这个账号请求要用的项目（第一次用时开通 Code Assist）。Gemini CLI 的流程（它的 setupUser）：loadCodeAssist；已开通就用它给的项目或用户指定的；
     /// 没开通就按默认 tier onboardUser。个人账号（free tier）Google 已不再服务，Standard / Enterprise
     /// 需要用户指定项目。
-    async fn setup_gemini(
+    pub async fn setup(
         &self,
         http: &reqwest::Client,
         credentials: &GoogleCredentials,
@@ -590,76 +475,6 @@ impl GoogleApp {
         })
     }
 
-    /// Antigravity 的流程：loadCodeAssist（ideType ANTIGRAVITY）给项目就用；没有就 onboardUser。
-    async fn setup_antigravity(
-        &self,
-        http: &reqwest::Client,
-        credentials: &GoogleCredentials,
-    ) -> anyhow::Result<Setup> {
-        let body = json!({ "metadata": { "ideType": "ANTIGRAVITY" } });
-        let load = self
-            .call(
-                http,
-                self.load_base,
-                "loadCodeAssist",
-                &credentials.access_token,
-                &body,
-                &[],
-            )
-            .await;
-        if credentials.project_pinned && !credentials.project_id.is_empty() {
-            let plan = load
-                .ok()
-                .map(|value| LoadReply::parse(&value).plan)
-                .unwrap_or_default();
-            return Ok(Setup::Ready {
-                project: credentials.project_id.clone(),
-                plan,
-            });
-        }
-        let load = LoadReply::parse(&load?);
-        if !load.project.is_empty() {
-            return Ok(Setup::Ready {
-                project: load.project.clone(),
-                plan: load.plan.clone(),
-            });
-        }
-        let mut tier = load.default_tier();
-        if tier.id.is_empty() || tier.id == "legacy-tier" {
-            tier.id = "free-tier".to_string();
-        }
-        let version = antigravity_version();
-        let request = json!({
-            "tier_id": tier.id,
-            "metadata": {
-                "ide_type": "ANTIGRAVITY",
-                "ide_version": version,
-                "ide_name": "antigravity",
-            },
-        });
-        let user_agent = format!("{} google-api-nodejs-client/10.3.0", self.user_agent(""));
-        let headers = [
-            ("user-agent", user_agent.as_str()),
-            ("x-goog-api-client", "gl-node/22.21.1"),
-        ];
-        let project = self
-            .onboard(http, &credentials.access_token, &request, &headers)
-            .await?;
-        if project.is_empty() {
-            let reason = load.ineligible_reason();
-            return Ok(Setup::NeedsProject(if reason.is_empty() {
-                "Antigravity 没有给这个 Google 账号分配项目：请先用这个账号登录一次 Antigravity 应用再试。"
-                    .to_string()
-            } else {
-                format!("Antigravity 不为这个 Google 账号提供服务：{reason}")
-            }));
-        }
-        Ok(Setup::Ready {
-            project,
-            plan: tier.name,
-        })
-    }
-
     /// onboardUser：长任务，没完成时轮询（有操作名就 GET 操作，没有就再发一次）。
     async fn onboard(
         &self,
@@ -668,10 +483,7 @@ impl GoogleApp {
         request: &Value,
         headers: &[(&str, &str)],
     ) -> anyhow::Result<String> {
-        let base = match self.flavor {
-            Flavor::GeminiCli => self.load_base,
-            Flavor::Antigravity => self.base,
-        };
+        let base = self.load_base;
         let mut reply = self
             .call(http, base, "onboardUser", access_token, request, headers)
             .await?;
@@ -726,8 +538,8 @@ impl GoogleApp {
             .filter(|model| !model.is_empty())
             .ok_or_else(|| fail(400, "请求里没有模型名"))?
             .to_string();
-        let inner = code_assist::build_request(&request, self.flavor, &model);
-        let body = code_assist::envelope(self.flavor, &model, &credentials.project_id, inner);
+        let inner = code_assist::build_request(&request, &model);
+        let body = code_assist::envelope(&model, &credentials.project_id, inner);
         let response = http
             .post(format!(
                 "{}/v1internal:streamGenerateContent?alt=sse",
@@ -1137,8 +949,6 @@ mod tests {
         assert!(url.contains("code_challenge=CH"));
         assert!(url.contains("code_challenge_method=S256"));
         assert!(url.contains("cloud-platform"));
-        let url = ANTIGRAVITY.authorize_url("http://localhost:1/oauth-callback", "CH", "ST");
-        assert!(url.contains("experimentsandconfigs"));
     }
 
     #[test]
@@ -1152,74 +962,6 @@ mod tests {
             GEMINI_CLI
                 .user_agent("gemini-2.5-flash")
                 .contains("/gemini-2.5-flash (")
-        );
-        assert!(ANTIGRAVITY.user_agent("").starts_with("antigravity/hub/"));
-    }
-
-    #[test]
-    fn antigravity_version_and_user_agent_meet_gemini4_minimum() {
-        let minimum = CodexVersion::parse("2.40.0").expect("valid minimum semver");
-        let baseline = CodexVersion::parse(ANTIGRAVITY_VERSION).expect("valid baseline semver");
-        assert!(
-            baseline >= minimum,
-            "ANTIGRAVITY_VERSION 基线过旧（{ANTIGRAVITY_VERSION} < 2.40.0），上游会过滤掉 Gemini 4 等新模型"
-        );
-
-        let ua = ANTIGRAVITY.user_agent("");
-        let ua_version_text = ua
-            .strip_prefix("antigravity/hub/")
-            .and_then(|rest| rest.split_whitespace().next())
-            .expect("User-Agent 应包含 antigravity/hub/<version>");
-        let ua_version = CodexVersion::parse(ua_version_text).expect("valid UA semver");
-        assert!(
-            ua_version >= minimum,
-            "Antigravity User-Agent 版本过旧：{ua}"
-        );
-    }
-
-    #[test]
-    fn parse_and_pick_antigravity_version_prefers_newer_without_downgrade() {
-        let plist = r#"
-            <dict>
-                <key>CFBundleShortVersionString</key>
-                <string>2.45.1-beta.1</string>
-                <key>CFBundleVersion</key>
-                <string>2.45.1</string>
-            </dict>
-        "#;
-        assert_eq!(
-            parse_plist_short_version(plist).as_deref(),
-            Some("2.45.1")
-        );
-        assert_eq!(
-            parse_plist_short_version("<key>CFBundleShortVersionString</key><integer>1</integer>"),
-            None
-        );
-
-        assert_eq!(pick_antigravity_version(None), ANTIGRAVITY_VERSION);
-        assert_eq!(pick_antigravity_version(Some("2.9.1")), ANTIGRAVITY_VERSION);
-        assert_eq!(pick_antigravity_version(Some("2.39.0")), ANTIGRAVITY_VERSION);
-        assert_eq!(pick_antigravity_version(Some("not-a-semver")), ANTIGRAVITY_VERSION);
-        assert_eq!(pick_antigravity_version(Some("2.45.1")), "2.45.1");
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let old_plist = dir.path().join("old.plist");
-        let new_plist = dir.path().join("new.plist");
-        let missing_plist = dir.path().join("missing.plist");
-        std::fs::write(
-            &old_plist,
-            "<dict><key>CFBundleShortVersionString</key><string>2.39.0</string></dict>",
-        )
-        .expect("write old plist");
-        std::fs::write(
-            &new_plist,
-            "<dict><key>CFBundleShortVersionString</key><string>2.46.2</string></dict>",
-        )
-        .expect("write new plist");
-        assert_eq!(
-            detect_antigravity_version_from_plists(&[missing_plist, old_plist, new_plist])
-                .as_deref(),
-            Some("2.46.2")
         );
     }
 
