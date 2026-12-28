@@ -1807,6 +1807,8 @@ export const EN_PLAIN: Record<string, string> = {
   "更多 Agent（实验）": "More agents (experimental)",
   "Codex++ 专注 Codex 与 Claude 的增强，这些 Agent 的接入不再扩充；已经接入的照常可用。": "Codex++ focuses on enhancing Codex and Claude. Support for these agents is no longer being extended; agents already connected keep working.",
   "实验订阅": "Experimental subscriptions",
+  "官方 agy 命令行": "Official agy CLI",
+  "通过官方命令行工具 agy 的 ACP 接口使用 Antigravity 里的 Gemini、Claude 等模型，不直连 Google 接口，也不保存你的 Google 令牌。需要先安装 agy（1.5.26 以上）；已经在 agy 里登录过的直接导入，没有就用浏览器登录。": "Uses Gemini, Claude and other models from Antigravity through the ACP interface of agy, the official command-line tool. Codex++ does not call Google's APIs directly and does not store your Google tokens. Install agy 1.5.26 or later first. If you are already signed in to agy, import that sign-in; otherwise sign in with the browser.",
   "冒用官方客户端身份调用未公开的接口，可能随时失效，也有账号被限制的风险；不再新增": "These call undocumented APIs using the official client's identity. They can break at any time and accounts may be restricted. No new ones will be added",
   "直连模式": "Direct mode",
   "已接入": "Connected",
