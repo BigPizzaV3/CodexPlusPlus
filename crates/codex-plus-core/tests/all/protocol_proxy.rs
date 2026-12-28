@@ -4281,6 +4281,36 @@ fn responses_request_maps_codex_custom_and_namespace_tools_to_chat_functions() {
     );
 }
 
+/// Codex 会带 Responses 专有的 `reasoning_summary_delivery`，严格的 Chat 上游见到就回 400（#3994）。
+#[test]
+fn responses_request_keeps_only_chat_stream_options() {
+    let request = |stream: bool| {
+        json!({
+            "model": "gpt-5-mini",
+            "input": "hi",
+            "stream": stream,
+            "stream_options": {
+                "reasoning_summary_delivery": "sequential_cutoff",
+                "include_obfuscation": false,
+                "include_usage": false
+            }
+        })
+    };
+    let converted = responses_to_chat_completions(request(true)).unwrap();
+    assert_eq!(
+        converted["stream_options"],
+        json!({ "include_usage": true, "include_obfuscation": false })
+    );
+    // 非流式请求带 stream_options 本身就会被 Chat 接口拒绝。
+    let converted = responses_to_chat_completions(request(false)).unwrap();
+    assert!(converted.get("stream_options").is_none());
+
+    let mut malformed = request(true);
+    malformed["stream_options"] = json!(null);
+    let converted = responses_to_chat_completions(malformed).unwrap();
+    assert_eq!(converted["stream_options"], json!({ "include_usage": true }));
+}
+
 #[test]
 fn responses_request_stream_includes_usage_and_raw_apply_patch_tool() {
     let converted = responses_to_chat_completions(json!({
