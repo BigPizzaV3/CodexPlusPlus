@@ -3006,13 +3006,19 @@ fn scan_bulk_session_rewrites_with_parser(
         if scope == SyncScope::Startup && rollout::compressed(path) {
             // Physical UUIDs can differ from the logical thread. Keep the whole thread
             // and any referenced parent out of both rollout and index updates.
-            let header = rollout::header_from(rollout::reader_from(path, file)?)?
-                .ok_or_else(|| anyhow::anyhow!("Cannot identify compressed session: {}", path.display()))?;
-            if let Some(parent) = header.history_base {
-                scan.history_parents.insert(path.clone(), vec![uuid::Uuid::parse_str(&parent)?]);
+            // 读不出身份的文件本来就不会改写，只跳过它，不能让整次启动同步失败。
+            if let Some(header) = rollout::header_from(rollout::reader_from(path, file)?)? {
+                if let Some(parent) = header.history_base.and_then(|id| uuid::Uuid::parse_str(&id).ok()) {
+                    scan.history_parents.insert(path.clone(), vec![parent]);
+                }
+                scan.skipped_threads.insert(header.id.clone());
+                scan.source_threads.insert(path.clone(), header.id);
+            } else {
+                if let Some(id) = rollout::physical_id(path) {
+                    scan.skipped_threads.insert(id.to_string());
+                }
+                scan.skipped_locked_rollout_files.push(path.clone());
             }
-            scan.skipped_threads.insert(header.id.clone());
-            scan.source_threads.insert(path.clone(), header.id);
             report_scan_progress(
                 report_progress, scan.total_rollout_files, scanned_rollout_files,
                 scan.skipped_locked_rollout_files.len(),
@@ -8549,6 +8555,9 @@ mod provider_target_snapshot_tests {
             .unwrap();
         let plain = home.join("sessions/rollout-current.jsonl");
         fs::write(&plain, record("current")).unwrap();
+        // 首行读不出会话身份的压缩文件只跳过自己，不能让整次启动同步失败。
+        let headerless = home.join("sessions/rollout-headerless.jsonl.zst");
+        fs::write(&headerless, zstd::stream::encode_all(&b"{\"type\":\"event_msg\",\"payload\":{}}\n"[..], 0).unwrap()).unwrap();
         let result = run_provider_sync_with_target_in_home(
             home.to_owned(), None, false, SyncScope::Startup, || {}, |_| {},
         );
@@ -8558,6 +8567,7 @@ mod provider_target_snapshot_tests {
         assert_eq!(indexed_provider("compressed"), "openai");
         assert_eq!(indexed_provider("current"), "relay-alpha");
         assert!(result.skipped_locked_rollout_files.contains(&archive));
+        assert!(result.skipped_locked_rollout_files.contains(&headerless));
         assert!(fs::read_to_string(&plain).unwrap().contains("relay-alpha"));
         let full = run_provider_sync(Some(home));
         assert_eq!(full.status, ProviderSyncStatus::Synced, "{}", full.message);
