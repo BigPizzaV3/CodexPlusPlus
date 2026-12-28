@@ -2121,7 +2121,7 @@ async fn write_native(
     let idle_timeout = crate::launcher::upstream_stream_idle_timeout();
     use futures_util::StreamExt;
     while let Some(next) = tokio::select! {
-        chunk = chunks.next() => chunk.map(|result| result.map_err(|error| error.without_url().to_string())),
+        chunk = chunks.next() => chunk.map(|result| result.map_err(crate::launcher::upstream_read_error)),
         _ = tokio::time::sleep(idle_timeout) => {
             Some(Err(format!(
                 "上游响应流空闲超时（{} 秒没有任何数据），放弃这次转发",
