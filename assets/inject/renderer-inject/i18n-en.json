@@ -397,6 +397,19 @@
     "新会话图片不完整，原旁支已保留": "Images are missing from the saved chat. Your side chat has been kept.",
     "保存全局热键失败": "Failed to save global hotkey",
     "保存分组": "Save group",
+    "已保存，下一条微信消息生效。": "Saved; takes effect on the next WeChat message.",
+    "已保存重置请求，下一条消息开启新会话，原历史保留。": "Reset saved; the next message will start a new session while preserving history.",
+    "当前没有待确认的微信二维码。": "There is no WeChat QR code waiting for confirmation.",
+    "微信登录二维码已更新，请使用当前二维码。": "The WeChat sign-in QR code was updated. Use the current QR code.",
+    "微信已确认登录，但网关未返回完整凭据。": "WeChat confirmed sign-in, but the gateway did not return complete credentials.",
+    "微信登录成功，但连接运行锁已损坏。": "WeChat sign-in succeeded, but the connection lock is damaged.",
+    "获取或检查登录状态失败，请刷新二维码重试。": "Failed to fetch or check sign-in status. Refresh the QR code and try again.",
+    "请先扫码登录微信。": "Sign in to WeChat with the QR code first.",
+    "微信连接正在启动。": "WeChat connection is starting.",
+    "正在停止微信连接。": "Stopping the WeChat connection.",
+    "微信连接已停止。": "WeChat connection stopped.",
+    "账号设置尚未保存，请保存后重试": "Account settings are not saved yet. Save them and try again",
+    "请填写需要重置的微信联系人 ID": "Enter the WeChat contact ID to reset",
     "保存后信任我新建或改过的 hook": "Trust hooks I create or edit on save",
     "保存壁纸调节失败": "Failed to save wallpaper adjustments",
     "保存壁纸透出失败": "Failed to save wallpaper translucency",
@@ -3641,6 +3654,70 @@
     [
       "^历史不完整，缺少前序分片 (.+)，更早的记录未导出。$",
       "History is incomplete; earlier segment $1 is missing. Earlier records were not exported."
+    ],
+    [
+      "^(.+) \\(不可用\\)$",
+      "$1 (Unavailable)"
+    ],
+    [
+      "^(.+) \\(当前值\\)$",
+      "$1 (Current value)"
+    ],
+    [
+      "^未知操作：(.+)$",
+      "Unknown action: $1"
+    ],
+    [
+      "^查询微信扫码状态失败：(.+)$",
+      "Failed to check WeChat QR status: $1"
+    ],
+    [
+      "^生成微信登录二维码失败：(.+)$",
+      "Failed to generate the WeChat sign-in QR code: $1"
+    ],
+    [
+      "^微信登录成功，但读取连接设置失败：(.+)$",
+      "WeChat sign-in succeeded, but reading connection settings failed: $1"
+    ],
+    [
+      "^微信登录成功，但保存连接凭据失败：(.+)$",
+      "WeChat sign-in succeeded, but saving connection credentials failed: $1"
+    ],
+    [
+      "^微信登录成功，但旧连接退出异常：(.+)$",
+      "WeChat sign-in succeeded, but the previous connection did not exit cleanly: $1"
+    ],
+    [
+      "^微信登录成功，但启动连接失败：(.+)$",
+      "WeChat sign-in succeeded, but starting the connection failed: $1"
+    ],
+    [
+      "^保存微信连接设置失败：(.+)$",
+      "Failed to save WeChat connection settings: $1"
+    ],
+    [
+      "^启动微信连接失败：(.+)$",
+      "Failed to start the WeChat connection: $1"
+    ],
+    [
+      "^已请求停止微信连接，但保存设置失败，下次启动时可能自动连接：(.+)$",
+      "Stop requested, but saving settings failed. The connection may start automatically next time: $1"
+    ],
+    [
+      "^保存重置请求失败：(.+)$",
+      "Failed to save the reset request: $1"
+    ],
+    [
+      "^读取微信连接设置失败：(.+)$",
+      "Failed to read WeChat connection settings: $1"
+    ],
+    [
+      "^无法读取当前工作目录：(.+)$",
+      "Could not read the current working directory: $1"
+    ],
+    [
+      "^读取微信连接项目失败：(.+)$",
+      "Failed to read WeChat connection projects: $1"
     ]
   ]
 }
