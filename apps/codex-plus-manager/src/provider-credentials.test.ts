@@ -99,6 +99,27 @@ test("只剩一个账号时仍能撤销它的停用草稿并保存模型设置",
   assert.equal(saved[0].settings.primary.disabled, false);
 });
 
+test("卡片重新登录只对所选订阅发起一次定向登录", async () => {
+  const ui = gatewayUI(undefined, { useEffect: effect => { effect(); } });
+  const provider = entry("selected", { account: "chatgpt" });
+  const calls: unknown[] = [];
+  let finished = 0;
+  const host = ui.mount(ui.ProviderCredentialsHost, {
+    openId: null, reloginId: provider.id,
+    payload: gatewayData(entry("other", { account: "chatgpt" }), provider),
+    notify: () => {}, onClose: () => {}, onReloginDone: () => { finished++; },
+    run: async (_key: string, command: string, args: unknown) => {
+      calls.push([command, args]);
+      return true;
+    },
+  });
+  host();
+  host();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, [["login_gateway_chatgpt", { skipAgents: undefined, providerId: "selected", relogin: true }]]);
+  assert.equal(finished, 1);
+});
+
 test("换唯一启用账号、分配方式和顺序只提交一次，并带上原列表的版本", async () => {
   const ui = gatewayUI();
   const provider = entry("copilot", {

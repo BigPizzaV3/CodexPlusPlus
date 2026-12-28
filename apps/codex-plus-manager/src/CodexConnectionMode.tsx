@@ -232,6 +232,7 @@ export function CodexProviderList({
   // 「账号与分配」：打开的是哪一家；打开过就一直挂着，关掉后登录提示照样在。
   const [credentialsId, setCredentialsId] = useState<string | null>(null);
   const [credentialsUsed, setCredentialsUsed] = useState(false);
+  const [reloginId, setReloginId] = useState<string | null>(null);
   // 共享供应商的就地编辑 / 同步 / 价格 / 代理 / 限速 / 测试弹窗。
   const [poolDialog, setPoolDialog] = useState<PoolProviderDialogState | null>(null);
   const [editHostUsed, setEditHostUsed] = useState(false);
@@ -567,6 +568,12 @@ export function CodexProviderList({
                 {t("编辑")}
               </MenuItem>
               {poolActions}
+              {entry.account && !entry.linkedCodexRelay && entry.source !== "native:external" ? (
+                <MenuItem disabled={busy !== null || reloginId !== null} onClick={() => {
+                  setCredentialsUsed(true);
+                  setReloginId(entry.id);
+                }}>{t("重新登录")}</MenuItem>
+              ) : null}
               {hasCredentialSettings(entry) ? (
                 <MenuItem onClick={() => { setCredentialsUsed(true); setCredentialsId(entry.id); }}>{credentialMenuLabel(entry)}</MenuItem>
               ) : null}
@@ -600,7 +607,8 @@ export function CodexProviderList({
     <div className="gw-pool-lists">
       {credentialsUsed ? (
         <Suspense fallback={null}>
-          <ProviderCredentialsHost notify={notify} onClose={() => setCredentialsId(null)} openId={credentialsId} payload={payload} run={run} />
+          <ProviderCredentialsHost notify={notify} onClose={() => setCredentialsId(null)} openId={credentialsId} payload={payload} run={run}
+            reloginId={reloginId} onReloginDone={() => setReloginId(null)} />
         </Suspense>
       ) : null}
       {editHostUsed ? (
