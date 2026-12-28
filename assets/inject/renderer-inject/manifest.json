@@ -73,7 +73,7 @@
     {
       "name": "35-offline-personal-chat.js",
       "description": "个人账号服务连接失败时保留原窗口新建聊天能力",
-      "lines": 128
+      "lines": 135
     },
     {
       "name": "35-virtual-account-work.js",
@@ -158,7 +158,7 @@
     {
       "name": "71-model-picker-groups.js",
       "description": "原生模型选择器供应商图标与折叠列表双视图、有效默认身份展示",
-      "lines": 3141
+      "lines": 3138
     },
     {
       "name": "80-session-share.js",

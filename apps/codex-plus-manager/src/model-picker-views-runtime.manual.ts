@@ -159,6 +159,8 @@ export function pickerFixtureHtml() {
   function registerCodexPlusExtensionSelector(value){fixtureState.selectors.push(value)}
   function sendCodexPlusDiagnostic(event,detail){fixtureState.diagnostics.push({event,detail})}
   function codexPlusSettings(){return {modelWhitelistUnlock:true}}
+  function codexPlusIsModelGroup(slug,groupId){return groupId==="codex-plus-gateway-groups"||slug?.startsWith("group/")}
+  function codexPerModelContextEnabled(){return false}
   function visibleElement(node){return !!node?.isConnected&&node.getClientRects().length>0&&getComputedStyle(node).display!=="none"}
   function codexServiceTierModelFromValue(value){return typeof value==="string"?value:value?.model||""}
   function codexRemoteSessionActiveProfile(){return codexPlusBackendSettings.relayProfiles[0]}

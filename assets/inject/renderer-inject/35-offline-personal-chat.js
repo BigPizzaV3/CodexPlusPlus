@@ -56,7 +56,7 @@
     const enabled = () => codexPlusBackendSettingsLoaded === true && codexPlusSettings().offlinePersonalChat === true;
     const denied = new Set();
     const identity = (key) => JSON.stringify([key[3], key[4]]);
-    let atoms, scope, cache, unsubscribe, applied, pending = false, disposed = false;
+    let atoms, scannedModules = 0, scope, cache, unsubscribe, applied, pending = false, disposed = false;
     function release() {
       const previous = applied;
       applied = null;
@@ -102,7 +102,14 @@
       if (!enabled()) return detach();
       pending = true;
       try {
-        if (!atoms) atoms = codexPlusPersonalChatAtoms(await codexRspackRuntime());
+        if (!atoms) {
+          // 扫描要把每个模块转成源码，没有新模块加载时不重复扫。
+          const runtime = await codexRspackRuntime();
+          const count = Object.keys(runtime?.c || {}).length;
+          if (count === scannedModules) return;
+          scannedModules = count;
+          atoms = codexPlusPersonalChatAtoms(runtime);
+        }
         if (!atoms || disposed || !enabled()) return;
         if (!scope) {
           const current = codexPlusFindAppScope();

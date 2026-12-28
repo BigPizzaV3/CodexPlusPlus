@@ -1,6 +1,7 @@
 :root .shell .gw-quota-history { min-width:0; font-size:12px; color:hsl(var(--muted-foreground)); font-variant-numeric:tabular-nums; container-type:inline-size; }
 .qh-head, .qh-axis, .qh-key { display:flex; align-items:center; justify-content:space-between; gap:8px; }
 .qh-head strong { font-size:27px; line-height:1.4; font-weight:550; color:hsl(var(--foreground)); }
+:root .shell .qh-head .app-select, :root .shell .gw-quota-curve-heading .app-select { flex:none; width:120px; }
 .qh-plot { display:flex; position:relative; height:clamp(120px,20cqw,180px); margin:47px 43px 0 0; }
 .qh-grid { position:absolute; width:100%; border-top:1px solid hsl(var(--border)); pointer-events:none; }
 .qh-grid span { position:absolute; left:calc(100% + 8px); transform:translateY(-50%); }

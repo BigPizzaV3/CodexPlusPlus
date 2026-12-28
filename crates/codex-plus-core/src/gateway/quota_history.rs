@@ -192,7 +192,8 @@ fn write(path: &Path, scope: &(String, String), quota: &ProviderQuota) -> anyhow
         )?;
     }
     // Compact once per account per UTC day. Retain daily readings indefinitely,
-    // plus observations on either side of an expiry or a substantial refill.
+    // plus observations on either side of an expiry or a refill of more than one point.
+    // 滚动窗口会持续小幅回落，按「任何回落都保留」会让它永远压不下来。
     let day = quota.updated_at_ms / DAY;
     if transaction.execute(
         "INSERT INTO history_compaction VALUES (?1,?2)
@@ -215,8 +216,8 @@ fn write(path: &Path, scope: &(String, String), quota: &ProviderQuota) -> anyhow
                  AND observed / width = next_at / width
                  AND (prev_reset IS NULL OR prev_reset > observed)
                  AND (reset IS NULL OR reset > next_at)
-                 AND (prev_used IS NULL OR prev_used <= used)
-                 AND used <= next_used
+                 AND (prev_used IS NULL OR prev_used - used <= 1)
+                 AND used - next_used <= 1
                  AND NOT EXISTS (SELECT 1 FROM history_card_resets c
                     WHERE c.scope=?1 AND c.at_ms>coalesce(prev_at,0) AND c.at_ms<=next_at)
              )",
@@ -247,19 +248,13 @@ pub(super) async fn record_refresh(relay: &RelayProfile, quota: &ProviderQuota) 
 fn read(path: &Path, scope: &(String, String), now: u64) -> anyhow::Result<Vec<QuotaObservation>> {
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     connection.busy_timeout(Duration::from_millis(100))?;
-    let salt = salt(&connection)?;
-    let legacy_scope = if scope.0 == "official" {
-        fingerprint(&salt, &(scope.0.clone(), format!("chatgpt:{}", scope.1)))
-    } else {
-        fingerprint(&salt, scope)
-    };
-    let scope = fingerprint(&salt, scope);
+    let scope = fingerprint(&salt(&connection)?, scope);
     let mut statement = connection.prepare(
         "SELECT minutes, observed, reset, used FROM history_points
-         WHERE scope IN (?1, ?4) AND observed BETWEEN ?2 AND ?3
+         WHERE scope = ?1 AND observed <= ?2
          ORDER BY bucket DESC, minutes",
     )?;
-    let observations = statement.query_map(params![scope, 0, now, legacy_scope], |row| {
+    let observations = statement.query_map(params![scope, now], |row| {
         let minutes = row.get::<_, u64>(0)?;
         Ok(QuotaObservation {
             window_minutes: (minutes != 0).then_some(minutes),
@@ -275,10 +270,10 @@ fn read(path: &Path, scope: &(String, String), now: u64) -> anyhow::Result<Vec<Q
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_card_resets')",
         [], |row| row.get::<_,bool>(0))? {
         let mut query = connection.prepare(
-            "SELECT at_ms FROM history_card_resets WHERE scope IN (?1,?2) AND at_ms<=?3 ORDER BY at_ms"
+            "SELECT at_ms FROM history_card_resets WHERE scope=?1 AND at_ms<=?2 ORDER BY at_ms"
         )?;
         let cards = query
-            .query_map(params![scope, legacy_scope, now], |r| r.get::<_, u64>(0))?
+            .query_map(params![scope, now], |r| r.get::<_, u64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut previous = std::collections::HashMap::new();
         for point in points.iter_mut().rev() {
@@ -385,6 +380,28 @@ mod tests {
             [count(1), count(30), count(120), count(400)],
             [288, 48, 12, 1]
         );
+    }
+
+    #[test]
+    fn small_rolling_declines_are_still_downsampled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rolling");
+        let scope = ("test".into(), "rolling".into());
+        let mut db = writable(&path).unwrap();
+        let key = fingerprint(&salt(&db).unwrap(), &scope);
+        let tx = db.transaction().unwrap();
+        for slot in 0..288u64 {
+            let at = 100 * DAY + slot * 5 * MINUTE_MS;
+            tx.execute(
+                "INSERT INTO history_points VALUES (?1, 300, ?2, ?2, NULL, ?3)",
+                params![key, at, 90.0 - slot as f64 * 0.25],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        let quota = ProviderQuota { updated_at_ms: 130 * DAY, ..ProviderQuota::default() };
+        write(&path, &scope, &quota).unwrap();
+        assert_eq!(read(&path, &scope, 130 * DAY).unwrap().len(), 48);
     }
 
     #[test]

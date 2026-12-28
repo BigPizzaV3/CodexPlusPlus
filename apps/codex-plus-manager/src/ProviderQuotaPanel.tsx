@@ -186,7 +186,7 @@ function QuotaCard({ entry, now, busy, refresh }: {
 
 function QuotaChart({ entry, history, windows, values, localIntervals, now }: { localIntervals?: QuotaValueSummary["localIntervals"]; entry: GatewayPoolEntry; history: QuotaObservation[]; windows: QuotaWindow[]; values: WindowQuotaValue[]; now: number }) {
   const [selected, setSelected] = useState<number | "all">("all");
-  const [page, setPage] = useState<"history" | "trend" | "calendar">("history");
+  const [page, setPage] = useState<"trend" | "history" | "calendar">("trend");
   const [range, setRange] = useState(0);
   const [hover, setHover] = useState<number | null>(null);
   const tooltipId = useId();
@@ -295,12 +295,12 @@ function QuotaChart({ entry, history, windows, values, localIntervals, now }: { 
         onKeyDown={event => {
           if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
           event.preventDefault();
-          const tabs = ["history", "trend", "calendar"] as const;
+          const tabs = ["trend", "history", "calendar"] as const;
           const next = tabs[(tabs.indexOf(page) + (event.key === "ArrowRight" ? 1 : 2)) % 3];
           event.currentTarget.querySelector<HTMLButtonElement>(`[data-view="${next}"]`)?.focus();
           choosePage(next);
         }}>
-        {([{ id: "history", label: "历史", Icon: ChartColumn }, { id: "trend", label: "走势", Icon: ChartLine }, { id: "calendar", label: "日历", Icon: CalendarDays }] as const).map(({ id, label, Icon }) =>
+        {([{ id: "trend", label: "走势", Icon: ChartLine }, { id: "history", label: "历史", Icon: ChartColumn }, { id: "calendar", label: "日历", Icon: CalendarDays }] as const).map(({ id, label, Icon }) =>
           <button key={id} type="button" role="tab" id={`${tooltipId}-${id}`} data-view={id} aria-selected={page === id}
             aria-controls={`${tooltipId}-panel`} data-active={page === id} tabIndex={page === id ? 0 : -1} onClick={() => choosePage(id)}>
             <Icon aria-hidden="true" />{t(label)}
@@ -318,7 +318,7 @@ function QuotaChart({ entry, history, windows, values, localIntervals, now }: { 
           options={[
             { value: "0", label: t("本周期") },
             { value: "-1", label: t("最近周期") },
-            ...[1, 7, 30, 90, 365].map(n => ({ value: String(n), label: n + (locale === "en-US" ? "d" : " 天") })),
+            ...[1, 7, 30, 90, 365].map(n => ({ value: String(n), label: tf("{0} 天", [n]) })),
             { value: "-2", label: t("全部") },
           ]} />}
       </div>
@@ -410,7 +410,7 @@ function QuotaChart({ entry, history, windows, values, localIntervals, now }: { 
     </div>
     <div className="gw-quota-curve-readings">
       {plotted.map(({ key, tone, name, last, cycle, trend: { forecast, reason } }) => {
-        const eta = cycle.waiting ? (locale === "en-US" ? "Awaiting active window" : "等待窗口启动，暂不预测") : forecast ? (forecast.endsEmpty ? tf("按此速度，约 {0} 用完", [quotaDate(forecast.endAt)])
+        const eta = cycle.waiting ? t("等待窗口启动，暂不预测") : forecast ? (forecast.endsEmpty ? tf("按此速度，约 {0} 用完", [quotaDate(forecast.endAt)])
           : forecast.reachesReset ? tf("重置时预计剩余 {0}%", [percent(forecast.endLeft)])
             : tf("短期推算：{0} 剩余 {1}%", [quotaDate(forecast.endAt), percent(forecast.endLeft)]))
           : !last ? t("等待首次额度采样") : reason === "stale" ? t("最近读数已过期，暂不预测")

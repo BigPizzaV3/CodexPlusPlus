@@ -18,32 +18,30 @@ function resetCardUsable(card: ResetCredit, now: number) {
   return card.usable && card.status === "available" && (card.expiresAtMs == null || card.expiresAtMs > now);
 }
 
-const labels = {
-  natural: ["自然重置", "Scheduled reset"], card: ["重置卡已使用", "Credit redeemed"],
-  possibleGpt: ["疑似 GPT 直接重置", "Possible GPT reset"], increase: ["额度回升", "Quota increased"],
-  rolling: ["滚动回补", "Rolling refill"], expiry: ["窗口到期 · 采样中断", "Expiry · sampling gap"],
+const eventLabels = {
+  natural: "自然重置", card: "重置卡已使用", possibleGpt: "疑似 GPT 直接重置",
+  increase: "额度回升", rolling: "滚动回补", expiry: "窗口到期 · 采样中断",
 };
 
 export function QuotaEvents({ events, formatDate }: { events: QuotaEvent[]; formatDate: (at: number) => string }) {
   const [expanded, setExpanded] = useState(false);
   if (!events.length) return null;
-  const en = intlLocale() === "en-US";
   const pct = (used: number) => Number((100 - used).toFixed(2)) + "%";
   return <section className="gw-quota-events">
-    <div><strong>{en ? "Resets and increases" : "重置与额度回升"}</strong>
-      <span>{en ? "Remaining before → after" : "相邻实测剩余"}</span></div>
+    <div><strong>{t("重置与额度回升")}</strong>
+      <span>{t("相邻实测剩余")}</span></div>
     {events.slice(expanded ? 0 : -4).reverse().map(({ kind, at, before, after }) => {
       const gain = Number((before.usedPercent - after.usedPercent).toFixed(2));
       const measurements = formatDate(before.observedAtMs) + " → " + formatDate(after.observedAtMs);
       return <div data-event={kind} key={after.observedAtMs} title={measurements}>
         <time>{formatDate(at)}</time>
-        <b>{labels[kind][en ? 1 : 0]}</b>
+        <b>{t(eventLabels[kind])}</b>
         <span>{pct(before.usedPercent)} → {pct(after.usedPercent)}</span>
-        <strong>{gain > 0 ? "+" + gain + (en ? " pp" : " 个百分点") : "—"}</strong>
+        <strong>{gain > 0 ? tf("+{0} 个百分点", [gain]) : "—"}</strong>
       </div>;
     })}
     {events.length > 4 && <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-      {expanded ? (en ? "Collapse" : "收起") : (en ? "Show all" : "查看全部")} · {events.length}
+      {t(expanded ? "收起" : "查看全部")} · {events.length}
     </button>}
   </section>;
 }
@@ -64,7 +62,7 @@ export function QuotaCalendar({ entry, minutes, cycle, now, formatDate: quotaDat
   const move = (page: number) => { setOffset(page); setHovered(undefined); setLocked(undefined); };
   const toggleLock = (detail: Detail) => setLocked(current => current?.id === detail.id ? undefined : detail);
   const idle = cycle.idle.filter(span => span.start < range.end && span.end > range.start);
-  const idleLabel = locale === "en-US" ? "Estimated idle" : "推定空转";
+  const idleLabel = t("推定空转");
   const slots = quotaCalendarSlots(cycle, minutes, now, range);
   const quota = entry.quota;
   const window = quota?.windows.find(window => window.windowMinutes === minutes);

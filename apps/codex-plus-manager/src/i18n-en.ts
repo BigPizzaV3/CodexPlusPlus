@@ -5984,6 +5984,25 @@ export const EN_PLAIN: Record<string, string> = {
   "请输入以 http:// 或 https:// 开头的图片 URL。": "Enter an image URL starting with http:// or https://.",
   "选一张图片或输入 HTTP(S) 图片 URL 立即验证当前 VLM 配置（使用表单当前值，无需保存）。": "Choose an image or enter an HTTP(S) image URL to verify the current VLM config immediately (uses current form values without saving).",
   "测试图片 URL": "Test image URL",
+  "自然重置": "Scheduled reset",
+  "重置卡已使用": "Reset credit used",
+  "疑似 GPT 直接重置": "Possible GPT reset",
+  "额度回升": "Quota increased",
+  "滚动回补": "Rolling refill",
+  "窗口到期 · 采样中断": "Window expired · sampling gap",
+  "重置与额度回升": "Resets and increases",
+  "相邻实测剩余": "Remaining before → after",
+  "查看全部": "Show all",
+  "推定空转": "Estimated idle",
+  "无采样": "No sample",
+  "剩余额度": "Remaining quota",
+  "历史范围": "History range",
+  "用卡": "Credit",
+  "疑似 GPT": "GPT?",
+  "到期": "Expired",
+  "现在": "Now",
+  "每柱末次实测": "Last sample per bar",
+  "等待窗口启动，暂不预测": "Waiting for the window to start; no forecast yet",
 };
 
 // Interpolated strings: tf("前缀 {0}", [x]) -> EN_TEMPLATE["前缀 {0}"] with {0} filled.
@@ -6958,6 +6977,8 @@ export const EN_TEMPLATE: Record<string, string> = {
   "已选供应商（{0}）": "Selected provider ({0})",
   "❌ 上游拒绝了当前图片编码/格式（HTTP {0}）：建议切换 VLM 协议（如 Anthropic Messages）或调整图片编码方式": "❌ Upstream rejected the image encoding/format (HTTP {0}): try switching VLM protocol (e.g. Anthropic Messages) or image encoding",
   "❌ 模型不支持图片输入（HTTP {0}）：请更换支持视觉能力的 VLM 模型": "❌ Model does not support image input (HTTP {0}): switch to a vision-capable VLM model",
+  "{0} 小时 {1} 分钟": "{0} h {1} min",
+  "+{0} 个百分点": "+{0} pp",
 };
 
 // Backend (Rust) messages returned via result.message. These are translated

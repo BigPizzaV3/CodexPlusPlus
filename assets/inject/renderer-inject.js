@@ -15638,7 +15638,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     const enabled = () => codexPlusBackendSettingsLoaded === true && codexPlusSettings().offlinePersonalChat === true;
     const denied = new Set();
     const identity = (key) => JSON.stringify([key[3], key[4]]);
-    let atoms, scope, cache, unsubscribe, applied, pending = false, disposed = false;
+    let atoms, scannedModules = 0, scope, cache, unsubscribe, applied, pending = false, disposed = false;
     function release() {
       const previous = applied;
       applied = null;
@@ -15684,7 +15684,14 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       if (!enabled()) return detach();
       pending = true;
       try {
-        if (!atoms) atoms = codexPlusPersonalChatAtoms(await codexRspackRuntime());
+        if (!atoms) {
+          // 扫描要把每个模块转成源码，没有新模块加载时不重复扫。
+          const runtime = await codexRspackRuntime();
+          const count = Object.keys(runtime?.c || {}).length;
+          if (count === scannedModules) return;
+          scannedModules = count;
+          atoms = codexPlusPersonalChatAtoms(runtime);
+        }
         if (!atoms || disposed || !enabled()) return;
         if (!scope) {
           const current = codexPlusFindAppScope();
@@ -42311,7 +42318,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       [data-codex-plus-model-heading]:has(>.codex-plus-window-pane:not([hidden])){height:145px!important;min-height:145px;padding-bottom:113px!important;box-sizing:border-box}
       [data-codex-plus-model-heading]:has(>.codex-plus-window-pane:not([hidden]))>.codex-plus-model-view-controls{top:20px}
       .codex-plus-model-search:has(.codex-plus-window-pane:not([hidden])){height:145px;min-height:145px;box-sizing:border-box;padding-bottom:105px}
-      .codex-plus-window-pane{position:absolute;inset:auto 12px 0;height:105px;border-top:1px solid color-mix(in srgb,currentColor 10%,transparent);font-size:12px;font-variant-numeric:tabular-nums;--window-accent:light-dark(#42765d,#8fcfaf)}
+      .codex-plus-window-pane{position:absolute;inset:auto 12px 0;height:105px;border-top:1px solid color-mix(in srgb,currentColor 10%,transparent);font-size:12px;font-variant-numeric:tabular-nums;--window-accent:var(--color-text-link,var(--color-token-text-link,var(--codex-plus-switch-on,#2563eb)))}
       .codex-plus-window-pane[hidden],.codex-plus-window-toggle[hidden]{display:none!important}
       .codex-plus-window-toggle,.codex-plus-window-pane button,.codex-plus-window-value{font:inherit;color:inherit;cursor:pointer;background:none;border:0;padding:0;white-space:nowrap}
       .codex-plus-window-toggle{font-size:12px;flex:none}
@@ -42332,9 +42339,6 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       .codex-plus-window-ticks .codex-plus-window-mark{position:absolute;bottom:0;height:15px;font-size:11px;padding:0 4px;transform:translateX(-50%);background:var(--color-surface-elevated-secondary,var(--color-token-bg-primary,Canvas))}
       .codex-plus-window-mark[aria-pressed="true"]{font-weight:650;color:var(--window-accent)}
       .codex-plus-window-ticks .codex-plus-window-mark:last-child{transform:translateX(-100%);padding-right:0}
-      /* Old local window chooser can remain installed during an upgrade. */
-      .codex-plus-model-search:has(.codex-plus-window-toggle)>[data-window-chooser="inline"],
-      .codex-plus-model-search:has(.codex-plus-window-toggle)>button[aria-label="上下文窗口"]:not(.codex-plus-window-toggle){display:none!important}
       .codex-plus-model-search:focus-within{border-bottom-color:var(--color-text-link,var(--color-token-text-link,var(--codex-plus-switch-on,#2563eb)))}
       .codex-plus-model-search-icon{display:grid;place-items:center;flex:none;color:var(--color-text-tertiary,rgba(205,205,215,.55))}
       .codex-plus-model-search-icon svg{display:block;width:14px;height:14px}
