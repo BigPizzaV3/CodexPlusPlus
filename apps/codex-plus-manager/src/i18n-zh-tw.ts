@@ -1663,6 +1663,8 @@ export const TW_PLAIN: Record<string, string> = {
   "更多 Agent（实验）": "更多 Agent（實驗）",
   "Codex++ 专注 Codex 与 Claude 的增强，这些 Agent 的接入不再扩充；已经接入的照常可用。": "Codex++ 專注 Codex 與 Claude 的增強，這些 Agent 的接入不再擴充；已經接入的照常可用。",
   "实验订阅": "實驗訂閱",
+  "官方 agy 命令行": "官方 agy 命令列",
+  "通过官方命令行工具 agy 的 ACP 接口使用 Antigravity 里的 Gemini、Claude 等模型，不直连 Google 接口，也不保存你的 Google 令牌。需要先安装 agy（1.5.26 以上）；已经在 agy 里登录过的直接导入，没有就用浏览器登录。": "透過官方命令列工具 agy 的 ACP 介面使用 Antigravity 裡的 Gemini、Claude 等模型，不直連 Google 介面，也不儲存你的 Google 權杖。需要先安裝 agy（1.5.26 以上）；已經在 agy 裡登入過的直接匯入，沒有就用瀏覽器登入。",
   "冒用官方客户端身份调用未公开的接口，可能随时失效，也有账号被限制的风险；不再新增": "冒用官方客戶端身份呼叫未公開的介面，可能隨時失效，也有帳號被限制的風險；不再新增",
   "直连模式": "直連模式",
   "已接入": "已接入",
