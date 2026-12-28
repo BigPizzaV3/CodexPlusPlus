@@ -1278,6 +1278,13 @@ fn dsh_client_plugin_gets_renderer_glue_and_routed_fetch() {
     let renderer = std::fs::read_to_string(dir.join("renderer.js")).unwrap();
     assert!(renderer.contains(r#"config: {"greeting":"hey"}"#), "{renderer}");
 
+    let probe = Command::new(toolchain.node.as_ref().unwrap())
+        .arg(fixture("client-renderer.mjs"))
+        .arg(dir.join("renderer.js"))
+        .output()
+        .unwrap();
+    assert!(probe.status.success(), "{}", String::from_utf8_lossy(&probe.stderr));
+
     let backend = dir.join("backend/main.mjs");
     let script = format!(
         "const {{ default: create }} = await import({}); const methods = create(); const reply = await methods.fetch({{ path: '/api/client-demo/echo', method: 'POST', headers: {{ 'content-type': 'application/json' }}, body: JSON.stringify({{ text: 'ping' }}) }}); const missing = await methods.fetch({{ path: '/api/nope' }}); const rpc = await methods.rpc({{ channel: '/client-demo', endpoint: 'ping', payload: {{ a: 1 }} }}); const denied = await methods.rpc({{ channel: '/client-demo', endpoint: 'secret' }}); const nobody = await methods.rpc({{ channel: '/other', endpoint: 'x' }}); process.stdout.write(JSON.stringify({{ reply, missing: missing.status, rpc, denied, nobody }})); process.exit(0)",
