@@ -880,7 +880,8 @@
         const client = await codexPlusAppServerClient("local");
         await refreshListed(client);
         const skipped = Array.isArray(result.skipped) ? result.skipped : [];
-        setStatus(skipped.length ? `跳过的目录：${skipped.map((item) => `${item.root}（${item.message}）`).join("；")}` : "", skipped.length ? "warn" : "");
+        // 用逗号连接，英文界面才能按分隔符逐段翻译每一条原因。
+        setStatus(skipped.length ? `跳过的目录：${skipped.map((item) => `${item.root}（${item.message}）`).join("，")}` : "", skipped.length ? "warn" : "");
       } catch (error) {
         setStatus(`读取失败：${error?.message || error}`, "error");
       } finally {
