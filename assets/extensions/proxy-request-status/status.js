@@ -121,6 +121,7 @@
           waiting: "等待上游返回",
           retrying: (count) => `正在重试 ×${count}`,
           generating: "正在生成",
+          attempt: (count) => `第 ${count} 次`,
           fallback: "请求进行中",
           lastError: "上次",
           aria: "请求状态",
@@ -130,6 +131,7 @@
           waiting: "Waiting for upstream",
           retrying: (count) => `Retrying ×${count}`,
           generating: "Generating",
+          attempt: (count) => `attempt ${count}`,
           fallback: "Request in progress",
           lastError: "Last",
           aria: "Request status",
@@ -276,7 +278,7 @@
     if (startedAtMs > 0) meta.push(codexPlusProxyStatusFormatDuration(codexPlusProxyStatusState.nowMs - startedAtMs));
     const estimated = Number(request.estimatedOutputTokens) || 0;
     if (phase === "generating" && estimated > 0) meta.push(`~${estimated > 999 ? `${(estimated / 1000).toFixed(1)}k` : estimated} tok`);
-    else if (attempts > 1) meta.push(`第 ${attempts} 次`);
+    else if (attempts > 1) meta.push(text.attempt(attempts));
     if (visibleRequests.length > 1) meta.push(`+${visibleRequests.length - 1}`);
 
     // 内容和上一轮一样就不重建（倒计时按秒变，500ms 一跳时有一半是重复的）。

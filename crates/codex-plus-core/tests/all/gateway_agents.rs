@@ -812,3 +812,50 @@ fn dsh_cordis_patch_disambiguates_same_named_group_and_bare_model_on_disk() {
     disable_binding(ctx, &BackendSettings::default(), &agent).unwrap();
     assert!(!path.exists(), "原本不存在时断开后应清理干净");
 }
+
+/// 旧版把 JetBrains Air 写进了没有程序会读的 `JetBrains/Air`：启动时还原那边，改写到 `~/.jetbrains`（#4004）。
+#[test]
+fn jetbrains_air_moves_from_the_legacy_directory_once() {
+    use codex_plus_core::gateway::apply::reapply_if_port_changed;
+    let fixture = fixture();
+    let ctx = &fixture.ctx;
+    let agent = ToolId::Unknown("jetbrains-air".to_owned());
+    let spec = agents::spec("jetbrains-air").unwrap();
+    let current = (spec.config_path)(&ctx.agent_env);
+    let current_dir = current.parent().unwrap().to_path_buf();
+    let legacy_dir = ctx.agent_env.app_config().join("JetBrains").join("Air");
+    let mine = r#"{"agent_servers":{"Mine":{"command":"x"}}}"#;
+    std::fs::create_dir_all(&current_dir).unwrap();
+    std::fs::write(&current, mine).unwrap();
+    enable_binding(ctx, &agent, binding()).unwrap();
+
+    // 造出旧版接入后的现场：文件和存档都在旧目录，新目录只有用户自己的配置。
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    for name in ["acp.json", "codexplus-opencode.json"] {
+        std::fs::rename(current_dir.join(name), legacy_dir.join(name)).unwrap();
+    }
+    std::fs::write(&current, mine).unwrap();
+    let stash = agents::connect::stash_path(ctx, spec.id);
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&stash).unwrap()).unwrap();
+    let files = saved["files"].as_object_mut().unwrap();
+    for (path, record) in std::mem::take(files) {
+        let name = std::path::Path::new(&path).file_name().unwrap().to_owned();
+        files.insert(legacy_dir.join(name).to_string_lossy().into_owned(), record);
+    }
+    std::fs::write(&stash, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+    assert_eq!(reapply_if_port_changed(ctx).unwrap(), 1);
+    assert_eq!(std::fs::read_to_string(legacy_dir.join("acp.json")).unwrap(), mine);
+    assert!(!legacy_dir.join("codexplus-opencode.json").exists());
+    let moved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&current).unwrap()).unwrap();
+    assert_eq!(moved["agent_servers"]["Mine"]["command"], "x");
+    assert_eq!(moved["agent_servers"]["Codex++"]["args"][0], "acp");
+    assert!(agents::connect::points_at_gateway(ctx, spec));
+    assert_eq!(reapply_if_port_changed(ctx).unwrap(), 0, "挪过一次就不再改写");
+
+    disable_binding(ctx, &BackendSettings::default(), &agent).unwrap();
+    assert_eq!(std::fs::read_to_string(&current).unwrap(), mine);
+    assert!(!current_dir.join("codexplus-opencode.json").exists());
+}

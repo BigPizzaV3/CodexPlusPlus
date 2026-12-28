@@ -76,14 +76,43 @@ fn inline_text(filename: &str, bytes: &[u8], budget: usize) -> Result<String, &'
 
 #[test]
 fn only_small_text_documents_are_inlined() {
-    assert_eq!(inline_text("report.TXT", b"WX-SYNC-795", 11).as_deref(), Ok("WX-SYNC-795"));
-    assert_eq!(inline_text("doc.pdf", b"%PDF-1.7", 32).unwrap_err(), "暂不支持该格式（仅支持 txt/md/csv/json/tsv 文本）");
-    assert_eq!(inline_text("main.rs", b"fn main() {}", 32).unwrap_err(), "暂不支持该格式（仅支持 txt/md/csv/json/tsv 文本）");
-    assert_eq!(inline_text("README", b"no ext", 32).unwrap_err(), "暂不支持该格式（仅支持 txt/md/csv/json/tsv 文本）");
-    assert_eq!(inline_text("big.txt", &vec![b'a'; MAX_INLINE_TEXT_BYTES + 1], MAX_INLINE_TEXT_BYTES).unwrap_err(), "超过 32 KiB 限制");
-    assert_eq!(inline_text("second.txt", b"too long", 4).unwrap_err(), "本条消息文本附件累计超过 32 KiB 限制");
-    assert_eq!(inline_text("x.csv", b"x\0y", 32).unwrap_err(), "包含二进制内容");
-    assert_eq!(inline_text("bad.txt", b"\xff\xfe", 32).unwrap_err(), "不是有效的 UTF-8 文本");
+    assert_eq!(
+        inline_text("report.TXT", b"WX-SYNC-795", 11).as_deref(),
+        Ok("WX-SYNC-795")
+    );
+    assert_eq!(
+        inline_text("doc.pdf", b"%PDF-1.7", 32).unwrap_err(),
+        "暂不支持该格式（仅支持 txt/md/csv/json/tsv 文本）"
+    );
+    assert_eq!(
+        inline_text("main.rs", b"fn main() {}", 32).unwrap_err(),
+        "暂不支持该格式（仅支持 txt/md/csv/json/tsv 文本）"
+    );
+    assert_eq!(
+        inline_text("README", b"no ext", 32).unwrap_err(),
+        "暂不支持该格式（仅支持 txt/md/csv/json/tsv 文本）"
+    );
+    assert_eq!(
+        inline_text(
+            "big.txt",
+            &vec![b'a'; MAX_INLINE_TEXT_BYTES + 1],
+            MAX_INLINE_TEXT_BYTES
+        )
+        .unwrap_err(),
+        "超过 32 KiB 限制"
+    );
+    assert_eq!(
+        inline_text("second.txt", b"too long", 4).unwrap_err(),
+        "本条消息文本附件累计超过 32 KiB 限制"
+    );
+    assert_eq!(
+        inline_text("x.csv", b"x\0y", 32).unwrap_err(),
+        "包含二进制内容"
+    );
+    assert_eq!(
+        inline_text("bad.txt", b"\xff\xfe", 32).unwrap_err(),
+        "不是有效的 UTF-8 文本"
+    );
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -132,7 +161,9 @@ impl MediaApiResponse {
     pub fn check_status(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.ret == 0 && self.errcode == 0,
-            "微信媒体 API 被拒绝：ret={} errcode={}", self.ret, self.errcode
+            "微信媒体 API 被拒绝：ret={} errcode={}",
+            self.ret,
+            self.errcode
         );
         Ok(())
     }
@@ -161,7 +192,9 @@ fn validate_decoded_image(bytes: &[u8], format: image::ImageFormat) -> anyhow::R
     let limits = image_decode_limits();
     let mut dim_reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
     dim_reader.limits(limits.clone());
-    let (width, height) = dim_reader.into_dimensions().context("图片尺寸无效或超出限制")?;
+    let (width, height) = dim_reader
+        .into_dimensions()
+        .context("图片尺寸无效或超出限制")?;
     anyhow::ensure!(
         width > 0
             && height > 0
@@ -197,7 +230,9 @@ impl PreparedUpload {
             let (canonical, bytes) = super::outbound::read_desktop_file(path)?;
             let kind = resolve_upload_kind(&bytes, kind)?;
             Self::prepare(&canonical, &bytes, kind)
-        }).await.context("读取电脑端附件任务失败")?
+        })
+        .await
+        .context("读取电脑端附件任务失败")?
     }
 
     pub(super) async fn inline_image(url: String) -> anyhow::Result<Self> {
@@ -214,11 +249,21 @@ impl PreparedUpload {
             let bytes = STANDARD.decode(encoded).context("图片编码无效")?;
             anyhow::ensure!(bytes.len() <= MAX_ATTACHMENT_BYTES, "图片超过 100 MiB 限制");
             validate_decoded_image(&bytes, format).context("内嵌图片无法解码")?;
-            Self::prepare(Path::new(&format!("image.{ext}")), &bytes, AttachmentKind::Image)
-        }).await.context("准备内嵌图片任务失败")?
+            Self::prepare(
+                Path::new(&format!("image.{ext}")),
+                &bytes,
+                AttachmentKind::Image,
+            )
+        })
+        .await
+        .context("准备内嵌图片任务失败")?
     }
 
-    pub(super) async fn read_workspace(path: &Path, workspace: &Path, kind: AttachmentKind) -> anyhow::Result<Self> {
+    pub(super) async fn read_workspace(
+        path: &Path,
+        workspace: &Path,
+        kind: AttachmentKind,
+    ) -> anyhow::Result<Self> {
         let path = path.to_owned();
         let workspace = workspace.to_owned();
         tokio::task::spawn_blocking(move || {
@@ -295,7 +340,10 @@ impl MediaClient {
         let mut remaining = MAX_ATTACHMENT_BYTES;
         let mut text_budget = MAX_INLINE_TEXT_BYTES;
         for (index, item) in items.into_iter().enumerate() {
-            match self.download_item(item, directory, remaining, text_budget).await {
+            match self
+                .download_item(item, directory, remaining, text_budget)
+                .await
+            {
                 Ok((attachment, size, text)) => {
                     match text {
                         Some(Ok((name, body))) => {

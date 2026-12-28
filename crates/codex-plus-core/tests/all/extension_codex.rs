@@ -183,7 +183,7 @@ fn sync_migrates_matching_legacy_entries_once_and_preserves_unknown_ones() {
     let manager = manager(&temp);
     let home = temp.path().join("codex");
     let legacy = manager.tool_exec_dir().with_file_name(".codex-sync");
-    let role = legacy.join("agents/kit-checker.toml");
+    let role = legacy.join("agents").join("kit-checker.toml");
     fs::create_dir_all(role.parent().unwrap()).unwrap();
     fs::create_dir_all(&home).unwrap();
     fs::write(&role, "developer_instructions = \"before\"\n").unwrap();

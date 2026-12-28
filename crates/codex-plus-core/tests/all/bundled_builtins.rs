@@ -235,6 +235,30 @@ fn status_bar_packages_are_valid_and_only_use_public_interfaces() {
     }
 }
 
+/// `assets/extensions/` 里的包要么随 Codex++ 下发，要么写明为什么不下发，免得新增的包漏登记（#3993）。
+#[test]
+fn every_extension_source_is_bundled_or_explicitly_left_out() {
+    let not_bundled = [
+        USAGE_STATUSLINE_DIR,  // 已由社区拓展替代，下架
+        "native-image-route",  // 会接管图片页并可能产生费用，只能手动安装
+    ];
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/extensions");
+    let mut sources = std::fs::read_dir(root)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.path().join("codexpp.json").is_file())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    sources.sort();
+    let mut expected = codex_plus_core::bundled_extensions::packages()
+        .into_iter()
+        .map(|(name, _)| name)
+        .chain(not_bundled)
+        .collect::<Vec<_>>();
+    expected.sort();
+    assert_eq!(sources, expected);
+}
+
 #[test]
 fn retired_usage_statusline_is_unlisted_and_stale_dir_cleaned() {
     let temp = tempfile::tempdir().unwrap();

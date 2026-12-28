@@ -53,3 +53,17 @@
 
 :root .shell .gw-quota-calendar-range { touch-action: pan-y; cursor: grab; user-select: none; }
 :root .shell .gw-quota-calendar-range:active { cursor: grabbing; }
+
+:root .shell .gw-quota-events {
+  margin-top: 10px; max-height: 260px; overflow: auto; font-size: 12px; font-variant-numeric: tabular-nums;
+}
+:root .shell .gw-quota-events > div {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 7px 2px;
+  border-top: 1px solid hsl(var(--border)); color: hsl(var(--muted-foreground));
+}
+:root .shell .gw-quota-events span { margin-left: auto; color: hsl(var(--foreground)); }
+:root .shell .gw-quota-events b { color: hsl(var(--foreground)); font-weight: 500; }
+:root .shell .gw-quota-events [data-event] strong { min-width: 95px; text-align: right; color: hsl(var(--status-success)); }
+:root .shell .gw-quota-events [data-event="card"] b { color: hsl(209 76% 53%); }
+:root .shell .gw-quota-events [data-event="possibleGpt"] b { color: hsl(var(--status-warning)); }
+:root .shell .gw-quota-events button { padding: 4px; color: inherit; cursor: pointer; }

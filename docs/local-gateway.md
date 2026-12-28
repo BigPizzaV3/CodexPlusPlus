@@ -341,9 +341,17 @@ Windows 上，供应商显式指定的代理或直连优先。未指定时按上
   快过期时刷新并写回，再按各家协议（protobuf、AWS 事件流、Code Assist、各家 JSON）发出去，答复统一转成
   Chat SSE；失败按状态码回给管道（401 停用到重新登录、429 冷却）。登录方式按家而定：浏览器、验证码、导入本机
   官方客户端的登录、粘贴凭据。Gemini Code Assist 只支持 Standard / Enterprise（需要 Google Cloud 项目 id，
-  可在粘贴框里填）；Antigravity 账号有被 Google 停用的风险。
+  可在粘贴框里填）。
+- **Antigravity** 不直连 Google 接口，也不读、不存 Google 令牌：经官方命令行工具 `agy`（1.5.26 以上）的 ACP 接口
+  （`agy acp`）使用本机登录的账号。
+  - 登录可以导入 `agy` 里已有的，或让 `agy` 打开浏览器登录；`agy` 同时只有一个账号，重复登录更新同一条供应商。
+    以前用 Google 登录直连添加的账号已停用（会导致封号），需要重新登录。
+  - `agy` 跑在状态目录的 `antigravity/` 下，和平时用的 `agy` 会话、规则、MCP 配置分开；它自带的读写文件、终端、
+    访问网页都用权限规则关掉，模型只能用 Codex 等调用方的工具，沙箱和审批照常生效。自带的联网搜索仍可用。
+  - `agy` 有自己的系统提示，Codex、Claude Code 自己的系统提示不会转过去；用户的指令、AGENTS.md 等照转。
+  - 同一个工具调用等结果超过约 3 分钟（比如一直没点审批）时，这一轮会重开会话并带上之前的对话，多花一次输入。
 - 国内厂商的编码套餐（Qoder、WorkBuddy、ZCode、Xiaomi MiMo 等）不内置。
-- 除 ChatGPT API 外，以上登录都是冒用官方客户端身份调用未公开的接口，可能随时失效，也有账号被限制的风险。
+- 除 ChatGPT API 和 Antigravity 外，以上登录都是冒用官方客户端身份调用未公开的接口，可能随时失效，也有账号被限制的风险。
 
 ## OpenCode Go 聚合接入 DeepSeek-V4.1-Flash
 

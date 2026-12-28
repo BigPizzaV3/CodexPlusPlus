@@ -383,6 +383,11 @@ fn synthetic_reply(method: &str, path: &str) -> Reply {
         r#"{"memories":[],"memory_num_tokens":0,"memory_max_tokens":0}"#.to_string()
     } else if path.ends_with("/user_system_messages") {
         r#"{"enabled":false,"about_user_message":"","about_model_message":""}"#.to_string()
+    } else if path.ends_with("/aura/site_status") {
+        // 内置浏览器读页面正文前查站点状态，`agent` / `page_content` 必须是布尔值（true 为封禁），
+        // 缺了就按「安全检查不可用」拒绝读取（#4006）。本地账号拿不到官方的站点封禁名单，
+        // 这里一律答「未封禁」；Codex 自己的网址策略、用户授权和自动审批不经过这个接口，照常生效。
+        r#"{"feature_status":{"user_site_settings_toggle":false,"agent":false,"side_chat":false,"cursor_chat":false,"page_view":false,"page_content":false,"analytics":false},"debug_reason":null,"enabled":true}"#.to_string()
     } else if path.ends_with("/wham/github/operations/account") {
         r#"{"currentUser":{"status":"unauthenticated","account":null}}"#.to_string()
     } else if path.ends_with("/user_segments") {
@@ -1441,6 +1446,17 @@ mod tests {
     fn connector_link_is_null_not_missing() {
         let (_, reply) = reply_for("GET", "/backend-api/aip/connectors/abc/link");
         assert_eq!(reply.body, r#"{"link":null}"#);
+    }
+
+    #[test]
+    fn site_status_has_boolean_verdicts_for_the_browser() {
+        for query in ["", "?site_url=https%3A%2F%2Fexample.com%2F&url_request_source=x&turn_id=1"] {
+            let (_, reply) = reply_for("GET", &format!("/backend-api/aura/site_status{query}"));
+            assert_eq!(reply.status, 200);
+            let body: Value = serde_json::from_str(&reply.body).unwrap();
+            assert_eq!(body["feature_status"]["agent"], false);
+            assert_eq!(body["feature_status"]["page_content"], false);
+        }
     }
 
     #[test]

@@ -148,6 +148,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   codexAppThirdPartyReasoningCollapse: boolean;
   /** 拿不到远程功能开关（国内网络）时补开「替我审批」入口（#2817），默认关。 */
   codexAppOfflineAutoReview: boolean;
+  codexAppOfflinePersonalChat: boolean;
   /** Statsig 界面增强：隐藏升级推销、放宽网络超时、补开记忆，默认关。 */
   codexAppStatsigOverrides: boolean;
   /** Statsig 开关逐项覆盖（Codex 页面 Feature Lab 里改）：开关 ID → "on" / "off" / "native"。管理器只原样保留。 */

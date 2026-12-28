@@ -544,6 +544,10 @@ pub async fn consume(relay: &RelayProfile, request_id: &str) -> anyhow::Result<C
     forget(&relay.id);
     operation.finish(outcome)?;
     operation.finish_cooldown_tracking(outcome);
+    drop(operation);
+    if outcome == ConsumeOutcome::Reset {
+        super::quota_history::record_card_reset(relay, now_ms()).await;
+    }
     Ok(outcome)
 }
 

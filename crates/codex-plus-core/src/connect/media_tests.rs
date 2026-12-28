@@ -13,7 +13,10 @@ const PNG: &[u8] = b"\x89PNG\r\n\x1a\nweixin-test-image";
 fn valid_png() -> Vec<u8> {
     let mut bytes = Vec::new();
     image::DynamicImage::ImageRgb8(image::RgbImage::new(2, 2))
-        .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
         .unwrap();
     bytes
 }
@@ -29,7 +32,11 @@ fn png_with_dimensions(width: u32, height: u32) -> Vec<u8> {
     for &byte in &ihdr {
         crc ^= byte as u32;
         for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
         }
     }
     crc ^= 0xffff_ffffu32;
@@ -271,15 +278,26 @@ async fn direct_all_files_can_send_an_absolute_file_without_a_working_directory(
     let server = MockServer::start().await;
     Mock::given(path("/ilink/bot/getuploadurl"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"upload_param":"test"})))
-        .expect(1).mount(&server).await;
+        .expect(1)
+        .mount(&server)
+        .await;
     Mock::given(path("/cdn/upload"))
         .respond_with(ResponseTemplate::new(200).insert_header("x-encrypted-param", "test"))
-        .expect(1).mount(&server).await;
+        .expect(1)
+        .mount(&server)
+        .await;
     Mock::given(path("/ilink/bot/sendmessage"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ret":0})))
-        .expect(1).mount(&server).await;
-    let permit = OutboundPolicy::with_scope(true, "peer", "", OutboundScope::All, "").permit("peer").unwrap();
-    client(&server).send_workspace_attachment("peer", &file, AttachmentKind::File, "context", &permit).await.unwrap();
+        .expect(1)
+        .mount(&server)
+        .await;
+    let permit = OutboundPolicy::with_scope(true, "peer", "", OutboundScope::All, "")
+        .permit("peer")
+        .unwrap();
+    client(&server)
+        .send_workspace_attachment("peer", &file, AttachmentKind::File, "context", &permit)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -775,7 +793,11 @@ async fn unreadable_text_files_do_not_pollute_shared_warnings() {
     let root = tempfile::tempdir().unwrap();
     let inbox = Inbox::create(root.path()).unwrap();
     let result = client(&server).download_attachments(&msg, &inbox).await;
-    assert!(result.warnings.is_empty(), "读不了的文本附件不能污染共用 warnings：{:?}", result.warnings);
+    assert!(
+        result.warnings.is_empty(),
+        "读不了的文本附件不能污染共用 warnings：{:?}",
+        result.warnings
+    );
     assert_eq!(result.attachments.len(), 5);
     assert_eq!(result.text_files.len(), 1);
     assert_eq!(result.text_files[0].0, "a.txt");
@@ -809,10 +831,23 @@ async fn outbound_images_enforce_dimension_limits_and_send_webp_gif_as_files_in_
     std::fs::write(&truncated, b"\x89PNG\r\n\x1a\ntruncated").unwrap();
 
     for bad in [&too_wide, &too_many_pixels, &truncated] {
-        assert!(PreparedUpload::desktop_file(bad.clone(), AttachmentKind::Image).await.is_err(), "{bad:?}");
-        assert!(PreparedUpload::read_workspace(bad, dir.path(), AttachmentKind::Image).await.is_err(), "{bad:?}");
+        assert!(
+            PreparedUpload::desktop_file(bad.clone(), AttachmentKind::Image)
+                .await
+                .is_err(),
+            "{bad:?}"
+        );
+        assert!(
+            PreparedUpload::read_workspace(bad, dir.path(), AttachmentKind::Image)
+                .await
+                .is_err(),
+            "{bad:?}"
+        );
     }
-    let wide_url = format!("data:image/png;base64,{}", STANDARD.encode(png_with_dimensions(8193, 1)));
+    let wide_url = format!(
+        "data:image/png;base64,{}",
+        STANDARD.encode(png_with_dimensions(8193, 1))
+    );
     assert!(PreparedUpload::inline_image(wide_url).await.is_err());
 
     // WebP 与 GIF 在 Workspace 和 All 两种回传范围下行为一致：统一降级按普通文件发送。
@@ -832,11 +867,15 @@ async fn outbound_images_enforce_dimension_limits_and_send_webp_gif_as_files_in_
         } else {
             ""
         };
-        let permit = OutboundPolicy::with_scope(true, "peer", workspace_arg, scope, "").permit("peer").unwrap();
+        let permit = OutboundPolicy::with_scope(true, "peer", workspace_arg, scope, "")
+            .permit("peer")
+            .unwrap();
         for file in [&webp, &gif] {
             let server = MockServer::start().await;
             Mock::given(path("/ilink/bot/getuploadurl"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"upload_param":"test"})))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(json!({"upload_param":"test"})),
+                )
                 .expect(1)
                 .mount(&server)
                 .await;
@@ -856,9 +895,15 @@ async fn outbound_images_enforce_dimension_limits_and_send_webp_gif_as_files_in_
                 .unwrap();
             let requests = server.received_requests().await.unwrap();
             let upload_req: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
-            assert_eq!(upload_req["media_type"], 3, "scope={scope:?} file={file:?} 应按普通文件上传");
+            assert_eq!(
+                upload_req["media_type"], 3,
+                "scope={scope:?} file={file:?} 应按普通文件上传"
+            );
             let msg_req: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
-            assert_eq!(msg_req["msg"]["item_list"][0]["type"], 4, "scope={scope:?} file={file:?} 应按文件消息发送");
+            assert_eq!(
+                msg_req["msg"]["item_list"][0]["type"], 4,
+                "scope={scope:?} file={file:?} 应按文件消息发送"
+            );
         }
     }
 }

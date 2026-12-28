@@ -4281,6 +4281,36 @@ fn responses_request_maps_codex_custom_and_namespace_tools_to_chat_functions() {
     );
 }
 
+/// Codex 会带 Responses 专有的 `reasoning_summary_delivery`，严格的 Chat 上游见到就回 400（#3994）。
+#[test]
+fn responses_request_keeps_only_chat_stream_options() {
+    let request = |stream: bool| {
+        json!({
+            "model": "gpt-5-mini",
+            "input": "hi",
+            "stream": stream,
+            "stream_options": {
+                "reasoning_summary_delivery": "sequential_cutoff",
+                "include_obfuscation": false,
+                "include_usage": false
+            }
+        })
+    };
+    let converted = responses_to_chat_completions(request(true)).unwrap();
+    assert_eq!(
+        converted["stream_options"],
+        json!({ "include_usage": true, "include_obfuscation": false })
+    );
+    // 非流式请求带 stream_options 本身就会被 Chat 接口拒绝。
+    let converted = responses_to_chat_completions(request(false)).unwrap();
+    assert!(converted.get("stream_options").is_none());
+
+    let mut malformed = request(true);
+    malformed["stream_options"] = json!(null);
+    let converted = responses_to_chat_completions(malformed).unwrap();
+    assert_eq!(converted["stream_options"], json!({ "include_usage": true }));
+}
+
 #[test]
 fn responses_request_stream_includes_usage_and_raw_apply_patch_tool() {
     let converted = responses_to_chat_completions(json!({
@@ -5734,6 +5764,9 @@ async fn upstream_connect_failures_are_retried_before_reporting_502() {
 
 #[tokio::test]
 async fn concurrent_primary_failures_only_advance_failover_once() {
+    if run_rotation_test_in_child("concurrent_primary_failures_only_advance_failover_once") {
+        return;
+    }
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
     let _lock = settings_path_test_lock();
     let primary = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -5773,8 +5806,28 @@ async fn concurrent_primary_failures_only_advance_failover_once() {
     }).await.unwrap();
 }
 
+// 普通请求会清空进程级轮询选择器，避免并行用例重置跨请求的游标。
+fn run_rotation_test_in_child(name: &str) -> bool {
+    const CHILD: &str = "CODEX_PLUS_TEST_ROTATION_CHILD";
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(format!("protocol_proxy::{name}"))
+        .env(CHILD, name)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+    true
+}
+
 #[tokio::test]
 async fn conversation_rotation_prefers_the_client_session_to_changing_response_ids() {
+    if run_rotation_test_in_child("conversation_rotation_prefers_the_client_session_to_changing_response_ids") {
+        return;
+    }
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
     let _lock = settings_path_test_lock();
     let first = MockServer::start().await;

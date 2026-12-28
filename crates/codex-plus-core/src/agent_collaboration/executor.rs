@@ -179,6 +179,12 @@ fn is_codex_file_name(configured: &str) -> bool {
     })
 }
 
+/// 本机的 Antigravity 命令行工具 `agy`（订阅接入也用它）。
+pub(crate) fn find_antigravity() -> Option<PathBuf> {
+    let local_appdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    auto_detect_executable(Provider::Antigravity, local_appdata.as_deref())
+}
+
 /// 未填写路径时的自动查找顺序。
 fn auto_detect_executable(provider: Provider, local_appdata: Option<&Path>) -> Option<PathBuf> {
     let mut candidates = Vec::new();

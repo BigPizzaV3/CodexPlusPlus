@@ -190,7 +190,7 @@ Codex++ 是 AI 编程 Agent 的统一管理应用，构建于万物皆拓展的�
   </tr>
   <tr>
     <td valign="top"><strong>✨ 输入与阅读</strong><br>语音输入、输入预测、粘贴修复、下一步建议、打字特效、消息书签。</td>
-    <td valign="top"><strong>📈 用量状态栏</strong><br>输出吞吐、缓存命中与上下文占用。</td>
+    <td valign="top"><strong>📈 用量状态栏</strong><br>输出吞吐、缓存命中与上下文占用。由社区拓展提供，需另外安装。</td>
   </tr>
   <tr>
     <td valign="top"><strong>⚡ API Key 原生 Fast</strong><br>纯 API Key 也能用 Standard / Fast 控件。</td>
@@ -323,6 +323,8 @@ Codex++ 自带的 Codex 增强（插件市场解锁、模型白名单、原生 F
 </table>
 
 ### 用量状态栏
+
+由社区拓展提供，不随 Codex++ 安装：在「万物皆拓展」的社区栏搜索「用量状态栏」安装。
 
 <p align="center">
   <img src="docs/images/usage-statusline.png" alt="输入框下方的用量状态栏：输出吞吐、缓存命中与上下文占用" width="100%">

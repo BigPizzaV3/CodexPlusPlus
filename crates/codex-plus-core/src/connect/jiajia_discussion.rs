@@ -20,7 +20,9 @@ impl JiajiaBridge {
         }
         let Some(arg) = arg else {
             return match self.inner().discussion.take() {
-                Some(task) if !task.0.is_finished() => "已停止讨论，已发出的请求可能仍会计费。".into(),
+                Some(task) if !task.0.is_finished() => {
+                    "已停止讨论，已发出的请求可能仍会计费。".into()
+                }
                 _ => "当前没有进行中的讨论。".into(),
             };
         };
@@ -37,7 +39,11 @@ impl JiajiaBridge {
             return "有模型未接入 Codex，未发起讨论。发 /讨论 查看可用模型。".into();
         }
         let mut inner = self.inner();
-        if inner.discussion.as_ref().is_some_and(|task| !task.0.is_finished()) {
+        if inner
+            .discussion
+            .as_ref()
+            .is_some_and(|task| !task.0.is_finished())
+        {
             return "已有讨论进行中，可发 /停止讨论 后重试。".into();
         }
         let client = self.client.clone();
@@ -52,7 +58,12 @@ impl JiajiaBridge {
 }
 
 pub(super) async fn run_rounds<F, Fut>(
-    client: &WeixinClient, peer: &str, token: &str, models: &[String; 3], topic: &str, mut respond: F,
+    client: &WeixinClient,
+    peer: &str,
+    token: &str,
+    models: &[String; 3],
+    topic: &str,
+    mut respond: F,
 ) where
     F: FnMut(DiscussionTurn) -> Fut,
     Fut: Future<Output = anyhow::Result<String>>,
@@ -79,7 +90,10 @@ mod tests {
 
     #[test]
     fn require_three_explicit_models_and_preserve_the_topic() {
-        assert_eq!(parse_args("A | B｜ C | 议题 | 选项"), Some((["A", "B", "C"], "议题 | 选项")));
+        assert_eq!(
+            parse_args("A | B｜ C | 议题 | 选项"),
+            Some((["A", "B", "C"], "议题 | 选项"))
+        );
         for text in ["", "A|B|C", "A| |C|议题", "A|B|C| "] {
             assert_eq!(parse_args(text), None);
         }

@@ -974,9 +974,31 @@
     }
   }
 
+  /**
+   * 会话被 Codex 加载后会一直占着写锁，本地删除只能拒绝（#4012）。改由 Codex 自己停掉写入再删。
+   * 这样删没有备份，调用前必须让用户确认过。
+   */
+  async function deleteLoadedLocalSession(ref) {
+    const threadId = normalizedCodexThreadUuid(ref.session_id);
+    const failed = (message) => ({ status: "failed", session_id: ref.session_id, message, undo_token: null, backup_path: null });
+    if (ref.host_id !== "local" || !threadId) return failed("无法确定会话主机归属，未删除");
+    let client = null;
+    try { client = await discoverNativeHostClient(ref); } catch {}
+    client = client || nativeHostClient("local");
+    if (!client) return failed("没有找到 Codex 的删除接口，未删除。请在 Codex 的聊天菜单里删除");
+    try {
+      const result = await client.sendRequest("thread/delete", { threadId });
+      if (result?.error || result?.status === "failed") throw new Error(result.error?.message || "");
+      return { status: "server_deleted", session_id: ref.session_id, message: "已由 Codex 永久删除，无法撤销", undo_token: null, backup_path: null };
+    } catch (error) {
+      const reason = typeof error?.message === "string" ? error.message.trim() : "";
+      return failed(reason ? `Codex 未能删除这个会话：${reason}` : "Codex 未能删除这个会话");
+    }
+  }
+
   if (window.__CODEX_PLUS_TEST_SESSION_REF__) {
     Object.assign(window.__codexPlusSessionRefTest, {
-      registerNativeHostClient, deleteRemoteSession, deletePayloadHost,
+      registerNativeHostClient, deleteRemoteSession, deleteLoadedLocalSession, deletePayloadHost,
     });
   }
 

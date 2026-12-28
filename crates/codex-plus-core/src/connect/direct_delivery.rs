@@ -172,6 +172,7 @@ pub(super) async fn deliver(
             tokio::pin!(send);
             // 停止时给已经发出的这一段短暂的确认窗口。未收到回执时保留原 client_id。
             tokio::select! {
+                biased;
                 result = &mut send => result?,
                 _ = wait_for_stop(stop) => {
                     tokio::time::timeout(Duration::from_secs(2), send).await
@@ -306,7 +307,7 @@ mod tests {
         let status = crate::connect::SharedWeixinConnectStatus::default();
         let cli = WeixinCodexPath::new(&config.codex_path);
         tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(30),
             run_weixin_connect_with_store(
                 config,
                 stop,

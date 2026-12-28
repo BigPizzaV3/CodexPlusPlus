@@ -348,5 +348,13 @@ test("请求状态条固定单行高度且流式更新原地改文案，不再�
   api.state.requests = [{ ...current, relayName: "Codex++ 本地服务" }];
   api.render();
   assert.equal(metaNode.textContent, "gpt-6.2");
+  api.state.requests = [{ ...current, attempts: 2 }];
+  api.render();
+  assert.equal(metaNode.textContent, "gpt-6.2 · 第 2 次");
+  // 英文界面的尝试次数也要跟着界面语言，不能混进中文。
+  document.documentElement.lang = "en-US";
+  api.render();
+  assert.equal(api.state.node._codexPlusParts.phaseNode.textContent, "Waiting for upstream");
+  assert.equal(metaNode.textContent, "gpt-6.2 · attempt 2");
   assert.equal(appendCount, 1);
 });

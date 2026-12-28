@@ -1658,6 +1658,10 @@
     "这台设备": "This device",
     "这将关闭尚未创建成功的会话，无法撤销。": "This will close the unsaved conversation and cannot be undone.",
     "这将永久删除远端任务及其子任务，无法撤销。": "This will permanently delete the remote task and its subtasks and cannot be undone.",
+    "Codex 还在使用这个会话，只能由 Codex 永久删除，它的子任务也会一起删除，无法撤销。": "Codex is still using this chat, so only Codex can delete it. The chat and its subtasks will be permanently deleted and cannot be undone.",
+    "没有找到 Codex 的删除接口，未删除。请在 Codex 的聊天菜单里删除": "Could not find Codex's delete function, so nothing was deleted. Delete the chat from its menu in Codex.",
+    "已由 Codex 永久删除，无法撤销": "Permanently deleted by Codex. This cannot be undone.",
+    "Codex 未能删除这个会话": "Codex could not delete this chat",
     "这是 Codex++ 本地服务接管 Codex 时生成的条目，由本地服务维护，这里只能切换。": "This entry was created when Codex++ Local Service took over Codex. It is managed by Local Service and can only be switched here.",
     "这是高风险开关。": "This is a high-risk flag.",
     "这条 hook 和同组的其他 hook 共用 matcher，改了 matcher 会把它拆成单独一组。": "This hook shares a matcher with others in its group; changing it splits it into its own group.",
@@ -1845,7 +1849,39 @@
     "百度千帆 Coding Plan": "Baidu Qianfan Coding Plan",
     "语音服务地址已变更，请确认后重新填写密钥或环境变量": "The voice service endpoint changed. Check it and re-enter the key or environment variable.",
     "语音服务配置已变更，请确认后重录": "Voice service settings changed. Check them and record again.",
-    "请从聊天列表打开已保存的会话": "Open a saved session from the chat list"
+    "请从聊天列表打开已保存的会话": "Open a saved session from the chat list",
+    "重新启用": "Re-enable",
+    "重新启用这个 Key": "Re-enable this key",
+    "已临时停用该 Key（重启后自动恢复）。": "Key temporarily disabled (restored automatically on restart).",
+    "已重新启用该 Key。": "Key re-enabled.",
+    "上次提交已保存，后续修改仍待保存。": "The last submission was saved. Later changes are still unsaved.",
+    "供应商配置已在别处被修改，请核对保留的草稿后再保存。": "Provider configuration was modified elsewhere. Review the kept draft before saving again.",
+    "关联": "Link",
+    "关联已有会话": "Link existing chats",
+    "模糊搜索名称、首条消息或路径，空格分词": "Fuzzy search names, first messages, or paths; separate terms with spaces",
+    "会话翻页": "Chat pages",
+    "正在查找会话…": "Searching chats…",
+    "共 0 条": "0 results",
+    "已关联": "Linked",
+    "点击重试": "Click to retry",
+    "本地未归档会话 · 可多选": "Local unarchived chats · Select multiple",
+    "等待新会话发送": "Waiting for the new chat to be sent",
+    "取消等待": "Stop waiting",
+    "新对话的输入框里会填好任务内容，你确认后发送。对话开始跑，任务进「进行中」；全部正常跑完后进「待验收」。": "The new chat's input box is prefilled with the task, and you send it after review. When the chat starts, the task moves to \"In progress\"; after every chat finishes normally, it moves to \"In review\".",
+    "解除": "Unlink",
+    "解除关联": "Unlink",
+    "处理草稿": "Resolve draft",
+    "复制文件路径": "Copy file paths",
+    "已复制文件路径": "File paths copied",
+    "任务保存失败，已保留草稿": "Could not save the task. Your draft was kept",
+    "输入框中保留了你的草稿。可以复制草稿后取消，或选择要保留的版本。": "Your draft is kept in the input box. Copy it and cancel, or choose which version to keep.",
+    "使用文件内容": "Use file content",
+    "保存我的修改": "Save my changes",
+    "未能打开关联会话，请从当前窗口的侧栏搜索该会话后重试。": "Could not open the linked chat. Search for it in this window's sidebar and try again.",
+    "新聊天中已有其他草稿，未覆盖。请先保存或清空后重试。": "The new chat already has another draft, so it was left as is. Save or clear it and try again.",
+    "未能确认新聊天草稿，任务状态未改动。请展开侧栏后重试。": "Could not verify the new chat draft, so the task status was left unchanged. Expand the sidebar and try again.",
+    "请先处理未保存的任务修改": "Resolve unsaved task changes first",
+    "创建任务草稿失败": "Could not create the task draft"
   },
   "templates": {
     "上次余额 {0} · {1}": "Last balance {0} · {1}",
@@ -2624,6 +2660,14 @@
     [
       "^删除“(.+)”？这将永久删除远端任务及其子任务，无法撤销。$",
       "Delete \"$1\"? This will permanently delete the remote task and its subtasks and cannot be undone."
+    ],
+    [
+      "^删除“(.+)”？Codex 还在使用这个会话，只能由 Codex 永久删除，它的子任务也会一起删除，无法撤销。$",
+      "Delete \"$1\"? Codex is still using this chat, so only Codex can delete it. The chat and its subtasks will be permanently deleted and cannot be undone."
+    ],
+    [
+      "^Codex 未能删除这个会话：(.+)$",
+      "Codex could not delete this chat: $1"
     ],
     [
       "^删除“(.+)”？$",
@@ -3448,6 +3492,42 @@
     [
       "^本地拓展 (.+) 可能含有未发布的改动。安装会替换本地文件，原目录将移到备份目录。$",
       "Local extension $1 may contain unpublished changes. Installing will replace local files and move the existing folder to the backup directory."
+    ],
+    [
+      "^(\\d+) 分钟前$",
+      "$1m ago"
+    ],
+    [
+      "^(\\d+) 小时前$",
+      "$1h ago"
+    ],
+    [
+      "^(\\d+) 天前$",
+      "$1d ago"
+    ],
+    [
+      "^共 (\\d+) 条 · 第 (\\d+) / (\\d+) 页$",
+      "$1 results · Page $2 / $3"
+    ],
+    [
+      "^已选 (\\d+) 个会话$",
+      "$1 chat(s) selected"
+    ],
+    [
+      "^(\\d+) 个任务文件超过 1 MiB，请在编辑器中缩短后刷新。$",
+      "$1 task file(s) exceed 1 MiB. Shorten them in an editor, then refresh."
+    ],
+    [
+      "^T-(\\d+) 的标题已在其他窗口修改$",
+      "T-$1 title was changed in another window"
+    ],
+    [
+      "^T-(\\d+) 的正文已在其他窗口修改$",
+      "T-$1 description was changed in another window"
+    ],
+    [
+      "^未能确认新聊天的工作目录，请先选择项目再重试：(.+)$",
+      "Could not verify the working directory for the new chat. Choose a project and try again: $1"
     ]
   ]
 }

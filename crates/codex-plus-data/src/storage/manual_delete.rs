@@ -6,7 +6,11 @@ use codex_plus_core::codex_sqlite::{
     codex_thread_history_db_path_from_home, session_db_paths_for_selection,
     writable_session_db_paths_for_candidates,
 };
+use codex_plus_core::session_retention_guard::GuardDeferReason;
 use std::time::Duration;
+
+const WRITER_BUSY_MESSAGE: &str =
+    "Codex 还在使用这个会话，未删除。请在 Codex 里删除，或退出 Codex 后再试";
 
 pub(super) fn delete(
     adapter: &SQLiteStorageAdapter,
@@ -158,6 +162,12 @@ pub(super) fn delete(
         Ok(())
     })();
     if let Err(error) = outcome {
+        // 写锁在改动任何数据之前取得，这里失败说明会话完好无损。
+        if let Some(GuardDeferReason::WriterLockBusy(_)) = error.downcast_ref() {
+            let mut busy = failed(&id, WRITER_BUSY_MESSAGE.into());
+            busy.status = DeleteStatus::WriterBusy;
+            return busy;
+        }
         progress.failures.push(error.to_string());
     }
     progress.result(&id)

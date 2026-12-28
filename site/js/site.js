@@ -251,6 +251,12 @@
       return { top: top, ads: ads };
     }
 
+    function validPayload(payload) {
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
+      var rawTop = payload.top_ad || payload.topAds || payload.topAd;
+      return Array.isArray(payload.ads) || Boolean(rawTop && typeof rawTop === "object");
+    }
+
     function cardEl(ad, featured) {
       var card = document.createElement("a");
       card.className = featured ? "sponsor-banner" : "sponsor-card";
@@ -313,7 +319,10 @@
         cache: "no-store", credentials: "omit", signal: controller.signal
       }).then(function (r) {
         if (!r.ok) throw new Error(String(r.status));
-        return r.json();
+        return r.json().then(function (payload) {
+          if (!validPayload(payload)) throw new Error("invalid sponsor list");
+          return payload;
+        });
       }).finally(function () {
         clearTimeout(timer);
       }).catch(function () {

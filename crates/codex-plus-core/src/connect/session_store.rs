@@ -16,7 +16,11 @@ pub(super) struct PendingDirect {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "stage", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "stage",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub(super) enum DirectProgress {
     /// 开轮前先落盘，回执到达后补上 turn_id。即使没有回执，也不能再执行一次。
     Dispatched {
@@ -60,7 +64,8 @@ pub struct ConnectState {
 impl ConnectState {
     pub(super) fn bind_thread(&mut self, peer: &str, thread_id: &str, work_dir: &std::path::Path) {
         self.remove_thread(peer);
-        self.thread_ids.insert(peer.to_owned(), thread_id.to_owned());
+        self.thread_ids
+            .insert(peer.to_owned(), thread_id.to_owned());
         self.thread_work_dirs
             .insert(thread_id.to_owned(), work_dir.to_path_buf());
     }

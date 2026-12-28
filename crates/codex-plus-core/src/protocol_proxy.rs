@@ -2204,10 +2204,12 @@ const EXTRA_CHAT_PASSTHROUGH_FIELDS: &[&str] = &[
     "seed",
     "service_tier",
     "stop",
-    "stream_options",
     "top_logprobs",
     "user",
 ];
+/// Chat Completions 认识的 `stream_options` 字段。Responses 还有自己的（如 Codex 会带的
+/// `reasoning_summary_delivery`），严格校验参数的 Chat 上游见到就回 400（#3994）。
+const CHAT_STREAM_OPTION_FIELDS: &[&str] = &["include_usage", "include_obfuscation"];
 const ERROR_BODY_PREVIEW_LIMIT: usize = 1024;
 
 pub(crate) fn exec_retry_after_duration(
@@ -2995,10 +2997,12 @@ fn responses_to_chat_completions_with_context(
     if body.get("stream").and_then(Value::as_bool).unwrap_or(false) {
         let mut stream_options = body
             .get("stream_options")
+            .and_then(Value::as_object)
             .cloned()
-            .unwrap_or_else(|| json!({}));
-        stream_options["include_usage"] = json!(true);
-        result["stream_options"] = stream_options;
+            .unwrap_or_default();
+        stream_options.retain(|key, _| CHAT_STREAM_OPTION_FIELDS.contains(&key.as_str()));
+        stream_options.insert("include_usage".to_string(), json!(true));
+        result["stream_options"] = Value::Object(stream_options);
     }
 
     apply_chat_reasoning_options(
@@ -3100,9 +3104,6 @@ fn responses_to_chat_completions_with_context(
     apply_chat_response_format(&mut result, &body, model);
 
     for key in EXTRA_CHAT_PASSTHROUGH_FIELDS {
-        if *key == "stream_options" && result.get("stream_options").is_some() {
-            continue;
-        }
         if let Some(value) = body.get(*key) {
             result[*key] = value.clone();
         }
@@ -10259,7 +10260,12 @@ async fn upstream_request_parts_with_meta(
             converted.body
         }
         // Responses → Gemini generateContent：模型与流式标志体现在 URL 中。
-        RelayProtocol::Gemini => crate::gemini_bridge::responses_to_gemini_request(request_json)?,
+        RelayProtocol::Gemini => {
+            crate::gemini_bridge::responses_to_gemini_request_with_streaming(
+                request_json,
+                request_is_stream,
+            )?
+        }
     };
     if request_conversion
         && relay.protocol == RelayProtocol::ChatCompletions
