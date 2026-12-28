@@ -1627,8 +1627,12 @@ mod runtime_backend_tests {
         let mut hanging = Box::pin(call(&manager, key, "hang", Value::Null, Duration::from_secs(30), None));
         assert!(futures_util::poll!(&mut hanging).is_pending());
         for _ in 0..4 {
-            let error = call(&manager, key, "hang", Value::Null, Duration::from_millis(20), None).await.unwrap_err();
-            assert!(error.to_string().contains("超时"));
+            // Windows 管道写入可能在首次 poll 后仍持有写锁，继续驱动长请求直到取消。
+            let error = tokio::select! {
+                result = &mut hanging => panic!("长请求提前结束: {result:?}"),
+                result = call(&manager, key, "hang", Value::Null, Duration::from_millis(20), None) => result.unwrap_err(),
+            };
+            assert!(error.to_string().contains("超时"), "{error:#}");
             assert_eq!(count(), 1);
         }
         drop(hanging);
