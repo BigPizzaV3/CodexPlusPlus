@@ -269,44 +269,67 @@ pub struct SseReader {
     buffer: Vec<u8>,
     event: String,
     data: Vec<String>,
+    event_bytes: usize,
 }
 
 impl SseReader {
-    pub fn push(&mut self, bytes: &[u8]) -> Vec<(String, String)> {
-        self.buffer.extend_from_slice(bytes);
+    pub fn push(&mut self, bytes: &[u8]) -> anyhow::Result<Vec<(String, String)>> {
+        const MAX_PENDING_LINE_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
         let mut out = Vec::new();
-        while let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
-            let line: Vec<u8> = self.buffer.drain(..=position).collect();
-            let line = String::from_utf8_lossy(&line);
-            let line = line.trim_end_matches(['\r', '\n']);
-            if line.is_empty() {
-                if !self.data.is_empty() || !self.event.is_empty() {
-                    out.push((std::mem::take(&mut self.event), self.data.join("\n")));
-                    self.data.clear();
-                }
-                continue;
+        for part in bytes.split_inclusive(|byte| *byte == b'\n') {
+            self.buffer.extend_from_slice(part);
+            if self.buffer.len() > MAX_PENDING_LINE_BYTES {
+                anyhow::bail!("SSE 行超过 {MAX_PENDING_LINE_BYTES} 字节限制");
             }
-            if let Some(value) = line.strip_prefix("event:") {
-                self.event = value.trim().to_string();
-            } else if let Some(value) = line.strip_prefix("data:") {
-                self.data.push(value.strip_prefix(' ').unwrap_or(value).to_string());
+            while let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<u8> = self.buffer.drain(..=position).collect();
+                let line = String::from_utf8_lossy(&line);
+                let line = line.trim_end_matches(['\r', '\n']);
+                if line.is_empty() {
+                    if !self.data.is_empty() || !self.event.is_empty() {
+                        out.push((std::mem::take(&mut self.event), self.data.join("\n")));
+                        self.data.clear();
+                        self.event_bytes = 0;
+                    }
+                    continue;
+                }
+                if let Some(value) = line.strip_prefix("event:") {
+                    self.event_bytes = self.event_bytes.saturating_add(value.len());
+                    if self.event_bytes > MAX_EVENT_BYTES {
+                        anyhow::bail!("SSE 事件超过 {MAX_EVENT_BYTES} 字节限制");
+                    }
+                    self.event = value.trim().to_string();
+                } else if let Some(value) = line.strip_prefix("data:") {
+                    self.event_bytes = self
+                        .event_bytes
+                        .saturating_add(value.len())
+                        .saturating_add(1);
+                    if self.event_bytes > MAX_EVENT_BYTES {
+                        anyhow::bail!("SSE 事件超过 {MAX_EVENT_BYTES} 字节限制");
+                    }
+                    self.data.push(value.strip_prefix(' ').unwrap_or(value).to_string());
+                }
             }
         }
-        out
+        Ok(out)
     }
 
     /// 流结束时还没遇到空行的最后一个事件。
-    pub fn finish(&mut self) -> Option<(String, String)> {
+    pub fn finish(&mut self) -> anyhow::Result<Option<(String, String)>> {
         if !self.buffer.is_empty() {
             let rest = std::mem::take(&mut self.buffer);
-            let mut extra = self.push(&rest);
-            extra.extend(self.push(b"\n\n"));
-            return extra.pop();
+            let mut extra = self.push(&rest)?;
+            extra.extend(self.push(b"\n\n")?);
+            return Ok(extra.pop());
         }
         if self.data.is_empty() {
-            return None;
+            return Ok(None);
         }
-        Some((std::mem::take(&mut self.event), self.data.join("\n")))
+        Ok(Some((
+            std::mem::take(&mut self.event),
+            self.data.join("\n"),
+        )))
     }
 }
 
@@ -322,7 +345,9 @@ pub fn passthrough(response: reqwest::Response) -> ChatStream {
 /// 上游回了非 2xx：读出错误信息，按状态码包成 [`crate::gateway::subscriptions::fail`]。
 pub async fn upstream_failure(response: reqwest::Response, vendor: &str) -> anyhow::Error {
     let status = response.status().as_u16();
-    let body = response.text().await.unwrap_or_default();
+    let body = super::read_response_text(response, super::RESPONSE_BODY_LIMIT)
+        .await
+        .unwrap_or_default();
     let detail = serde_json::from_str::<Value>(&body)
         .ok()
         .and_then(|value| {
@@ -384,10 +409,10 @@ mod tests {
     #[test]
     fn sse_reader_handles_split_lines() {
         let mut reader = SseReader::default();
-        assert!(reader.push(b"event: a\nda").is_empty());
-        let events = reader.push(b"ta: {\"x\":1}\n\ndata: 2\n");
+        assert!(reader.push(b"event: a\nda").unwrap().is_empty());
+        let events = reader.push(b"ta: {\"x\":1}\n\ndata: 2\n").unwrap();
         assert_eq!(events, vec![("a".to_string(), "{\"x\":1}".to_string())]);
-        assert_eq!(reader.finish(), Some((String::new(), "2".to_string())));
+        assert_eq!(reader.finish().unwrap(), Some((String::new(), "2".to_string())));
     }
 
     #[test]

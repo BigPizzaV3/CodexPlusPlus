@@ -17,6 +17,7 @@ pub const OFFICIAL_OWNERS: &[&str] = &["BigPizzaV3"];
 
 const MARKET_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const MARKET_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const MARKET_INDEX_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ScriptMarketManifest {
@@ -154,16 +155,27 @@ fn market_http_client(url: &str) -> anyhow::Result<reqwest::Client> {
 }
 
 pub async fn fetch_market_manifest(url: &str) -> anyhow::Result<ScriptMarketManifest> {
-    let raw = market_http_client(url)?
+    let mut response = market_http_client(url)?
         .get(url)
         .send()
         .await
         .with_context(|| format!("failed to request script market index {url}"))?
         .error_for_status()
-        .with_context(|| format!("script market index returned an error status {url}"))?
-        .json::<Value>()
-        .await
-        .context("failed to decode script market index JSON")?;
+        .with_context(|| format!("script market index returned an error status {url}"))?;
+    if response
+        .content_length()
+        .is_some_and(|length| length > MARKET_INDEX_MAX_BYTES as u64)
+    {
+        anyhow::bail!("script market index exceeds {MARKET_INDEX_MAX_BYTES} bytes");
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.context("failed to read script market index")? {
+        if bytes.len().saturating_add(chunk.len()) > MARKET_INDEX_MAX_BYTES {
+            anyhow::bail!("script market index exceeds {MARKET_INDEX_MAX_BYTES} bytes");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let raw = serde_json::from_slice(&bytes).context("failed to decode script market index JSON")?;
     parse_market_manifest(raw)
 }
 

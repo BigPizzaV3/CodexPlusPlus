@@ -129,7 +129,9 @@ pub async fn post_json(
 /// 读 JSON 答复；非 2xx 时报错（带状态码，401/403 让管道停用这个账号）。
 pub async fn read_json(response: reqwest::Response) -> anyhow::Result<Value> {
     let status = response.status().as_u16();
-    let text = response.text().await.unwrap_or_default();
+    let text = super::read_response_text(response, super::RESPONSE_BODY_LIMIT)
+        .await
+        .unwrap_or_default();
     if !(200..300).contains(&status) {
         let detail = serde_json::from_str::<Value>(&text)
             .ok()

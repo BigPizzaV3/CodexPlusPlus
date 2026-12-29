@@ -48,6 +48,7 @@ const REFRESH_AHEAD_MS: u64 = 5 * 60 * 1000;
 const NO_RESULT: &str = "Tool use was interrupted and did not produce a result.";
 const MAX_TOOL_RESULT: usize = 250_000;
 const MAX_FRAME: usize = 16 * 1024 * 1024;
+const MAX_TRACKED_TOOL_CALLS: usize = 4096;
 
 pub struct Kiro;
 
@@ -310,7 +311,9 @@ async fn refresh_token(http: &reqwest::Client, credentials: &Value) -> anyhow::R
     }
     .map_err(|error| fail(502, format!("无法连接 Kiro 登录服务：{error}")))?;
     let status = response.status().as_u16();
-    let text = response.text().await.unwrap_or_default();
+    let text = super::read_response_text(response, super::RESPONSE_BODY_LIMIT)
+        .await
+        .unwrap_or_default();
     if matches!(status, 400 | 401 | 403) {
         return Err(fail(
             401,
@@ -365,7 +368,9 @@ async fn management_get(
         .send()
         .await?;
     let status = response.status().as_u16();
-    let text = response.text().await.unwrap_or_default();
+    let text = super::read_response_text(response, super::RESPONSE_BODY_LIMIT)
+        .await
+        .unwrap_or_default();
     if !(200..300).contains(&status) {
         return Err(fail(
             status,
@@ -400,7 +405,9 @@ async fn profile_of(http: &reqwest::Client, credentials: &Value) -> anyhow::Resu
         match response {
             Ok(response) => {
                 let status = response.status().as_u16();
-                let text = response.text().await.unwrap_or_default();
+                let text = super::read_response_text(response, super::RESPONSE_BODY_LIMIT)
+                    .await
+                    .unwrap_or_default();
                 if (200..300).contains(&status) {
                     let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
                     if let Some(arn) = value
@@ -515,7 +522,9 @@ async fn sign_in_post(http: &reqwest::Client, url: &str, body: &Value) -> anyhow
         .await
         .with_context(|| format!("无法连接 {url}"))?;
     let status = response.status().as_u16();
-    let text = response.text().await.unwrap_or_default();
+    let text = super::read_response_text(response, super::RESPONSE_BODY_LIMIT)
+        .await
+        .unwrap_or_default();
     if !(200..300).contains(&status) {
         let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         let detail = ["error_description", "message", "error"]
@@ -1466,8 +1475,8 @@ fn error_status(kind: &str, message: &str) -> u16 {
 struct KiroEvents {
     names: HashMap<String, String>,
     splitter: Option<ThinkingSplitter>,
-    /// 工具调用 id → (已发出的参数, 是否已经开过)。
-    tools: HashMap<String, String>,
+    /// 已经发出首个工具块的调用 id。
+    tools: HashSet<String>,
     stop: Option<&'static str>,
     chars: usize,
     context_percent: Option<f64>,
@@ -1486,7 +1495,7 @@ impl KiroEvents {
         Self {
             names,
             splitter: thinking.then(ThinkingSplitter::default),
-            tools: HashMap::new(),
+            tools: HashSet::new(),
             stop: None,
             chars: 0,
             context_percent: None,
@@ -1567,17 +1576,20 @@ impl KiroEvents {
                     _ => String::new(),
                 };
                 self.chars += input.chars().count();
-                if let Some(sent) = self.tools.get_mut(&id) {
-                    sent.push_str(&input);
+                if self.tools.contains(&id) {
                     out.extend(sse.tool_arguments(&id, &input));
                 } else {
+                    anyhow::ensure!(
+                        self.tools.len() < MAX_TRACKED_TOOL_CALLS,
+                        "Kiro 工具调用数量超过 {MAX_TRACKED_TOOL_CALLS} 个限制"
+                    );
                     let name = text_of(&payload, "name").unwrap_or_default();
                     let name = self
                         .names
                         .get(name)
                         .cloned()
                         .unwrap_or_else(|| name.to_string());
-                    self.tools.insert(id.clone(), input.clone());
+                    self.tools.insert(id.clone());
                     out.extend(sse.tool_call(&id, &name, &input));
                 }
                 Ok(out)
@@ -1689,7 +1701,9 @@ async fn send_chat(
 
 async fn http_failure(response: reqwest::Response) -> anyhow::Error {
     let status = response.status().as_u16();
-    let text = response.text().await.unwrap_or_default();
+    let text = super::read_response_text(response, super::RESPONSE_BODY_LIMIT)
+        .await
+        .unwrap_or_default();
     let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     let message = ["message", "Message"]
         .iter()

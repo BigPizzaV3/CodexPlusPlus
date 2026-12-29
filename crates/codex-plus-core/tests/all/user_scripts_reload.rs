@@ -651,8 +651,10 @@ const fresh = Object.assign(new EventTarget(), { location: window.location, elec
     return Promise.resolve({});
   } });
 fresh.self = fresh.top = fresh;
-const startup = vm.createContext({window: fresh, document: {readyState: 'complete'}, console,
-  Event, buildCodexPlusExtensionApi: () => ({ extension() {} })});
+    const startup = vm.createContext({window: fresh, document: {readyState: 'complete'}, console,
+  Event, buildCodexPlusExtensionApi: () => ({ extension() {} }),
+  codexPlusHostBridge: (...args) => fresh.__codexSessionDeleteBridge(...args)});
+    vm.runInContext("window.addEventListener('codex-plus-load-user-scripts', () => codexPlusHostBridge('/user-scripts/load', {}));", startup);
 vm.runInContext(bundles.bootstrap, startup);
 vm.runInContext(bundles.bootstrap, startup);
 assert.equal(requests, 0);

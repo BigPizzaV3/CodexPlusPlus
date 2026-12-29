@@ -22,6 +22,8 @@ use tokio::sync::mpsc;
 use crate::gateway::subscriptions::chat::{ChatSse, Usage, message_text};
 use crate::gateway::subscriptions::{ChatStream, fail};
 
+const MAX_TRACKED_TOOL_CALLS: usize = 4096;
+
 /* —————————————— 杂项 —————————————— */
 
 /// 用户主目录。
@@ -390,24 +392,30 @@ pub(crate) struct LineReader {
 }
 
 impl LineReader {
-    pub fn push(&mut self, bytes: &[u8]) -> Vec<String> {
-        self.buffer.extend_from_slice(bytes);
+    pub fn push(&mut self, bytes: &[u8]) -> anyhow::Result<Vec<String>> {
+        const MAX_PENDING_LINE_BYTES: usize = 4 * 1024 * 1024;
         let mut out = Vec::new();
-        while let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
-            let line: Vec<u8> = self.buffer.drain(..=position).collect();
-            let line = String::from_utf8_lossy(&line).trim().to_string();
-            if !line.is_empty() {
-                out.push(line);
+        for part in bytes.split_inclusive(|byte| *byte == b'\n') {
+            self.buffer.extend_from_slice(part);
+            if self.buffer.len() > MAX_PENDING_LINE_BYTES {
+                bail!("NDJSON 行超过 {MAX_PENDING_LINE_BYTES} 字节限制");
+            }
+            while let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<u8> = self.buffer.drain(..=position).collect();
+                let line = String::from_utf8_lossy(&line).trim().to_string();
+                if !line.is_empty() {
+                    out.push(line);
+                }
             }
         }
-        out
+        Ok(out)
     }
 
-    pub fn finish(&mut self) -> Option<String> {
+    pub fn finish(&mut self) -> anyhow::Result<Option<String>> {
         let rest = String::from_utf8_lossy(&std::mem::take(&mut self.buffer))
             .trim()
             .to_string();
-        (!rest.is_empty()).then_some(rest)
+        Ok((!rest.is_empty()).then_some(rest))
     }
 }
 
@@ -597,6 +605,11 @@ impl AnthropicEvents {
                 let block = event.get("content_block").cloned().unwrap_or(Value::Null);
                 match block.get("type").and_then(Value::as_str) {
                     Some("tool_use") | Some("server_tool_use") => {
+                        anyhow::ensure!(
+                            self.tools.contains_key(&index)
+                                || self.tools.len() < MAX_TRACKED_TOOL_CALLS,
+                            "上游工具调用数量超过 {MAX_TRACKED_TOOL_CALLS} 个限制"
+                        );
                         let id = text_of(&block, "id")
                             .map(str::to_string)
                             .unwrap_or_else(new_call_id);
@@ -767,6 +780,10 @@ impl ChatChunks {
             match self.tools.get(&index).cloned() {
                 Some(id) => out.extend(sse.tool_arguments(&id, arguments)),
                 None => {
+                    anyhow::ensure!(
+                        self.tools.len() < MAX_TRACKED_TOOL_CALLS,
+                        "上游工具调用数量超过 {MAX_TRACKED_TOOL_CALLS} 个限制"
+                    );
                     let id = text_of(call, "id")
                         .map(str::to_string)
                         .unwrap_or_else(new_call_id);
@@ -970,12 +987,12 @@ mod tests {
     fn line_reader_splits() {
         let mut reader = LineReader::default();
         assert_eq!(
-            reader.push(b"{\"a\":1}\n{\"b\""),
+            reader.push(b"{\"a\":1}\n{\"b\"").unwrap(),
             vec!["{\"a\":1}".to_string()]
         );
-        assert_eq!(reader.push(b":2}\n\n"), vec!["{\"b\":2}".to_string()]);
-        assert_eq!(reader.push(b"tail"), Vec::<String>::new());
-        assert_eq!(reader.finish(), Some("tail".to_string()));
+        assert_eq!(reader.push(b":2}\n\n").unwrap(), vec!["{\"b\":2}".to_string()]);
+        assert_eq!(reader.push(b"tail").unwrap(), Vec::<String>::new());
+        assert_eq!(reader.finish().unwrap(), Some("tail".to_string()));
     }
 
     #[test]

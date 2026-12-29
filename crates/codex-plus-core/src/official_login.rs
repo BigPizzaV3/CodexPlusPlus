@@ -941,6 +941,7 @@ async fn refresh_codex_tokens(
     refresh_token: &str,
     proxy: Option<&str>,
 ) -> anyhow::Result<RefreshedTokens> {
+    const TOKEN_RESPONSE_LIMIT: usize = 1024 * 1024;
     let client = crate::http_client::build_with_relay_proxy(
         reqwest::Client::builder()
             .user_agent(format!("CodexPlusPlus/{}", env!("CARGO_PKG_VERSION")))
@@ -963,7 +964,9 @@ async fn refresh_codex_tokens(
         .await
         .context("官方登录 token 刷新请求失败")?;
     let status = response.status();
-    let text = response.text().await.unwrap_or_default();
+    let text = crate::http_client::read_response_text_limited(response, TOKEN_RESPONSE_LIMIT)
+        .await
+        .unwrap_or_default();
     if !status.is_success() {
         let code = extract_error_code(&text);
         if status == reqwest::StatusCode::UNAUTHORIZED

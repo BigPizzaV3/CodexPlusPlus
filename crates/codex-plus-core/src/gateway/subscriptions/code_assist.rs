@@ -1317,7 +1317,13 @@ pub fn chat_stream(response: reqwest::Response, model: &str) -> ChatStream {
                 match body.next().await {
                     Some(Ok(bytes)) => {
                         let mut out = Vec::new();
-                        for (_, data) in reader.push(&bytes) {
+                        let events = match reader.push(&bytes) {
+                            Ok(events) => events,
+                            Err(error) => {
+                                return Some((Err(error), (body, reader, decoder, true)));
+                            }
+                        };
+                        for (_, data) in events {
                             out.extend(decoder.feed(&data));
                         }
                         if let Some((status, message)) = decoder.take_early_error() {
@@ -1337,7 +1343,13 @@ pub fn chat_stream(response: reqwest::Response, model: &str) -> ChatStream {
                     }
                     None => {
                         let mut out = Vec::new();
-                        if let Some((_, data)) = reader.finish() {
+                        let last = match reader.finish() {
+                            Ok(last) => last,
+                            Err(error) => {
+                                return Some((Err(error), (body, reader, decoder, true)));
+                            }
+                        };
+                        if let Some((_, data)) = last {
                             out.extend(decoder.feed(&data));
                         }
                         if let Some((status, message)) = decoder.take_early_error() {

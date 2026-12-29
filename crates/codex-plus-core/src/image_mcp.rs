@@ -348,8 +348,12 @@ async fn download_image(client: &reqwest::Client, url: &str) -> anyhow::Result<V
     ensure!(response.status().is_success(), "下载图片失败：HTTP {}", response.status().as_u16());
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.context("下载图片失败")? {
+        ensure!(
+            chunk.len() <= MAX_IMAGE_BYTES.saturating_sub(bytes.len()),
+            "图片超过 {} MB 上限",
+            MAX_IMAGE_BYTES / 1024 / 1024
+        );
         bytes.extend_from_slice(&chunk);
-        ensure!(bytes.len() <= MAX_IMAGE_BYTES, "图片超过 {} MB 上限", MAX_IMAGE_BYTES / 1024 / 1024);
     }
     Ok(bytes)
 }
@@ -816,8 +820,11 @@ impl ImageMcpServer {
         let status = response.status();
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.context("读取 Codex++ 本地服务的答复失败")? {
+            ensure!(
+                chunk.len() <= MAX_RESPONSE_BYTES.saturating_sub(bytes.len()),
+                "Codex++ 本地服务的答复过大"
+            );
             bytes.extend_from_slice(&chunk);
-            ensure!(bytes.len() <= MAX_RESPONSE_BYTES, "Codex++ 本地服务的答复过大");
         }
         if !status.is_success() {
             let message = serde_json::from_slice::<Value>(&bytes)

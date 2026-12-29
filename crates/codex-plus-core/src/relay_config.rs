@@ -2187,7 +2187,7 @@ pub async fn test_relay_profile(
             .await?;
         let v1_status = v1_response.status().as_u16();
         if v1_status < 400 {
-            let response_text = v1_response.text().await.unwrap_or_default();
+            let response_text = read_relay_test_text(v1_response).await?;
             let (protocol_valid, completion_status) = validate_relay_test_response(profile.protocol, v1_status, &response_text);
             if protocol_valid { return Ok(RelayProfileTestResult {
                 protocol_valid,
@@ -2202,7 +2202,7 @@ pub async fn test_relay_profile(
         }
     }
 
-    let response_text = response.text().await.unwrap_or_default();
+    let response_text = read_relay_test_text(response).await?;
     let (protocol_valid, completion_status) = validate_relay_test_response(profile.protocol, http_status, &response_text);
     Ok(RelayProfileTestResult {
         http_status,
@@ -2211,6 +2211,17 @@ pub async fn test_relay_profile(
         protocol_valid,
         completion_status,
     })
+}
+
+const RELAY_TEST_RESPONSE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+async fn read_relay_test_text(mut response: reqwest::Response) -> anyhow::Result<String> {
+    let bytes = crate::protocol_proxy::read_limited_upstream_body(
+        &mut response,
+        RELAY_TEST_RESPONSE_MAX_BYTES,
+    )
+    .await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// 模型协议验收与 HTTP 连通分开；合法但被 token 预算截断的响应显示警告。

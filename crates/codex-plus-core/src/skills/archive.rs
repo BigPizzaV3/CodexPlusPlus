@@ -7,8 +7,8 @@ use anyhow::Context;
 use sha2::{Digest, Sha256};
 
 use super::{
-    parse_skill_frontmatter, parse_skills_from_tree, read_bounded_zip_entry, safe_relative_path,
-    validate_skill_id, validate_zip_entries, zip_entry_relative_path, RemoteSkill, SkillRepo,
+    ensure_zip_entry_count, parse_skill_frontmatter, parse_skills_from_tree, read_bounded_zip_entry,
+    safe_relative_path, validate_skill_id, validate_zip_entries, zip_entry_relative_path, RemoteSkill, SkillRepo,
     REPO_ZIP_UNPACKED_LIMIT_BYTES, SKILL_MANIFEST_FILE,
 };
 
@@ -23,6 +23,7 @@ pub(super) fn stage_downloaded_zip(
 ) -> anyhow::Result<RemoteSkill> {
     validate_skill_id(id)?;
     let mut archive = zip::ZipArchive::new(Cursor::new(zip)).context("skill 仓库压缩包无法解析")?;
+    ensure_zip_entry_count(&archive)?;
 
     // 稳定 ID 只依赖仓库键与路径，发现阶段不需要 blob 内容或真实 sha。
     // 使用 raw 条目只查看 headers，无关 Skill 的清单也不读取。

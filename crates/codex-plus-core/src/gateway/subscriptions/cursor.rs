@@ -1311,7 +1311,9 @@ async fn unary(
         .await
         .map_err(|error| fail(502, format!("无法连接 Cursor：{error}")))?;
     let status = response.status().as_u16();
-    let text = response.text().await.unwrap_or_default();
+    let text = super::read_response_text(response, super::RESPONSE_BODY_LIMIT)
+        .await
+        .unwrap_or_default();
     if !(200..300).contains(&status) {
         let (status, message) = failure(status, &text);
         return Err(fail(status, format!("Cursor {path}：{message}")));
@@ -1461,7 +1463,9 @@ async fn refresh_with_token(http: &reqwest::Client, refresh: &str) -> anyhow::Re
         .await
         .map_err(|error| fail(502, format!("无法连接 Cursor：{error}")))?;
     let status = response.status().as_u16();
-    let value: Value = response.json().await.unwrap_or(Value::Null);
+    let value = super::read_response_json(response, super::RESPONSE_BODY_LIMIT)
+        .await
+        .unwrap_or(Value::Null);
     if value.get("shouldLogout").and_then(Value::as_bool) == Some(true) {
         bail!(fail(401, "Cursor 要求重新登录"));
     }
@@ -1491,7 +1495,9 @@ async fn exchange_api_key(http: &reqwest::Client, key: &str) -> anyhow::Result<S
     if status >= 500 {
         return Err(fail(502, format!("Cursor 换取 token 失败（{status}）")));
     }
-    let value: Value = response.json().await.unwrap_or(Value::Null);
+    let value = super::read_response_json(response, super::RESPONSE_BODY_LIMIT)
+        .await
+        .unwrap_or(Value::Null);
     text_of(&value, "accessToken")
         .map(str::to_string)
         .ok_or_else(|| fail(401, "Cursor 不认这个 API Key"))
@@ -1595,7 +1601,9 @@ async fn poll_browser(
             tokio::time::sleep(wait).await;
             continue;
         }
-        let value: Value = response.json().await.unwrap_or(Value::Null);
+        let value = super::read_response_json(response, super::RESPONSE_BODY_LIMIT)
+            .await
+            .unwrap_or(Value::Null);
         let access = text_of(&value, "accessToken")
             .ok_or_else(|| anyhow::anyhow!("Cursor 没有返回 token"))?;
         return Ok((
@@ -1694,7 +1702,9 @@ async fn append(
     .await
     .map_err(|error| fail(503, format!("Cursor BidiAppend：{error}")))?;
     let status = response.status().as_u16();
-    let text = response.text().await.unwrap_or_default();
+    let text = super::read_response_text(response, super::RESPONSE_BODY_LIMIT)
+        .await
+        .unwrap_or_default();
     if !(200..300).contains(&status) {
         let (status, message) = failure(status, &text);
         return Err(fail(status, format!("Cursor：{message}")));
@@ -1785,7 +1795,9 @@ async fn run_once(
     };
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
-        let text = response.text().await.unwrap_or_default();
+        let text = super::read_response_text(response, super::RESPONSE_BODY_LIMIT)
+            .await
+            .unwrap_or_default();
         let (status, message) = failure(status, &text);
         if !max_mode && max_mode_required(&message) {
             return Outcome::NeedMaxMode;

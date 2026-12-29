@@ -493,14 +493,13 @@ fn select_update_asset_by(
 
 pub async fn fetch_latest_release(latest_json_url: &str) -> anyhow::Result<Release> {
     let client = update_http_client()?;
-    let payload = client
+    let response = client
         .get(latest_json_url)
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await?
-        .error_for_status()?
-        .json::<Value>()
-        .await?;
+        .error_for_status()?;
+    let payload = crate::http_client::read_response_json_limited(response, 4 * 1024 * 1024).await?;
     release_from_latest_json_payload(&payload)
 }
 
@@ -510,14 +509,14 @@ pub async fn fetch_latest_release_for_channel(channel: UpdateChannel) -> anyhow:
     }
     let client = update_http_client()?;
     let api_result = async {
-        let payload = client
+        let response = client
             .get(DEFAULT_RELEASES_API_URL)
             .header(reqwest::header::ACCEPT, "application/vnd.github+json")
             .send()
             .await?
-            .error_for_status()?
-            .json::<Value>()
-            .await?;
+            .error_for_status()?;
+        let payload =
+            crate::http_client::read_response_json_limited(response, 4 * 1024 * 1024).await?;
         let releases = payload
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("GitHub Releases API 响应不是数组"))?;
@@ -907,7 +906,11 @@ async fn resolve_official_sha256(
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
-    let text = response.error_for_status()?.text().await?;
+    let mut response = response.error_for_status()?;
+    let text = String::from_utf8_lossy(
+        &crate::protocol_proxy::read_limited_upstream_body(&mut response, 1024 * 1024).await?,
+    )
+    .into_owned();
     Ok(parse_sha256sums(&text, asset_name))
 }
 

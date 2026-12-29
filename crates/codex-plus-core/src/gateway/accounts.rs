@@ -28,6 +28,15 @@ const CALLBACK_READ_TIMEOUT: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(5)
 };
+const ACCOUNT_RESPONSE_BODY_LIMIT: usize = 4 * 1024 * 1024;
+
+async fn read_account_text(response: reqwest::Response) -> anyhow::Result<String> {
+    crate::http_client::read_response_text_limited(response, ACCOUNT_RESPONSE_BODY_LIMIT).await
+}
+
+async fn read_account_json(response: reqwest::Response) -> anyhow::Result<Value> {
+    crate::http_client::read_response_json_limited(response, ACCOUNT_RESPONSE_BODY_LIMIT).await
+}
 
 /// 一次登录拿到的账号。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -434,7 +443,7 @@ async fn exchange_code(code: &str, verifier: &str) -> anyhow::Result<ChatGptAcco
         .await
         .context("换取登录 token 失败")?;
     let status = response.status();
-    let text = response.text().await.unwrap_or_default();
+    let text = read_account_text(response).await.unwrap_or_default();
     if !status.is_success() {
         bail!("换取登录 token 失败：HTTP {}", status.as_u16());
     }
@@ -504,7 +513,9 @@ pub async fn copilot_device_code() -> anyhow::Result<DeviceCode> {
         .send()
         .await
         .context("连不上 GitHub")?;
-    let value: Value = response.json().await.context("GitHub 返回的不是 JSON")?;
+    let value = read_account_json(response)
+        .await
+        .context("GitHub 返回的不是 JSON")?;
     parse_device_code(&value)
 }
 
@@ -590,7 +601,7 @@ pub async fn copilot_wait_for_github_token(code: &DeviceCode) -> anyhow::Result<
             .send()
             .await;
         let Ok(response) = response else { continue };
-        let Ok(value) = response.json::<Value>().await else {
+        let Ok(value) = read_account_json(response).await else {
             continue;
         };
         match parse_device_poll(&value) {
@@ -687,7 +698,7 @@ pub async fn copilot_user(relay: &RelayProfile) -> anyhow::Result<Value> {
     if !response.status().is_success() {
         bail!("查询 Copilot 额度失败：HTTP {}", response.status().as_u16());
     }
-    let value = response.json::<Value>().await?;
+    let value = read_account_json(response).await?;
     remember_copilot_plan(relay, &auth, &value);
     Ok(value)
 }
@@ -709,7 +720,7 @@ pub async fn copilot_exchange(
     }
     let response = request.send().await.context("连不上 GitHub")?;
     let status = response.status();
-    let value: Value = response.json().await.unwrap_or(Value::Null);
+    let value = read_account_json(response).await.unwrap_or(Value::Null);
     if status.as_u16() == 401 {
         bail!("GitHub 登录已失效，请重新登录 Copilot");
     }
@@ -738,8 +749,7 @@ async fn github_login_name(github_token: &str) -> String {
     else {
         return String::new();
     };
-    response
-        .json::<Value>()
+    read_account_json(response)
         .await
         .ok()
         .and_then(|value| {
@@ -780,8 +790,7 @@ pub async fn fetch_copilot_models_outcome(
             response.status().as_u16()
         );
     }
-    let value = response
-        .json::<Value>()
+    let value = read_account_json(response)
         .await
         .context("GitHub Copilot 返回的模型列表不是有效 JSON")?;
     let mut parsed = parse_copilot_models_outcome(&value);
@@ -1122,7 +1131,7 @@ async fn fetch_grok_stable_version() -> Option<String> {
             continue;
         };
         let body = match client.get(*url).send().await {
-            Ok(response) if response.status().is_success() => response.text().await.ok(),
+            Ok(response) if response.status().is_success() => read_account_text(response).await.ok(),
             _ => None,
         };
         if let Some((major, minor, patch)) = body.as_deref().and_then(parse_grok_version) {
@@ -1246,7 +1255,7 @@ async fn grok_token_request(form: &[(&str, &str)], proxy: Option<&str>) -> anyho
     .await
     .context("连不上 auth.x.ai")?;
     let status = response.status();
-    let value: Value = response.json().await.unwrap_or(Value::Null);
+    let value = read_account_json(response).await.unwrap_or(Value::Null);
     if !status.is_success() && value.get("access_token").is_none() {
         let reason = value
             .get("error_description")
@@ -1308,7 +1317,7 @@ pub async fn grok_billing(relay: &RelayProfile) -> anyhow::Result<Value> {
             response.status().as_u16()
         );
     }
-    Ok(response.json().await?)
+    Ok(read_account_json(response).await?)
 }
 
 /// SuperGrok 账号可用的模型；读不到时用常见的几个。`proxy`：所属供应商的代理设置，登录时传 None。
@@ -1325,7 +1334,8 @@ pub async fn grok_models(access_token: &str, proxy: Option<&str>) -> Vec<String>
         for (key, value) in grok_proxy_headers() {
             request = request.header(key, value);
         }
-        let value: Value = request.send().await.ok()?.json().await.ok()?;
+        let response = request.send().await.ok()?;
+        let value = read_account_json(response).await.ok()?;
         Some(parse_grok_models(&value))
     }
     .await
@@ -1769,7 +1779,7 @@ async fn siwc_token_request(
         .await
         .map_err(|error| (String::new(), format!("连不上 auth.openai.com：{error}")))?;
     let status = response.status();
-    let value: Value = response.json().await.unwrap_or(Value::Null);
+    let value = read_account_json(response).await.unwrap_or(Value::Null);
     if status.is_success() {
         return Ok(value);
     }
@@ -1859,7 +1869,7 @@ pub async fn chatgpt_api_models(
     proxy: Option<&str>,
 ) -> Vec<String> {
     let fetched = async {
-        let value: Value = crate::http_client::build_with_relay_proxy(
+        let response = crate::http_client::build_with_relay_proxy(
             reqwest::Client::builder().timeout(Duration::from_secs(20)),
             proxy,
         )
@@ -1868,10 +1878,8 @@ pub async fn chatgpt_api_models(
         .bearer_auth(access_token)
         .send()
         .await
-        .ok()?
-        .json()
-        .await
         .ok()?;
+        let value = read_account_json(response).await.ok()?;
         Some(value)
     }
     .await
@@ -2148,12 +2156,11 @@ pub async fn chatgpt_api_revoke(relay: &RelayProfile) -> anyhow::Result<()> {
         reqwest::Client::builder().timeout(Duration::from_secs(15)),
         relay,
     )?;
-    let discovery: Value = client
+    let response = client
         .get(format!("{SIWC_ISSUER}/.well-known/openid-configuration"))
         .send()
-        .await?
-        .json()
         .await?;
+    let discovery = read_account_json(response).await?;
     let endpoint = discovery
         .get("revocation_endpoint")
         .and_then(Value::as_str)

@@ -12,6 +12,7 @@ use crate::protocol_proxy::sse_framing::{next_sse_boundary_bytes, responses_even
 /// 单次调用的最长等待。
 const LLM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
+const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 
 /// 拓展给的输入：字符串当一条用户消息；数组里是 `{ role, content | text }` 或现成的 Responses 条目。
 fn input_items(input: &Value) -> anyhow::Result<Vec<Value>> {
@@ -392,20 +393,24 @@ pub async fn stream(params: &Value, mut on_delta: impl FnMut(Value) + Send) -> a
         let mut deltas = SseDeltas::default();
         // 代理预读的流开头要先处理，再接着读剩下的。
         let prefix = std::mem::take(&mut response.stream_prefix);
-        let mut feed = |chunk: &[u8]| {
+        let mut feed = |chunk: &[u8]| -> anyhow::Result<()> {
+            if bytes.len().saturating_add(chunk.len()) > MAX_OUTPUT_BYTES {
+                anyhow::bail!("拓展模型响应超过 {MAX_OUTPUT_BYTES} 字节限制");
+            }
             bytes.extend_from_slice(chunk);
             if (200..300).contains(&status) {
                 for delta in deltas.push(chunk) {
                     on_delta(delta);
                 }
             }
+            Ok(())
         };
-        feed(&prefix);
+        feed(&prefix)?;
         if let Some(buffered) = response.buffered_body.take() {
-            feed(&buffered);
+            feed(&buffered)?;
         } else if let Some(mut upstream) = response.response.take() {
             while let Some(chunk) = upstream.chunk().await? {
-                feed(&chunk);
+                feed(&chunk)?;
             }
         }
         anyhow::Ok(())

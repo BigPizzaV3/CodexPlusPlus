@@ -1269,10 +1269,17 @@ async fn fetch_models_payload_from_source(
     request = crate::relay_headers::apply_headers(request, &source.headers);
 
     match tokio::time::timeout(timeout, async move {
-        let response = request.send().await?;
+        let mut response = request.send().await?;
         let status = response.status().as_u16();
-        let body = response.text().await?;
-        Ok::<_, reqwest::Error>((status, body))
+        let body = String::from_utf8_lossy(
+            &crate::protocol_proxy::read_limited_upstream_body(
+                &mut response,
+                4 * 1024 * 1024,
+            )
+            .await?,
+        )
+        .into_owned();
+        Ok::<_, anyhow::Error>((status, body))
     })
     .await
     {
@@ -1287,7 +1294,12 @@ async fn fetch_models_payload_from_source(
             (models, status, None)
         }
         Ok(Err(error)) => {
-            let (models, status) = failed_source(safe_source, error.without_url().to_string());
+            let detail = if error.downcast_ref::<reqwest::Error>().is_some() {
+                "读取模型列表响应失败".to_string()
+            } else {
+                error.to_string()
+            };
+            let (models, status) = failed_source(safe_source, detail);
             (models, status, None)
         }
         Ok(Ok((status_code, body))) => {
@@ -1588,9 +1600,16 @@ async fn fetch_official_login_model_ids(
     if !credential.account_id.trim().is_empty() {
         request = request.header("chatgpt-account-id", credential.account_id.trim());
     }
-    let response = request.send().await.context("官方模型列表请求失败")?;
+    let mut response = request.send().await.context("官方模型列表请求失败")?;
     let status = response.status();
-    let text = response.text().await.unwrap_or_default();
+    let text = String::from_utf8_lossy(
+        &crate::protocol_proxy::read_limited_upstream_body(
+            &mut response,
+            4 * 1024 * 1024,
+        )
+        .await?,
+    )
+    .into_owned();
     if !status.is_success() {
         anyhow::bail!(
             "获取官方模型列表失败：HTTP {status} {}",

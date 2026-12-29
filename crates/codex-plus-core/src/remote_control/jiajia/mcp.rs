@@ -15,6 +15,7 @@ use super::{ENV_TOKEN, ENV_URL};
 
 /// 新开会话、给桌面会话发消息可能要等一会儿。
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 const INSTRUCTIONS: &str = "加加的工具：查看和管理用户电脑上 Codex 的会话、盯会话、约回访、记事。";
 
@@ -108,7 +109,12 @@ impl Target {
         stream.write_all(head.as_bytes())?;
         stream.write_all(&body)?;
         let mut response = Vec::new();
-        stream.read_to_end(&mut response)?;
+        stream
+            .take(MAX_RESPONSE_BYTES as u64 + 1)
+            .read_to_end(&mut response)?;
+        if response.len() > MAX_RESPONSE_BYTES {
+            bail!("加加工具响应超过 {MAX_RESPONSE_BYTES} 字节限制");
+        }
         let split = response.windows(4).position(|window| window == b"\r\n\r\n").context("响应格式不对")?;
         let payload: Value = serde_json::from_slice(&response[split + 4..]).context("响应不是 JSON")?;
         if payload.get("ok").and_then(Value::as_bool) == Some(true) {

@@ -305,6 +305,7 @@ impl SkillsManager {
             .with_context(|| format!("打不开迁移包：{}", archive_path.display()))?;
         let mut archive = zip::ZipArchive::new(BufReader::new(file))
             .context("迁移包不是有效的 zip 文件")?;
+        ensure_zip_entry_count(&archive)?;
         let manifest = read_bundle_manifest(&mut archive)?;
         let staging = std::env::temp_dir().join(format!("codex-plus-skill-bundle-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&staging)

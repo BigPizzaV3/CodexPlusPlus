@@ -293,6 +293,8 @@ pub struct DeepseekClient {
     api_key: String,
 }
 
+const RESPONSE_BODY_LIMIT: usize = 16 * 1024 * 1024;
+
 impl DeepseekClient {
     pub fn new(http: reqwest::Client, base_url: &str, api_key: &str) -> Self {
         Self {
@@ -320,7 +322,9 @@ impl DeepseekClient {
             .await
             .map_err(|error| anyhow::anyhow!("无法连接 DeepSeek：{}", self.scrub(&error.without_url().to_string())))?;
         let status = response.status().as_u16();
-        let bytes = response.bytes().await.context("读取 DeepSeek 响应失败")?;
+        let bytes = crate::http_client::read_response_bytes_limited(response, RESPONSE_BODY_LIMIT)
+            .await
+            .context("读取 DeepSeek 响应失败")?;
         // OCR 等接口在已返回 200 后仍可能把错误放进 body；Search / Fetch 一并检查。
         let value: Option<Value> = serde_json::from_slice(&bytes).ok();
         let error_message = value.as_ref().and_then(|value| value.get("error")).and_then(|error| {

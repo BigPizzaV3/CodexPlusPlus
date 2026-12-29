@@ -238,6 +238,7 @@ fn unpack_release(recipe: &Release, bytes: &[u8], root: &str, skill: &Path) -> a
     let client = if root == "shared" { "agents" } else { root };
     let prefix = format!(".{client}/skills/{}/", recipe.id);
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+    ensure_zip_entry_count(&archive)?;
     let mut total = 0;
     for index in 0..archive.len() {
         let mut file = archive.by_index(index)?;

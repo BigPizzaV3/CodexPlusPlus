@@ -183,6 +183,8 @@ function runtime(initial = catalog({ "group/stable": "Before rename" }), include
       throw new Error(`unexpected bridge request: ${path}`);
     },
   };
+  context.codexPlusHostBridge = (path: string, payload: unknown) =>
+    context.__codexSessionDeleteBridge(path, payload);
   context.window = context; context.globalThis = context;
   const source = includeBuiltins ? installed : prefix;
   const pickerInstall = `  registerCodexPlusExtensionSelector('[data-codex-plus-ext="builtin-model-picker-groups"]');`;

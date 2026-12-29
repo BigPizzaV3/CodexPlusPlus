@@ -292,7 +292,11 @@ impl Agent {
                     if count == 0 {
                         break;
                     }
-                    for line in split.push(&buffer[..count]) {
+                    let lines = match split.push(&buffer[..count]) {
+                        Ok(lines) => lines,
+                        Err(_) => break,
+                    };
+                    for line in lines {
                         if let Ok(message) = serde_json::from_str::<Value>(&line) {
                             receive(&shared, &out, message);
                         }

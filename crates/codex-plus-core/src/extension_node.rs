@@ -8,8 +8,10 @@ use std::time::Duration;
 use anyhow::Context;
 use serde_json::Value;
 
+const MAX_RUNNER_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+
 /// 用 `node --input-type=module -e <runner>` 运行，stdin 写 `input`，读 stdout 解析为 JSON。
-/// 超过 `limit` 即杀进程并报错。stderr 丢弃（拓展脚本的日志不应混进协议输出）。
+/// 超过 `limit` 或输出超过大小上限即杀进程并报错。stderr 丢弃（拓展脚本的日志不应混进协议输出）。
 pub async fn run_runner(node: &Path, runner: &str, input: &Value, limit: Duration) -> anyhow::Result<Value> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut command = tokio::process::Command::new(node);
@@ -30,7 +32,19 @@ pub async fn run_runner(node: &Path, runner: &str, input: &Value, limit: Duratio
     let mut stdout = child.stdout.take().context("Node 进程没有 stdout")?;
     let read = async {
         let mut buffer = Vec::new();
-        stdout.read_to_end(&mut buffer).await?;
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            let count = stdout.read(&mut chunk).await?;
+            if count == 0 {
+                break;
+            }
+            if count > MAX_RUNNER_OUTPUT_BYTES.saturating_sub(buffer.len()) {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                anyhow::bail!("拓展脚本运行器输出超过 {MAX_RUNNER_OUTPUT_BYTES} 字节限制");
+            }
+            buffer.extend_from_slice(&chunk[..count]);
+        }
         child.wait().await?;
         anyhow::Ok(buffer)
     };
@@ -253,7 +267,7 @@ pub async fn run_runner_with_host(
     limit: Duration,
     manager: &crate::user_scripts::UserScriptManager,
 ) -> anyhow::Result<Value> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     let mut command = tokio::process::Command::new(node);
     command
         .args(["--input-type=module", "-e", runner])
@@ -270,8 +284,21 @@ pub async fn run_runner_with_host(
     stdin.write_all(format!("{input}\n").as_bytes()).await?;
     stdin.flush().await?;
     let run = async {
-        let mut lines = tokio::io::BufReader::new(stdout).lines();
-        while let Some(line) = lines.next_line().await? {
+        let mut lines = tokio::io::BufReader::new(stdout)
+            .take(MAX_RUNNER_OUTPUT_BYTES as u64 + 1);
+        let mut output_bytes = 0usize;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read = lines.read_line(&mut line).await?;
+            if read == 0 {
+                break;
+            }
+            output_bytes = output_bytes.saturating_add(read);
+            anyhow::ensure!(
+                output_bytes <= MAX_RUNNER_OUTPUT_BYTES,
+                "拓展脚本运行器输出超过 {MAX_RUNNER_OUTPUT_BYTES} 字节限制"
+            );
             let Ok(message) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };

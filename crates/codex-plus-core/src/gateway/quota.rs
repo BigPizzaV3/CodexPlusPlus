@@ -1289,7 +1289,10 @@ async fn fetch_reading(relay: &RelayProfile) -> anyhow::Result<Option<ProviderQu
         if !response.status().is_success() {
             anyhow::bail!("查询额度失败：HTTP {}", response.status().as_u16());
         }
-        Some(parse_chatgpt_usage(&response.json::<Value>().await?, now)
+        Some(parse_chatgpt_usage(
+            &crate::http_client::read_response_json_limited(response, 1024 * 1024).await?,
+            now,
+        )
             .ok_or_else(|| anyhow::anyhow!("官方额度响应不完整，保留上次读数"))?)
     } else if crate::gateway::accounts::relay_account_kind(relay).as_deref() == Some("copilot") {
         let value = crate::gateway::accounts::copilot_user(relay).await?;

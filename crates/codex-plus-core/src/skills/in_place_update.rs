@@ -346,6 +346,7 @@ impl SkillsManager {
         let current_version = skill_declared_version(&paths[0].path);
         let next_version = {
             let mut archive = zip::ZipArchive::new(Cursor::new(&zip)).context("仓库压缩包无法解析")?;
+            ensure_zip_entry_count(&archive)?;
             let manifest = skill_manifest_path(&remote.repo_path);
             let entry = archive.file_names()
                 .find(|name| name.split_once('/').is_some_and(|(_, relative)| relative == manifest))

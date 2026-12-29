@@ -195,7 +195,9 @@ async fn workos(
         .await
         .context("无法连接 Factory 的登录服务（WorkOS）")?;
     let status = response.status().as_u16();
-    let text = response.text().await.unwrap_or_default();
+    let text = super::read_response_text(response, super::RESPONSE_BODY_LIMIT)
+        .await
+        .unwrap_or_default();
     Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
 }
 
@@ -1062,7 +1064,9 @@ impl Subscription for Factory {
             .map_err(|error| fail(502, format!("无法连接 Factory：{error}")))?;
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
-            let text = response.text().await.unwrap_or_default();
+            let text = super::read_response_text(response, super::RESPONSE_BODY_LIMIT)
+                .await
+                .unwrap_or_default();
             return Err(failure(status, &text));
         }
         Ok(match wire {

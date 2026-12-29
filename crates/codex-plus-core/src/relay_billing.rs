@@ -7,6 +7,7 @@ use serde_json::Value;
 use crate::settings::RelayProfile;
 
 const BILLING_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const BILLING_RESPONSE_MAX_BYTES: usize = 1024 * 1024;
 /// 同站重定向最多跟几次。
 const BILLING_MAX_REDIRECTS: usize = 5;
 
@@ -308,7 +309,7 @@ async fn send_json(
 ) -> Result<String, BillingFetchError> {
     // 卡片后台识别用，上游卡住时不能让刷新一直转。
     let request = request.timeout(BILLING_REQUEST_TIMEOUT);
-    let response = match request.send().await {
+    let mut response = match request.send().await {
         Ok(response) => response,
         Err(error) => {
             let message = format!("请求 {endpoint} 失败：{error}");
@@ -333,8 +334,13 @@ async fn send_json(
             status.as_u16()
         )));
     }
-    let body = match response.text().await {
-        Ok(body) => body,
+    let body = match crate::protocol_proxy::read_limited_upstream_body(
+        &mut response,
+        BILLING_RESPONSE_MAX_BYTES,
+    )
+    .await
+    {
+        Ok(body) => String::from_utf8_lossy(&body).into_owned(),
         Err(error) if status.is_success() => {
             return Err(BillingFetchError::unavailable(format!(
                 "读取 {endpoint} 响应失败：{error}"

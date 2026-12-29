@@ -107,8 +107,13 @@ where
     for url in urls {
         let url = cache_busted_ad_url(url.as_ref(), cache_bust);
         let result = async {
-            let response = client.get(url).send().await?.error_for_status()?;
-            let payload = response.json::<Value>().await?;
+            let mut response = client.get(url).send().await?.error_for_status()?;
+            let bytes = crate::protocol_proxy::read_limited_upstream_body(
+                &mut response,
+                4 * 1024 * 1024,
+            )
+            .await?;
+            let payload = serde_json::from_slice::<Value>(&bytes)?;
             Ok::<_, anyhow::Error>(normalize_ad_payload(payload))
         }
         .await;

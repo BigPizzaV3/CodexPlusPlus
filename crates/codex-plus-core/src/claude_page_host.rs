@@ -219,7 +219,7 @@ pub(crate) async fn forward_mods_call(
         Err(error) if error.is_connect() => return None,
         Err(error) => return Some(Err(anyhow::anyhow!("Claude Desktop 拓展调用失败：{error}"))),
     };
-    let reply: Value = match response.json().await {
+    let reply: Value = match crate::http_client::read_response_json_limited(response, 1024 * 1024).await {
         Ok(reply) => reply,
         Err(error) => return Some(Err(anyhow::anyhow!("Claude Desktop 拓展调用失败：{error}"))),
     };

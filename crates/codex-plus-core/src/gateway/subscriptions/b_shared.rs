@@ -17,6 +17,9 @@ use serde_json::{Map, Value, json};
 use crate::gateway::subscriptions::chat::{ChatSse, SseReader, Usage};
 use crate::gateway::subscriptions::{ChatStream, fail};
 
+const MAX_WRAPPED_TOOL_ARGUMENT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TRACKED_TOOL_CALLS: usize = 4096;
+
 // ---------------------------------------------------------------------------
 // 杂项
 // ---------------------------------------------------------------------------
@@ -430,7 +433,7 @@ impl<H: SseHandler> Sse<H> {
 impl<H: SseHandler> Decoder for Sse<H> {
     fn push(&mut self, bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
         let mut out = Vec::new();
-        for (event, data) in self.reader.push(bytes) {
+        for (event, data) in self.reader.push(bytes)? {
             out.extend(self.handler.event(&event, &data)?);
         }
         Ok(out)
@@ -438,7 +441,7 @@ impl<H: SseHandler> Decoder for Sse<H> {
 
     fn end(&mut self) -> anyhow::Result<Vec<u8>> {
         let mut out = Vec::new();
-        if let Some((event, data)) = self.reader.finish() {
+        if let Some((event, data)) = self.reader.finish()? {
             out.extend(self.handler.event(&event, &data)?);
         }
         out.extend(self.handler.end()?);
@@ -628,7 +631,7 @@ impl ChatRelay {
             .into_iter()
             .flatten()
         {
-            out.extend(self.tool_delta(call));
+            out.extend(self.tool_delta(call)?);
         }
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
             self.finish_reason = Some(reason.to_string());
@@ -636,11 +639,17 @@ impl ChatRelay {
         Ok(out)
     }
 
-    fn tool_delta(&mut self, call: &Value) -> Vec<u8> {
+    fn tool_delta(&mut self, call: &Value) -> anyhow::Result<Vec<u8>> {
         let index = call
             .get("index")
             .and_then(Value::as_u64)
             .unwrap_or(self.tools.len() as u64);
+        if !self.tools.contains_key(&index) {
+            anyhow::ensure!(
+                self.tools.len() < MAX_TRACKED_TOOL_CALLS,
+                "上游工具调用数量超过 {MAX_TRACKED_TOOL_CALLS} 个限制"
+            );
+        }
         let slot = self.tools.entry(index).or_default();
         if slot.id.is_empty()
             && let Some(id) = call
@@ -659,13 +668,28 @@ impl ChatRelay {
         }
         if let Some(arguments) = call.pointer("/function/arguments") {
             match arguments {
-                Value::String(text) => slot.pending.push_str(text),
-                Value::Object(_) => slot.pending.push_str(&arguments.to_string()),
+                Value::String(text) => {
+                    anyhow::ensure!(
+                        slot.pending.len().saturating_add(text.len())
+                            <= MAX_WRAPPED_TOOL_ARGUMENT_BYTES,
+                        "工具调用参数缓存超过 {MAX_WRAPPED_TOOL_ARGUMENT_BYTES} 字节限制"
+                    );
+                    slot.pending.push_str(text);
+                }
+                Value::Object(_) => {
+                    let text = arguments.to_string();
+                    anyhow::ensure!(
+                        slot.pending.len().saturating_add(text.len())
+                            <= MAX_WRAPPED_TOOL_ARGUMENT_BYTES,
+                        "工具调用参数缓存超过 {MAX_WRAPPED_TOOL_ARGUMENT_BYTES} 字节限制"
+                    );
+                    slot.pending.push_str(&text);
+                }
                 _ => {}
             }
         }
         if slot.name.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         self.said = true;
         if slot.id.is_empty() {
@@ -674,7 +698,7 @@ impl ChatRelay {
         let pending = std::mem::take(&mut slot.pending);
         if slot.started {
             let id = slot.id.clone();
-            return self.sse.tool_arguments(&id, &pending);
+            return Ok(self.sse.tool_arguments(&id, &pending));
         }
         slot.started = true;
         let id = slot.id.clone();
@@ -683,7 +707,7 @@ impl ChatRelay {
             .get(&slot.name)
             .cloned()
             .unwrap_or_else(|| slot.name.clone());
-        self.sse.tool_call(&id, &name, &pending)
+        Ok(self.sse.tool_call(&id, &name, &pending))
     }
 
     /// 还没拿到名字的工具调用（流结束时仍是这样说明上游答复残缺）。
@@ -842,6 +866,10 @@ impl AnthropicRelay {
                 }
             }
             "content_block_start" => {
+                anyhow::ensure!(
+                    self.blocks.contains_key(&index) || self.blocks.len() < MAX_TRACKED_TOOL_CALLS,
+                    "上游内容块数量超过 {MAX_TRACKED_TOOL_CALLS} 个限制"
+                );
                 let block = data.get("content_block").cloned().unwrap_or(Value::Null);
                 match block.get("type").and_then(Value::as_str) {
                     Some("tool_use") => {
@@ -926,6 +954,17 @@ impl AnthropicRelay {
                         }) = self.blocks.get_mut(&index)
                         {
                             if *wrapped {
+                                if buffer.len().saturating_add(partial.len())
+                                    > MAX_WRAPPED_TOOL_ARGUMENT_BYTES
+                                {
+                                    return Err(fail(
+                                        502,
+                                        format!(
+                                            "{} 返回的工具参数超过 {} 字节限制",
+                                            self.vendor, MAX_WRAPPED_TOOL_ARGUMENT_BYTES
+                                        ),
+                                    ));
+                                }
                                 buffer.push_str(partial);
                             } else {
                                 let id = id.clone();
@@ -937,11 +976,12 @@ impl AnthropicRelay {
                 }
             }
             "content_block_stop" => {
-                if let Some(AnthropicBlock::Tool {
-                    id,
-                    wrapped: true,
-                    buffer,
-                }) = self.blocks.remove(&index)
+                if let Some(block) = self.blocks.remove(&index)
+                    && let AnthropicBlock::Tool {
+                        id,
+                        wrapped: true,
+                        buffer,
+                    } = block
                 {
                     let parsed: Value = serde_json::from_str(if buffer.trim().is_empty() {
                         "{}"
@@ -1067,6 +1107,12 @@ impl ResponsesRelay {
             "response.output_item.added" => {
                 let item = data.get("item").cloned().unwrap_or(Value::Null);
                 if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                    anyhow::ensure!(
+                        self.items.contains_key(
+                            str_at(&item, &["id", "call_id"]).unwrap_or_default()
+                        ) || self.items.len() < MAX_TRACKED_TOOL_CALLS,
+                        "上游工具调用数量超过 {MAX_TRACKED_TOOL_CALLS} 个限制"
+                    );
                     let call_id = str_at(&item, &["call_id", "id"])
                         .map(str::to_string)
                         .unwrap_or_else(|| format!("call_{}", uuid::Uuid::new_v4().simple()));
@@ -1101,14 +1147,15 @@ impl ResponsesRelay {
                 let item_id = str_at(&item, &["id", "call_id"])
                     .unwrap_or_default()
                     .to_string();
-                if let Some((call_id, false)) = self.items.get(&item_id).cloned() {
+                if let Some((call_id, streamed)) = self.items.remove(&item_id) {
                     // 没收到增量：参数一次性给在完成事件里。
-                    let arguments = item
-                        .get("arguments")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    out.extend(self.sse.tool_arguments(&call_id, arguments));
-                    self.items.insert(item_id, (call_id, true));
+                    if !streamed {
+                        let arguments = item
+                            .get("arguments")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        out.extend(self.sse.tool_arguments(&call_id, arguments));
+                    }
                 }
             }
             "response.completed" | "response.incomplete" => {

@@ -864,12 +864,18 @@ impl Decoder for DevinDecoder {
 fn gunzip(compressed: &[u8]) -> anyhow::Result<Vec<u8>> {
     use std::io::{Cursor, Read};
 
+    const MAX_DECOMPRESSED_FRAME_BYTES: usize = 64 << 20;
     let mut input = Cursor::new(compressed);
     let mut decoder = flate2::bufread::GzDecoder::new(&mut input);
     let mut out = Vec::new();
     decoder
+        .by_ref()
+        .take((MAX_DECOMPRESSED_FRAME_BYTES + 1) as u64)
         .read_to_end(&mut out)
         .context("gzip 数据不完整或校验失败")?;
+    if out.len() > MAX_DECOMPRESSED_FRAME_BYTES {
+        anyhow::bail!("gzip 解压后的 Devin 帧超过 {MAX_DECOMPRESSED_FRAME_BYTES} 字节限制");
+    }
     if input.position() != compressed.len() as u64 {
         anyhow::bail!("gzip 帧尾部有多余字节");
     }
@@ -972,7 +978,9 @@ async fn account_name(http: &reqwest::Client, server: &str, token: &str) -> anyh
         .await
         .context("无法连接 Devin")?;
     let status = response.status().as_u16();
-    let text = response.text().await.unwrap_or_default();
+    let text = super::read_response_text(response, super::RESPONSE_BODY_LIMIT)
+        .await
+        .unwrap_or_default();
     if !(200..300).contains(&status) {
         return Err(failure(status, &text));
     }
@@ -1203,7 +1211,9 @@ impl Subscription for Devin {
             .context("无法连接 Devin")?;
         let status = response.status().as_u16();
         if !response.status().is_success() {
-            let text = response.text().await.unwrap_or_default();
+            let text = super::read_response_text(response, super::RESPONSE_BODY_LIMIT)
+                .await
+                .unwrap_or_default();
             return Err(crate::gateway::subscriptions::fail(
                 status,
                 format!(
@@ -1212,7 +1222,9 @@ impl Subscription for Devin {
                 ),
             ));
         }
-        let bytes = response.bytes().await.context("读取 Devin 模型列表失败")?;
+        let bytes = super::read_response_bytes(response, super::RESPONSE_BODY_LIMIT)
+            .await
+            .context("读取 Devin 模型列表失败")?;
         parse_model_configs(&bytes).context("Devin 模型列表格式不对")
     }
 
@@ -1244,7 +1256,9 @@ impl Subscription for Devin {
             .map_err(|error| fail(502, format!("无法连接 Devin：{error}")))?;
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
-            let text = response.text().await.unwrap_or_default();
+            let text = super::read_response_text(response, super::RESPONSE_BODY_LIMIT)
+                .await
+                .unwrap_or_default();
             return Err(failure(status, &text));
         }
         Ok(decode_stream(response, DevinDecoder::new(&model)))

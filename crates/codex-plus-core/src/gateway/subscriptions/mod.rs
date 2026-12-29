@@ -113,6 +113,45 @@ pub fn fail(status: u16, message: impl Into<String>) -> anyhow::Error {
     .into()
 }
 
+/// 订阅接口的登录、模型列表和错误响应都应是小型 JSON。统一限制完整收集的正文，
+/// 避免固定上游或代理异常返回超大成功响应时把管理器/网关进程的内存撑满。
+pub const RESPONSE_BODY_LIMIT: usize = 4 * 1024 * 1024;
+
+pub async fn read_response_bytes(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> anyhow::Result<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        anyhow::bail!("订阅响应超过 {limit} 字节限制");
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            anyhow::bail!("订阅响应超过 {limit} 字节限制");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+pub async fn read_response_text(
+    response: reqwest::Response,
+    limit: usize,
+) -> anyhow::Result<String> {
+    Ok(String::from_utf8_lossy(&read_response_bytes(response, limit).await?).into_owned())
+}
+
+pub async fn read_response_json(
+    response: reqwest::Response,
+    limit: usize,
+) -> anyhow::Result<Value> {
+    let bytes = read_response_bytes(response, limit).await?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 /// 一家订阅。每个方法都带一个 HTTP 客户端：登录时走系统代理，请求时按供应商自己的代理设置。
 #[async_trait::async_trait]
 pub trait Subscription: Send + Sync {

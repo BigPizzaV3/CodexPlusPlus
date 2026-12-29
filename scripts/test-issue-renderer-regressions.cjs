@@ -22,7 +22,7 @@ async function diagnostics() {
       navigator: { sendBeacon: () => { calls.beacon++; return mode !== 'beacon-failed'; } },
       fetch: async () => { calls.fetch++; return {}; }, window: {},
     };
-    if (mode !== 'absent' && mode !== 'beacon-failed') scope.window.__codexSessionDeleteBridge = () => {
+    if (mode !== 'absent' && mode !== 'beacon-failed') scope.codexPlusHostBridge = () => {
       calls.bridge++;
       if (mode === 'throw') throw new Error('fixture');
       if (mode === 'rejected') return Promise.reject(new Error('fixture'));

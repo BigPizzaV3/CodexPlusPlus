@@ -80,7 +80,15 @@ fn apply_auth(req: RequestBuilder, config: &WebDavConfig) -> RequestBuilder {
 }
 
 async fn format_error_body(response: reqwest::Response) -> String {
-    let text = response.text().await.unwrap_or_default();
+    let mut response = response;
+    let text = crate::protocol_proxy::read_truncated_upstream_body(
+        &mut response,
+        64 * 1024,
+        None,
+    )
+    .await
+    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    .unwrap_or_default();
     let trimmed = text.trim();
     if trimmed.is_empty() {
         String::new()

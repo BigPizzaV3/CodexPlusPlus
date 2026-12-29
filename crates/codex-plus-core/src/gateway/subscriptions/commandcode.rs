@@ -130,7 +130,9 @@ async fn account_json(http: &reqwest::Client, path: &str, key: &str) -> anyhow::
         .send()
         .await?;
     let status = response.status().as_u16();
-    let text = response.text().await.unwrap_or_default();
+    let text = super::read_response_text(response, super::RESPONSE_BODY_LIMIT)
+        .await
+        .unwrap_or_default();
     if !(200..300).contains(&status) {
         let (status, message) = failure(status, &text);
         return Err(fail(
@@ -776,7 +778,9 @@ async fn provider_chat(
     if (200..300).contains(&status) {
         return Ok(Ok(passthrough(response)));
     }
-    let text = response.text().await.unwrap_or_default();
+    let text = super::read_response_text(response, super::RESPONSE_BODY_LIMIT)
+        .await
+        .unwrap_or_default();
     if go_refused(&text) {
         return Ok(Err(text));
     }
@@ -806,7 +810,9 @@ async fn provider_messages(
         .map_err(|error| fail(502, format!("无法连接 Command Code：{error}")))?;
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
-        let text = response.text().await.unwrap_or_default();
+        let text = super::read_response_text(response, super::RESPONSE_BODY_LIMIT)
+            .await
+            .unwrap_or_default();
         if go_refused(&text) {
             return Ok(Err(text));
         }
@@ -831,13 +837,27 @@ async fn provider_messages(
                         return;
                     }
                 };
-                for (_, data) in reader.push(&chunk) {
+                let events = match reader.push(&chunk) {
+                    Ok(events) => events,
+                    Err(error) => {
+                        out.fail(error).await;
+                        return;
+                    }
+                };
+                for (_, data) in events {
                     if !messages_event(&mut out, &mut state, &data).await {
                         return;
                     }
                 }
             }
-            if let Some((_, data)) = reader.finish()
+            let last = match reader.finish() {
+                Ok(last) => last,
+                Err(error) => {
+                    out.fail(error).await;
+                    return;
+                }
+            };
+            if let Some((_, data)) = last
                 && !messages_event(&mut out, &mut state, &data).await
             {
                 return;
@@ -1243,7 +1263,9 @@ async fn generate(
         .map_err(|error| fail(502, format!("无法连接 Command Code：{error}")))?;
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
-        let text = response.text().await.unwrap_or_default();
+        let text = super::read_response_text(response, super::RESPONSE_BODY_LIMIT)
+            .await
+            .unwrap_or_default();
         let (status, message) = failure(status, &text);
         return Err(fail(
             status,
@@ -1263,13 +1285,27 @@ async fn generate(
                     return;
                 }
             };
-            for line in lines.push(&chunk) {
+            let pending_lines = match lines.push(&chunk) {
+                Ok(lines) => lines,
+                Err(error) => {
+                    out.fail(error).await;
+                    return;
+                }
+            };
+            for line in pending_lines {
                 if !generate_line(&mut out, &mut state, &line).await {
                     return;
                 }
             }
         }
-        if let Some(line) = lines.finish()
+        let last_line = match lines.finish() {
+            Ok(line) => line,
+            Err(error) => {
+                out.fail(error).await;
+                return;
+            }
+        };
+        if let Some(line) = last_line
             && !generate_line(&mut out, &mut state, &line).await
         {
             return;

@@ -708,7 +708,9 @@ async fn users_me(http: &reqwest::Client, credentials: &Value) -> anyhow::Result
         .await
         .map_err(|error| fail(502, format!("无法连接 Zed：{error}")))?;
     let status = response.status().as_u16();
-    let text = response.text().await.unwrap_or_default();
+    let text = super::read_response_text(response, super::RESPONSE_BODY_LIMIT)
+        .await
+        .unwrap_or_default();
     if status == 401 {
         return Err(fail(401, "Zed 不认这个登录了，请重新登录"));
     }
@@ -742,7 +744,9 @@ async fn mint_token(http: &reqwest::Client, credentials: &Value) -> anyhow::Resu
         .await
         .map_err(|error| fail(502, format!("无法连接 Zed：{error}")))?;
     let status = response.status().as_u16();
-    let text = response.text().await.unwrap_or_default();
+    let text = super::read_response_text(response, super::RESPONSE_BODY_LIMIT)
+        .await
+        .unwrap_or_default();
     match status {
         200..=299 => {}
         401 => return Err(fail(401, "Zed 不认这个登录了，请重新登录")),
@@ -1857,13 +1861,27 @@ async fn stream_reply(mut out: Emitter, response: reqwest::Response, mut state: 
             }
             None => break,
         };
-        for line in lines.push(&chunk) {
+        let pending_lines = match lines.push(&chunk) {
+            Ok(lines) => lines,
+            Err(error) => {
+                out.fail(error).await;
+                return;
+            }
+        };
+        for line in pending_lines {
             if !handle_line(&mut out, &mut state, &line).await {
                 return;
             }
         }
     }
-    if let Some(line) = lines.finish()
+    let last_line = match lines.finish() {
+        Ok(line) => line,
+        Err(error) => {
+            out.fail(error).await;
+            return;
+        }
+    };
+    if let Some(line) = last_line
         && !handle_line(&mut out, &mut state, &line).await
     {
         return;
@@ -2135,7 +2153,9 @@ impl Subscription for Zed {
         }
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
-            let text = response.text().await.unwrap_or_default();
+            let text = super::read_response_text(response, super::RESPONSE_BODY_LIMIT)
+                .await
+                .unwrap_or_default();
             return Err(http_failure(status, &text));
         }
         let wrapped = response

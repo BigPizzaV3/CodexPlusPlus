@@ -349,6 +349,7 @@ fn query_wsl_adapter_output() -> Option<String> {
         Where-Object { $_.InterfaceAlias -like 'vEthernet (WSL*' } | \
         ForEach-Object { $_.IPAddress }";
     const TIMEOUT: Duration = Duration::from_secs(8);
+    const MAX_OUTPUT_BYTES: usize = 64 * 1024;
     let powershell = std::env::var_os("SystemRoot")
         .filter(|root| !root.is_empty())
         .map(|root| {
@@ -367,23 +368,47 @@ fn query_wsl_adapter_output() -> Option<String> {
         .creation_flags(crate::windows_create_no_window())
         .spawn()
         .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let mut oversized = false;
+        loop {
+            let count = match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(count) => count,
+                Err(_) => return (bytes, true),
+            };
+            let remaining = MAX_OUTPUT_BYTES.saturating_sub(bytes.len());
+            if count > remaining {
+                bytes.extend_from_slice(&chunk[..remaining]);
+                oversized = true;
+            } else if !oversized {
+                bytes.extend_from_slice(&chunk[..count]);
+            }
+        }
+        (bytes, oversized)
+    });
     let started = Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() < TIMEOUT => {
                 std::thread::sleep(Duration::from_millis(50))
             }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = reader.join();
                 return None;
             }
         }
+    };
+    let (bytes, oversized) = reader.join().ok()?;
+    if !status.success() || oversized {
+        return None;
     }
-    let mut output = String::new();
-    child.stdout.take()?.read_to_string(&mut output).ok()?;
-    Some(output)
+    String::from_utf8(bytes).ok()
 }
 
 #[cfg(not(windows))]

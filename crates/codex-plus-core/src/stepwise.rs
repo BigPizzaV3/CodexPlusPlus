@@ -286,7 +286,7 @@ async fn send_stepwise(
                     ));
                 }
             };
-        let response = match client
+        let mut response = match client
             .post(&upstream.endpoint)
             .headers(upstream.headers)
             .timeout(timeout)
@@ -304,7 +304,20 @@ async fn send_stepwise(
         };
 
         let status = response.status();
-        let text = response.text().await.unwrap_or_default();
+        let text = match crate::protocol_proxy::read_limited_upstream_body(
+            &mut response,
+            4 * 1024 * 1024,
+        )
+        .await
+        {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(error) => {
+                return Ok(failed_result(
+                    protocol.as_str(),
+                    format!("读取下一步建议 {} 响应失败：{error}", protocol.as_str()),
+                ));
+            }
+        };
         if auto_protocol
             && matches!(
                 status,

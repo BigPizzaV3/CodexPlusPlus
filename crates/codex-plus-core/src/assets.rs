@@ -635,11 +635,34 @@ pub fn pet_real_mouse_capability_probe_script() -> String {
     ...Array.from(document.querySelectorAll("link[href]") || []).map((link) => link.href),
     ...performance.getEntriesByType("resource").map((entry) => entry.name),
   ].filter((url) => url && url.includes("/assets/") && url.split("?")[0].endsWith(".js"));
+  const readSource = async (response) => {
+    const reader = response.body?.getReader?.();
+    if (!reader) return "";
+    const decoder = new TextDecoder();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const part = await reader.read();
+        if (part.done) break;
+        total += part.value.byteLength;
+        if (total > 4 * 1024 * 1024) {
+          await reader.cancel();
+          return "";
+        }
+        chunks.push(decoder.decode(part.value, { stream: true }));
+      }
+      chunks.push(decoder.decode());
+      return chunks.join("");
+    } finally {
+      reader.releaseLock();
+    }
+  };
   let dispatcherUrl = urls.find((url) => url.includes("vscode-api-"));
   if (!dispatcherUrl) {
     for (const url of urls) {
       try {
-        const source = await fetch(url).then((response) => response.ok ? response.text() : "");
+        const source = await fetch(url).then((response) => response.ok ? readSource(response) : "");
         const match = source.match(/["'](\.\/(?:assets\/)?vscode-api-[^"']+\.js)["']/);
         if (match) {
           dispatcherUrl = new URL(match[1], url).href;

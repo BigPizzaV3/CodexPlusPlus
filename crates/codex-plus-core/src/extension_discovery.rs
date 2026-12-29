@@ -31,6 +31,7 @@ pub const CACHE_TTL_SECS: u64 = 600;
 /// 解包后的上限。
 pub const PACKAGE_MAX_FILES: usize = 2000;
 pub const PACKAGE_MAX_BYTES: u64 = 10 * 1024 * 1024;
+const PACKAGE_MAX_ENTRIES: usize = 8192;
 /// 下载的压缩包上限。
 const DOWNLOAD_MAX_BYTES: usize = 20 * 1024 * 1024;
 const SEARCH_PAGE: usize = 100;
@@ -41,6 +42,7 @@ const MANIFEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// 国内直连 api.github.com 单页可能要几十秒。
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
 const MANIFEST_MAX_BYTES: usize = 256 * 1024;
+const API_JSON_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 const STATE_FILE: &str = "extension_community.json";
 const CACHE_FILE: &str = "extension_discovery.json";
@@ -619,7 +621,8 @@ async fn read_default_manifest(
 async fn github_json(response: reqwest::Response) -> anyhow::Result<Value> {
     let status = response.status();
     if status.is_success() {
-        return response.json::<Value>().await.context("GitHub 返回的不是 JSON");
+        let bytes = read_limited(response, API_JSON_MAX_BYTES).await?;
+        return serde_json::from_slice(&bytes).context("GitHub 返回的不是 JSON");
     }
     let limited = response
         .headers()
@@ -629,7 +632,7 @@ async fn github_json(response: reqwest::Response) -> anyhow::Result<Value> {
     if limited || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         bail!("GitHub API 限流，请稍后再试；设置 GITHUB_TOKEN 环境变量可以提高限额");
     }
-    let body = response.text().await.unwrap_or_default();
+    let body = String::from_utf8_lossy(&read_limited(response, API_JSON_MAX_BYTES).await?).into_owned();
     let message = serde_json::from_str::<Value>(&body)
         .ok()
         .and_then(|value| value.get("message").and_then(Value::as_str).map(str::to_string))
@@ -638,15 +641,18 @@ async fn github_json(response: reqwest::Response) -> anyhow::Result<Value> {
 }
 
 async fn read_limited(mut response: reqwest::Response, limit: usize) -> anyhow::Result<Vec<u8>> {
-    if response.content_length().is_some_and(|length| length as usize > limit) {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
         bail!("文件超过 {} KiB", limit / 1024);
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await? {
-        bytes.extend_from_slice(&chunk);
-        if bytes.len() > limit {
+        if chunk.len() > limit.saturating_sub(bytes.len()) {
             bail!("文件超过 {} KiB", limit / 1024);
         }
+        bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
 }
@@ -1721,6 +1727,10 @@ async fn download(
 /// 拒绝软链、越界路径、超过数量或体积上限的包，以及清单 id 与预期不符的包。
 pub fn extract_package(bytes: &[u8], expected_id: &str, dest: &Path) -> anyhow::Result<()> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).context("压缩包无法解析")?;
+    anyhow::ensure!(
+        archive.len() <= PACKAGE_MAX_ENTRIES,
+        "拓展包条目超过 {PACKAGE_MAX_ENTRIES} 个"
+    );
     let mut names = Vec::with_capacity(archive.len());
     for index in 0..archive.len() {
         let file = archive.by_index(index)?;

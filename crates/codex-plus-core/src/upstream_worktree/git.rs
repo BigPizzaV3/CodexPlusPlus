@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -12,6 +12,30 @@ use super::types::{
 };
 
 pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_COMMAND_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+
+fn read_pipe_limited<R: Read>(mut pipe: R) -> io::Result<(Vec<u8>, bool)> {
+    let mut output = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    let mut truncated = false;
+    loop {
+        let count = pipe.read(&mut chunk)?;
+        if count == 0 {
+            break;
+        }
+        if truncated {
+            continue;
+        }
+        let remaining = MAX_COMMAND_OUTPUT_BYTES.saturating_sub(output.len());
+        if count > remaining {
+            output.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+        } else {
+            output.extend_from_slice(&chunk[..count]);
+        }
+    }
+    Ok((output, truncated))
+}
 
 /// 执行外部命令并施加时间上限；子进程管道在后台线程中并行排空，超时则强制终止并回收。
 pub(crate) fn run_command_with_timeout(
@@ -30,18 +54,16 @@ pub(crate) fn run_command_with_timeout(
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
     let stdout_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout_pipe.take() {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
+        stdout_pipe
+            .take()
+            .map(read_pipe_limited)
+            .unwrap_or_else(|| Ok((Vec::new(), false)))
     });
     let stderr_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr_pipe.take() {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
+        stderr_pipe
+            .take()
+            .map(read_pipe_limited)
+            .unwrap_or_else(|| Ok((Vec::new(), false)))
     });
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -51,6 +73,8 @@ pub(crate) fn run_command_with_timeout(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         timeout_message,
@@ -60,8 +84,18 @@ pub(crate) fn run_command_with_timeout(
             }
         }
     };
-    let stdout_bytes = stdout_handle.join().unwrap_or_default();
-    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    let (stdout_bytes, stdout_truncated) = stdout_handle
+        .join()
+        .map_err(|_| io::Error::other("读取 Git 标准输出的线程异常退出"))??;
+    let (stderr_bytes, stderr_truncated) = stderr_handle
+        .join()
+        .map_err(|_| io::Error::other("读取 Git 标准错误的线程异常退出"))??;
+    if stdout_truncated || stderr_truncated {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Git command output exceeded the size limit",
+        ));
+    }
     Ok(GitOutput {
         status_success: status.success(),
         stdout: String::from_utf8_lossy(&stdout_bytes).trim().to_string(),

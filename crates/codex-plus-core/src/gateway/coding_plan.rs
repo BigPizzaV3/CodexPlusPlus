@@ -23,6 +23,7 @@ pub const OPENCODE_GO_USAGE_URL: &str = "https://opencode.ai/zen/go/v1/usage";
 /// Command Code 的控制面根地址；供应商的 `/provider` 是推理数据面，不能拿来查额度。
 pub const COMMAND_CODE_API_BASE: &str = "https://api.commandcode.ai";
 const TIMEOUT: Duration = Duration::from_secs(15);
+const RESPONSE_BODY_LIMIT: usize = 1024 * 1024;
 const FIVE_HOURS: u64 = 300;
 const WEEK: u64 = 7 * 24 * 60;
 
@@ -104,10 +105,9 @@ async fn get_json(
         .await
         .map_err(|error| anyhow!("连不上 {} 的用量接口：{}", plan.name(), error.without_url()))?;
     let status = response.status().as_u16();
-    let body = response
-        .text()
+    let body = crate::http_client::read_response_text_limited(response, RESPONSE_BODY_LIMIT)
         .await
-        .map_err(|error| anyhow!("读取 {} 的用量响应失败：{}", plan.name(), error.without_url()))?;
+        .map_err(|error| anyhow!("读取 {} 的用量响应失败：{}", plan.name(), error))?;
     if !(200..300).contains(&status) {
         return Err(status_error(plan, status, &body));
     }

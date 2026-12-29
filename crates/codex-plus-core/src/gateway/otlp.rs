@@ -804,8 +804,7 @@ async fn post_otlp_json(
         .with_context(|| format!("发送 OTLP {signal} 请求失败（{url}）"))?;
     let status = response.status();
     if !status.is_success() {
-        let snippet = response
-            .text()
+        let snippet = crate::http_client::read_response_text_limited(response, 64 * 1024)
             .await
             .map(|text| truncate_text(&text, 200))
             .unwrap_or_default();

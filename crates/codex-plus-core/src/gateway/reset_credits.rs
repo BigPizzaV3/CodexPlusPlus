@@ -478,7 +478,10 @@ async fn fetch(relay: &RelayProfile) -> anyhow::Result<ResetCreditsView> {
         anyhow::bail!("查询重置卡失败：HTTP {}", status.as_u16());
     }
     let now = now_ms();
-    parse_credits(&response.json::<Value>().await?, now)
+    parse_credits(
+        &crate::http_client::read_response_json_limited(response, 1024 * 1024).await?,
+        now,
+    )
         .ok_or_else(|| anyhow::anyhow!("重置卡响应格式不认识，保留上次读数"))
 }
 
@@ -588,7 +591,9 @@ async fn send_redemption(
         }
         anyhow::bail!("服务端返回 HTTP {status}，重置结果未知，请稍后用同一操作重试");
     }
-    let body: Value = response.json().await.unwrap_or(Value::Null);
+    let body: Value = crate::http_client::read_response_json_limited(response, 1024 * 1024)
+        .await
+        .unwrap_or(Value::Null);
     Ok(outcome_of_code(body.get("code").and_then(Value::as_str)))
 }
 

@@ -61,6 +61,7 @@ const REPO_TREE_RESPONSE_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 /// raw SKILL.md 只解析 frontmatter，不需要读取完整正文。
 const REPO_SKILL_MANIFEST_RESPONSE_LIMIT_BYTES: usize = SKILL_FRONTMATTER_LIMIT_BYTES;
 const REPO_ZIP_UNPACKED_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
+const REPO_ZIP_MAX_ENTRIES: usize = 32 * 1024;
 const REPO_ZIP_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const REPO_ZIP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const REPO_ZIP_BODY_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -5166,6 +5167,7 @@ fn validate_zip_entries<R: Read + Seek>(
     archive: &mut zip::ZipArchive<R>,
     target: Option<&str>,
 ) -> anyhow::Result<String> {
+    ensure_zip_entry_count(archive)?;
     let mut root: Option<String> = None;
     let mut files = BTreeSet::new();
     let mut directories = BTreeSet::new();
@@ -5247,6 +5249,14 @@ fn validate_zip_entries<R: Read + Seek>(
         }
     }
     root.context("仓库压缩包为空")
+}
+
+fn ensure_zip_entry_count<R: Read + Seek>(archive: &zip::ZipArchive<R>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        archive.len() <= REPO_ZIP_MAX_ENTRIES,
+        "仓库压缩包条目超过 {REPO_ZIP_MAX_ENTRIES} 个"
+    );
+    Ok(())
 }
 
 fn read_bounded_zip_entry<R: Read>(

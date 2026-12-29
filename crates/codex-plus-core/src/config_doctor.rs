@@ -1401,14 +1401,14 @@ async fn probe_models(base_url: &str) -> Option<String> {
         .timeout(Duration::from_millis(700))
         .build()
         .ok()?;
-    let value: Value = client
+    let response = client
         .get(format!("{}/models", base_url.trim_end_matches('/')))
         .send()
         .await
         .ok()?
         .error_for_status()
-        .ok()?
-        .json()
+        .ok()?;
+    let value = crate::http_client::read_response_json_limited(response, 1024 * 1024)
         .await
         .ok()?;
     value.get("data")?.as_array()?.first()?.get("id")?.as_str().map(str::to_string)
@@ -1506,7 +1506,7 @@ pub async fn run_ai(settings: &DoctorSettings, snapshot: &Value) -> AiReport {
     if !settings.api_key.trim().is_empty() {
         request = request.bearer_auth(settings.api_key.trim());
     }
-    let response = match request.send().await {
+    let mut response = match request.send().await {
         Ok(response) => response,
         Err(error) => {
             return AiReport::failed(
@@ -1517,7 +1517,21 @@ pub async fn run_ai(settings: &DoctorSettings, snapshot: &Value) -> AiReport {
         }
     };
     let status = response.status();
-    let text = response.text().await.unwrap_or_default();
+    let text = match crate::protocol_proxy::read_limited_upstream_body(
+        &mut response,
+        4 * 1024 * 1024,
+    )
+    .await
+    {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(error) => {
+            return AiReport::failed(
+                format!("读取模型响应失败：{error}"),
+                settings,
+                started.elapsed().as_millis() as u64,
+            );
+        }
+    };
     if !status.is_success() {
         let brief: String = text.chars().take(300).collect();
         return AiReport::failed(format!("模型返回 HTTP {status}：{brief}"), settings, started.elapsed().as_millis() as u64);

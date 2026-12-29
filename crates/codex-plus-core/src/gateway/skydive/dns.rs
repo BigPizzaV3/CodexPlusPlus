@@ -836,13 +836,13 @@ async fn query_doh_ipv4(host: &str) -> Result<Vec<Ipv4Addr>> {
         .timeout(Duration::from_millis(2000))
         .no_proxy()
         .build()?;
-    let resp: serde_json::Value = client
+    let response = client
         .get("https://223.5.5.5/resolve")
         .query(&[("name", host), ("type", "1")])
         .send()
-        .await?
-        .json()
         .await?;
+    let resp: serde_json::Value =
+        crate::http_client::read_response_json_limited(response, 1024 * 1024).await?;
     let mut ips = Vec::new();
     if let Some(answers) = resp.get("Answer").and_then(|v| v.as_array()) {
         for ans in answers {

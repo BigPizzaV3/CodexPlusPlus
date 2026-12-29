@@ -1081,6 +1081,7 @@ fn run_wsl(args: &[&str]) -> Option<Vec<u8>> {
     use std::process::{Command, Stdio};
 
     const TIMEOUT: Duration = Duration::from_secs(15);
+    const MAX_OUTPUT_BYTES: usize = 64 * 1024;
     let wsl = std::env::var_os("SystemRoot")
         .filter(|root| !root.is_empty())
         .map(|root| PathBuf::from(root).join("System32").join("wsl.exe"))
@@ -1097,8 +1098,23 @@ fn run_wsl(args: &[&str]) -> Option<Vec<u8>> {
     let mut stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        let _ = stdout.read_to_end(&mut bytes);
-        bytes
+        let mut chunk = [0u8; 8192];
+        let mut oversized = false;
+        loop {
+            let count = match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(count) => count,
+                Err(_) => return (bytes, true),
+            };
+            let remaining = MAX_OUTPUT_BYTES.saturating_sub(bytes.len());
+            if count > remaining {
+                bytes.extend_from_slice(&chunk[..remaining]);
+                oversized = true;
+            } else if !oversized {
+                bytes.extend_from_slice(&chunk[..count]);
+            }
+        }
+        (bytes, oversized)
     });
     let started = Instant::now();
     let status = loop {
@@ -1112,7 +1128,10 @@ fn run_wsl(args: &[&str]) -> Option<Vec<u8>> {
             }
         }
     };
-    let bytes = reader.join().ok()?;
+    let (bytes, oversized) = reader.join().ok()?;
+    if oversized {
+        return None;
+    }
     status.success().then_some(bytes)
 }
 

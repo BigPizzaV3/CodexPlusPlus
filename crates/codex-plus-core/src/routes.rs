@@ -518,8 +518,7 @@ async fn fetch_proxy_status(
         .send()
         .await
     {
-        Ok(response) => response
-            .json::<Value>()
+        Ok(response) => crate::http_client::read_response_json_limited(response, 1024 * 1024)
             .await
             .map_err(|error| anyhow::anyhow!(error.to_string())),
         Err(error) => Ok(serde_json::json!({

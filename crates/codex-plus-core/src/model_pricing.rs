@@ -18,6 +18,7 @@ use serde_json::Value;
 pub const PRICE_CATALOG_URL: &str = "https://models.dev/api.json";
 const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+const PRICE_CATALOG_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// 一次匹配结果。价格单位：每百万 token，美元。
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -291,7 +292,26 @@ async fn download() -> anyhow::Result<String> {
     if !response.status().is_success() {
         bail!("下载价格表失败：HTTP {}", response.status());
     }
-    Ok(tokio::time::timeout(DOWNLOAD_TIMEOUT, response.text()).await.context("读取价格表超时")??)
+    let mut response = response;
+    if response
+        .content_length()
+        .is_some_and(|length| length > PRICE_CATALOG_MAX_BYTES as u64)
+    {
+        bail!("价格表超过 {} MiB", PRICE_CATALOG_MAX_BYTES / 1024 / 1024);
+    }
+    let bytes = tokio::time::timeout(DOWNLOAD_TIMEOUT, async {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if bytes.len().saturating_add(chunk.len()) > PRICE_CATALOG_MAX_BYTES {
+                bail!("价格表超过 {} MiB", PRICE_CATALOG_MAX_BYTES / 1024 / 1024);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        anyhow::Result::<Vec<u8>>::Ok(bytes)
+    })
+    .await
+    .context("读取价格表超时")??;
+    Ok(String::from_utf8(bytes).context("价格表不是有效 UTF-8")?)
 }
 
 fn millis(time: SystemTime) -> u64 {

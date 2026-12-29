@@ -231,6 +231,7 @@ async fn fetch_one_at(
     api: BalanceApi,
     url: &str,
 ) -> Result<(f64, String), String> {
+    const RESPONSE_BODY_LIMIT: usize = 1024 * 1024;
     let key = relay.api_key.trim();
     if key.is_empty() {
         return Err("没有 Key".to_string());
@@ -249,8 +250,7 @@ async fn fetch_one_at(
     if !status.is_success() {
         return Err(format!("查询余额失败：HTTP {}", status.as_u16()));
     }
-    let value: Value = response
-        .json()
+    let value: Value = crate::http_client::read_response_json_limited(response, RESPONSE_BODY_LIMIT)
         .await
         .map_err(|_| "余额响应不是 JSON".to_string())?;
     api.parse(&value)
