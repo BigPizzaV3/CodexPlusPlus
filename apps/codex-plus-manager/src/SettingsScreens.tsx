@@ -952,6 +952,18 @@ export function AgentSettingsScreen({
       {proxyError ? <p className="field-hint cx-set-error" role="alert">
         {t("代理未保存。请填写 http://主机:端口 或 https://主机:端口，不含账号、密码或路径。")}
       </p> : null}
+      {enhancementPlatform === "windows" && (
+        <CxRow
+          title={t("浏览器工具代理增强")}
+          detail={t("让浏览器工具优先使用 Codex 启动代理，未填写时沿用环境或系统代理。完全退出 Codex 后从 Codex++ 重新启动生效。")}
+        >
+          <Switch
+            label={t("浏览器工具代理增强")}
+            on={Boolean(form.codexBrowserProxyEnabled)}
+            onToggle={() => onFormChange({ ...form, codexBrowserProxyEnabled: !form.codexBrowserProxyEnabled })}
+          />
+        </CxRow>
+      )}
       {/* 放在「高级」卡片里，默认收起；填了参数时标题旁显示条数，不用展开也知道有没有设。 */}
       <details className="cx-set-disclosure" open={count > 0 || undefined}>
         <summary>

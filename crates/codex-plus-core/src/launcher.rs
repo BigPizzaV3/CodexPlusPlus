@@ -1464,6 +1464,18 @@ fn launch_env_after_codex_stopped(
 /// 启动 Codex 桌面端时需要透传的额外环境变量（兼容服务 + 可选跳过云会话连接，#3435）。
 fn codex_launch_env(settings: &BackendSettings, app_dir: &Path, home: &Path) -> Vec<(&'static str, String)> {
     let mut env = chatgpt_compat_launch_env(settings, app_dir, home);
+    #[cfg(windows)]
+    if settings.codex_browser_proxy_enabled {
+        match crate::browser_repl_proxy::launch_env(&settings.codex_launch_proxy) {
+            Ok(entry) => env.extend(entry),
+            Err(error) => {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "launcher.browser_proxy_unavailable",
+                    serde_json::json!({"error": error.to_string()}),
+                );
+            }
+        }
+    }
     // app-server 不读 Chromium 参数。沿用各平台的子进程环境传递和 NO_PROXY 回环豁免。
     if let Ok(proxy) = crate::proxy::codex_launch_proxy(&settings.codex_launch_proxy)
         && !proxy.is_empty()

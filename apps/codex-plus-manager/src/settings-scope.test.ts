@@ -86,6 +86,22 @@ test("Codex 启动代理失焦时保存，拒绝凭据并支持清空", () => {
   assert.deepEqual(writes, ["https://proxy.example:443", "http://[::1]:8080", ""]);
 });
 
+test("Windows 浏览器工具代理默认关闭，切换不改整个 Codex 的代理", () => {
+  const ui = gatewayUI(undefined, { userAgent: "Windows NT 10.0" });
+  const props = {
+    actions: {}, form: { ...ui.defaultSettings, codexLaunchProxy: "", codexExtraArgs: [] },
+    onFormChange(next: any) { props.form = next; },
+  };
+  const render = ui.mount(ui.AgentSettingsScreen, props);
+  const toggle = () => find(render(), p => p.label === "浏览器工具代理增强").props;
+  assert.equal(toggle().on, false);
+  toggle().onToggle();
+  assert.equal(toggle().on, true);
+  assert.equal(props.form.codexLaunchProxy, "");
+  toggle().onToggle();
+  assert.equal(toggle().on, false);
+});
+
 test("齿轮中的 Codex 分类随可用性切换，Agent 标签和全局管理互不侵入", () => {
   const ui = gatewayUI();
   const keys = (available: boolean): string[] => ui.settingsNavEntries(available).map((e: any) => e.key);

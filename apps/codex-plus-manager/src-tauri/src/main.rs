@@ -1,6 +1,10 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 fn main() {
+    #[cfg(windows)]
+    if let Some(code) = codex_plus_core::browser_repl_proxy::run_if_invoked() {
+        std::process::exit(code);
+    }
     // 虚拟账号的登录代理：Codex 把本程序当成自己的内核拉起，必须在其它任何处理之前。
     if let Some(code) = codex_plus_core::codex_login_proxy::run_if_invoked() {
         std::process::exit(code);

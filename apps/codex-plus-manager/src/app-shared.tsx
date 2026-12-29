@@ -75,6 +75,7 @@ export const defaultSettings: BackendSettings = {
   claudeDesktopLocal: { enabled: false, model: "", localization: true, voiceInput: true, computerUse: false, backgroundMode: false },
   codexExtraArgs: [],
   codexLaunchProxy: "",
+  codexBrowserProxyEnabled: false,
   dictation: defaultDictationSettings(),
   webSearch: defaultWebSearchSettings(),
   providerSyncEnabled: false,
