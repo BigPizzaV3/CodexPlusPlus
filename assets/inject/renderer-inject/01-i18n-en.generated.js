@@ -58,7 +58,7 @@
     "Codex 与 Codex++ 之间改用 WebSocket 长连接，延迟更低。只建议上游是 ChatGPT 官方账号或 OpenAI API 时打开；第三方中转常不保留连接内的上下文，会导致工具调用后丢上下文。关着时走 HTTP，与 2.6 一致。新连接生效。": "Codex talks to Codex++ over a long-lived WebSocket for lower latency. Only recommended when the upstream is a ChatGPT account or the OpenAI API; third-party relays often don't keep per-connection context, which loses context after tool calls. When off, Codex uses HTTP as in 2.6. Applies to new connections.",
     "Codex 会恢复接入本地服务之前的设置，下面是要改回的内容。": "Codex will restore the settings from before connecting to Local Service. Changes to be reverted are shown below.",
     "Codex 会话身份": "Codex session identity",
-    "Codex 原生「设置 → 常规」中的推理档位菜单受 Statsig 开关 3693343337 控制，API Key 模式下可直接在此配置。": "The reasoning level menu in Codex Settings → General is gated by Statsig flag 3693343337; in API Key mode you can configure it directly here.",
+    "Codex 原生「设置 → 常规」中的推理档位菜单受 Statsig 开关 3693343337 控制，API Key 模式下可直接在此配置。模型支持 Persistent 时，它不在滑块刻度上：把滑块拖过最右端并停住约 1 秒即可选中。": "The reasoning level menu in Codex Settings → General is gated by Statsig flag 3693343337; in API Key mode you can configure it directly here. If the model supports Persistent, it is not a slider stop: drag the slider past its right end and hold for about 1 second to select it.",
     "Codex 启动时会按远程开关推送默认值，没写过时以推送为准；在这里写入后以 config.toml 为准。": "Codex pushes a remote default on startup when unset; once written here, config.toml takes precedence.",
     "Codex 启动时总是把它推成关闭；要开必须在这里写入（写进 config.toml 的值优先）。": "Codex always pushes this off on startup; to enable it, write it here (config.toml takes precedence).",
     "Codex 和工作使用额度已用完": "Codex and work usage limit reached",

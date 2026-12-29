@@ -65,7 +65,7 @@
     "Codex 会恢复接入本地服务之前的设置，下面是要改回的内容。": "Codex 會恢復接入本機服務之前的設定，下面是要改回的內容。",
     "Codex 会话身份": "Codex 會話身份",
     "Codex 全局状态拒绝写入 electron-persisted-atom-state": "Codex 全域性狀態拒絕寫入 electron-persisted-atom-state",
-    "Codex 原生「设置 → 常规」中的推理档位菜单受 Statsig 开关 3693343337 控制，API Key 模式下可直接在此配置。": "Codex 原生「設定 → 一般」中的推理檔位選單受 Statsig 開關 3693343337 控制，API Key 模式下可直接在這裡設定。",
+    "Codex 原生「设置 → 常规」中的推理档位菜单受 Statsig 开关 3693343337 控制，API Key 模式下可直接在此配置。模型支持 Persistent 时，它不在滑块刻度上：把滑块拖过最右端并停住约 1 秒即可选中。": "Codex 原生「設定 → 一般」中的推理檔位選單受 Statsig 開關 3693343337 控制，API Key 模式下可直接在這裡設定。模型支援 Persistent 時，它不在滑桿刻度上：把滑桿拖過最右端並停住約 1 秒即可選取。",
     "Codex 启动参数": "Codex 啟動引數",
     "Codex 启动参数：{0}": "Codex 啟動引數：{0}",
     "Codex 启动时会按远程开关推送默认值，没写过时以推送为准；在这里写入后以 config.toml 为准。": "Codex 啟動時會按遠端開關推送預設值，沒寫過時以推送為準；在這裡寫入後以 config.toml 為準。",
