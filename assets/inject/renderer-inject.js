@@ -63107,10 +63107,14 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
     const result = new Map(), roots = new Map(), seen = new Set();
     const normalize = raw => {
       if (typeof raw !== "string" || !/^(?:\/|[A-Za-z]:[\\/])/.test(raw) || /[\x00-\x1f]/.test(raw)) return "";
-      const path = raw.replace(/\\/g, "/").replace(/\/+$/, "");
+      // 去掉末尾斜杠后盘符根目录只剩 `C:`，大小写折叠也依赖盘符后的斜杠。
+      let path = raw.replace(/\\/g, "/");
+      if (path !== "/") path = path.replace(/\/+$/, "");
+      if (/^[A-Za-z]:$/.test(path)) path += "/";
       if (!path || path.startsWith("//") || path.split("/").some(p => p === ".." || p === ".")) return "";
       return /^[A-Za-z]:\//.test(path) ? path.toLowerCase() : path;
     };
+    const folderName = path => path === "/" ? "/" : (path.split("/").filter(Boolean).at(-1) || path);
     for (const p of projects) {
       const id = p?.projectId || p?.id;
       if (typeof id !== "string" || !id || p.archived || (p.hostId && p.hostId !== "local")) continue;
@@ -63118,7 +63122,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       if (!paths.length) continue;
       const key = "p:" + id;
       for (const path of paths) roots.set(path, roots.has(path) && roots.get(path) !== key ? null : key);
-      result.set(key, { key, label: String(p.name || p.label || paths[0].split("/").at(-1)), path: paths[0], threads: [] });
+      result.set(key, { key, label: String(p.name || p.label || folderName(paths[0])), path: paths[0], threads: [] });
     }
     for (const t of threads) {
       const thread = normalizedCodexThreadUuid(t?.id);
@@ -63130,7 +63134,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       // 原生无项目会话可能各有一个自动生成的工作目录，不将它们变成几百个空项目。
       if (!known && (known === null || (t.source === "vscode" && t.originator === "Codex Desktop"))) continue;
       const key = known || "d:" + path;
-      if (!result.has(key)) result.set(key, { key, label: path.split("/").at(-1), path, threads: [] });
+      if (!result.has(key)) result.set(key, { key, label: folderName(path), path, threads: [] });
       const title = String(t.name || t.preview || "").trim().split(/\r?\n/)[0].slice(0, 100);
       result.get(key).threads.push({ thread, title: title || thread.slice(0, 8) });
       seen.add(thread);
