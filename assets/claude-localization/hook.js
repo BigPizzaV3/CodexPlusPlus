@@ -101,6 +101,10 @@ const RECEIPTS = [
 ].filter((file, index, all) => all.indexOf(file) === index);
 /** 页面调用主进程的 binding 名（page-dictation.js 按同名字面量调用）。 */
 const BINDING = '__claudeCnDictationCall';
+const MAX_DICTATION_AUDIO_BYTES = 25 * 1024 * 1024;
+const MAX_DICTATION_AUDIO_BASE64_CHARS = Math.ceil(MAX_DICTATION_AUDIO_BYTES / 3) * 4;
+const MAX_DICTATION_CALL_CHARS = MAX_DICTATION_AUDIO_BASE64_CHARS + 128 * 1024;
+const MAX_DICTATION_RESPONSE_BYTES = 1024 * 1024;
 
 /**
  * 拓展后台的凭据：Codex++ 的常驻 helper 写的端口和令牌。
@@ -115,6 +119,9 @@ const EXT_RECEIPTS = [
 const EXT_OPS = ['call', 'events', 'stop', 'route', 'status', 'config'];
 const EXT_MAX_BODY = 1024 * 1024;
 const EXT_MAX_REPLY = 4 * 1024 * 1024;
+// JSON.stringify 可能把非 ASCII 字符转成六字符的 \u 转义，给解析前的字符串留出固定余量，
+// 但不让页面把任意大的 binding payload 交给 JSON.parse。
+const EXT_MAX_CALL_CHARS = 8 * 1024 * 1024;
 
 function readExtReceipt() {
   for (const file of EXT_RECEIPTS) {
@@ -168,12 +175,23 @@ function forwardExtensionCall(op, body) {
       (response) => {
         const chunks = [];
         let size = 0;
+        let tooLarge = false;
         response.on('data', (chunk) => {
+          if (tooLarge) return;
           size += chunk.length;
-          if (size > EXT_MAX_REPLY) request.destroy(new Error('后台返回的内容太大'));
-          else chunks.push(chunk);
+          if (size > EXT_MAX_REPLY) {
+            tooLarge = true;
+            response.destroy();
+            resolve({ ok: false, error: '后台返回的内容太大' });
+            return;
+          }
+          chunks.push(chunk);
+        });
+        response.on('error', (error) => {
+          if (!tooLarge) resolve({ ok: false, error: '读取后台答复失败：' + ((error && error.message) || error) });
         });
         response.on('end', () => {
+          if (tooLarge) return;
           let reply = null;
           try {
             reply = JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -241,15 +259,24 @@ function transcribe(payload) {
       reject(new Error('Codex++ 语音服务未运行，请先启动 Codex++'));
       return;
     }
+    const encoded = String((payload && payload.audioBase64) || '');
+    if (encoded.length > MAX_DICTATION_AUDIO_BASE64_CHARS) {
+      reject(new Error('录音超过 25 MiB 限制'));
+      return;
+    }
     let audio;
     try {
-      audio = Buffer.from(String(payload.audioBase64 || ''), 'base64');
+      audio = Buffer.from(encoded, 'base64');
     } catch (e) {
       reject(new Error('录音数据无法解码'));
       return;
     }
     if (!audio.length) {
       reject(new Error('录音为空'));
+      return;
+    }
+    if (audio.length > MAX_DICTATION_AUDIO_BYTES) {
+      reject(new Error('录音超过 25 MiB 限制'));
       return;
     }
     const boundary = 'codex-plus-claude-' + Date.now().toString(16);
@@ -273,8 +300,24 @@ function transcribe(payload) {
       },
       (response) => {
         const chunks = [];
-        response.on('data', (chunk) => chunks.push(chunk));
+        let responseBytes = 0;
+        let responseTooLarge = false;
+        response.on('data', (chunk) => {
+          if (responseTooLarge) return;
+          responseBytes += chunk.length;
+          if (responseBytes > MAX_DICTATION_RESPONSE_BYTES) {
+            responseTooLarge = true;
+            response.destroy();
+            reject(new Error('语音服务响应过大'));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        response.on('error', (error) => {
+          if (!responseTooLarge) reject(new Error('语音服务响应读取失败：' + ((error && error.message) || error)));
+        });
         response.on('end', () => {
+          if (responseTooLarge) return;
           const text = Buffer.concat(chunks).toString('utf8');
           let parsed = null;
           try {
@@ -324,15 +367,26 @@ function deliver(wc, id, message) {
 /**
  * 放行麦克风。
  *
- * Claude 自己（3p 部署）会拒绝媒体权限，这里显式放开；其余权限维持 Electron 的默认
- * 放行语义，避免替换 handler 后把 Claude 的通知、剪贴板等能力一起关掉。
+ * Claude 自己（3p 部署）会拒绝媒体权限，这里只放行受管 Claude 页面上的麦克风，
+ * 避免默认 session 中的其他页面获得无关权限。
  */
-function allowMicrophone(target) {
+function allowMicrophone(target, isAllowedWebContents) {
   try {
-    // 麦克风必须显式放行（3p 部署下 Claude 自己会拒绝媒体权限）。其余权限一并放行，
-    // 保持 Electron 未设置 handler 时的默认语义，避免替换 handler 后把通知、剪贴板关掉。
-    target.setPermissionRequestHandler((_wc, _permission, callback) => callback(true));
-    target.setPermissionCheckHandler(() => true);
+    const allowed = typeof isAllowedWebContents === 'function' ? isAllowedWebContents : () => false;
+    const isMicrophonePermission = (permission, details) => {
+      if (permission === 'microphone') return true;
+      if (permission === 'media') {
+        const mediaTypes = details && Array.isArray(details.mediaTypes) ? details.mediaTypes : [];
+        return mediaTypes.length === 1 && (mediaTypes[0] === 'audio' || mediaTypes[0] === 'microphone');
+      }
+      return false;
+    };
+    target.setPermissionRequestHandler((wc, permission, callback, details) => {
+      callback(allowed(wc) && isMicrophonePermission(permission, details));
+    });
+    target.setPermissionCheckHandler((wc, permission, _origin, details) => {
+      return allowed(wc) && isMicrophonePermission(permission, details);
+    });
   } catch (e) {
     log('microphone permission handler failed: ' + (e && e.message));
   }
@@ -474,6 +528,7 @@ function install() {
   };
 
   const ARMED = new WeakSet();
+  const ARM_REGISTRATIONS = new WeakMap();
   const RELOADED = new WeakSet();
 
   try {
@@ -497,10 +552,33 @@ function install() {
     }
   };
 
+  const isTrustedPage = (wc) => {
+    try {
+      return !!wc && !wc.isDestroyed() && isDefaultSession(wc) && ARMED.has(wc) && hostOf(wc.getURL());
+    } catch (e) {
+      return false;
+    }
+  };
+
+  const clearArm = (wc, why) => {
+    const registration = ARM_REGISTRATIONS.get(wc);
+    ARM_REGISTRATIONS.delete(wc);
+    ARMED.delete(wc);
+    if (!registration || !wc || wc.isDestroyed()) return;
+    const dbg = wc.debugger;
+    for (const name of registration.bindingNames) {
+      dbg.sendCommand('Runtime.removeBinding', { name }).catch(() => {});
+    }
+    for (const identifier of registration.scriptIds) {
+      dbg.sendCommand('Page.removeScriptToEvaluateOnNewDocument', { identifier }).catch(() => {});
+    }
+    log('disarmed (' + why + ')');
+  };
+
   const verify = (wc, tag) => {
     setTimeout(() => {
       try {
-        if (wc.isDestroyed() || !wc.debugger.isAttached()) return;
+        if (!isTrustedPage(wc) || !wc.debugger.isAttached()) return;
         wc.debugger
           .sendCommand('Runtime.evaluate', {
             expression:
@@ -533,31 +611,40 @@ function install() {
 
   /** 页面请求一次转写：解析 payload、转写、把结果投回去。 */
   const handleDictationCall = (wc, raw) => {
+    if (!isTrustedPage(wc)) return;
+    const serialized = String(raw || '');
+    if (serialized.length > MAX_DICTATION_CALL_CHARS) {
+      log('dictation request too large, ignored');
+      return;
+    }
     let message = null;
     try {
-      message = JSON.parse(String(raw || ''));
+      message = JSON.parse(serialized);
     } catch (e) {}
     const id = message && typeof message.id === 'string' ? message.id : '';
     if (!id) return;
+    const deliverIfTrusted = (message) => {
+      if (isTrustedPage(wc)) deliver(wc, id, message);
+    };
     if (message.action === 'status') {
-      deliver(wc, id, { ok: true, available: !!readReceipt() });
+      deliverIfTrusted({ ok: true, available: !!readReceipt() });
       return;
     }
     transcribe(message)
       .then((text) => {
         log('dictation ok ' + id + ' chars=' + text.length);
-        deliver(wc, id, { ok: true, text });
+        deliverIfTrusted({ ok: true, text });
       })
       .catch((error) => {
         log('dictation failed ' + id + ': ' + ((error && error.message) || error));
-        deliver(wc, id, { ok: false, message: String((error && error.message) || error) });
+        deliverIfTrusted({ ok: false, message: String((error && error.message) || error) });
       });
   };
 
   /** 把答复投回页面的拓展运行时；页面按 id 匹配自己那一次调用。 */
   const deliverExtension = (wc, id, reply) => {
     try {
-      if (!wc || wc.isDestroyed() || !EXT_BINDING) return;
+      if (!isTrustedPage(wc) || !EXT_BINDING) return;
       const fn = 'globalThis[' + JSON.stringify(EXT_BINDING.deliver) + ']';
       // 和听写一样用 executeJavaScript 回投：在 bindingCalled 的回调里走 debugger 发命令，页面收不到。
       Promise.resolve(wc.executeJavaScript(fn + ' && ' + fn + '(' + JSON.stringify(id) + ',' + JSON.stringify(reply) + ')')).catch((error) =>
@@ -570,9 +657,15 @@ function install() {
 
   /** 页面里的拓展调后台：{ id, op, body } → 转给 Codex++，把答复投回去。 */
   const handleExtensionCall = (wc, raw) => {
+    if (!isTrustedPage(wc)) return;
+    const serialized = String(raw || '');
+    if (serialized.length > EXT_MAX_CALL_CHARS) {
+      log('extension request too large, ignored');
+      return;
+    }
     let message = null;
     try {
-      message = JSON.parse(String(raw || ''));
+      message = JSON.parse(serialized);
     } catch (e) {}
     const id = message && typeof message.id === 'string' && message.id.length <= 64 ? message.id : '';
     if (!id) return;
@@ -608,7 +701,7 @@ function install() {
       );
       for (const item of plan.packages) {
         chain = chain.then((ready) => {
-          if (!ready || wc.isDestroyed()) return false;
+          if (!ready || !isTrustedPage(wc)) return false;
           const source = renderPieces(item.pieces, item.root);
           if (source === null) return markFailed(item.key, '读不到拓展包里的文件').then(() => true);
           return Promise.resolve(wc.executeJavaScript(source)).then(
@@ -629,18 +722,44 @@ function install() {
     try {
       if (!wc || wc.isDestroyed() || ARMED.has(wc)) return;
       if (!isDefaultSession(wc) || !hostOf(wc.getURL())) return;
+      const registration = { bindingNames: new Set(), scriptIds: new Set() };
+      ARM_REGISTRATIONS.set(wc, registration);
       ARMED.add(wc);
       const dbg = wc.debugger;
       if (!dbg.isAttached()) dbg.attach('1.3');
+      const addBinding = (name, label) => {
+        dbg.sendCommand('Runtime.addBinding', { name }).then(() => {
+          const current = ARM_REGISTRATIONS.get(wc);
+          if (current !== registration || !ARMED.has(wc)) {
+            dbg.sendCommand('Runtime.removeBinding', { name }).catch(() => {});
+            return;
+          }
+          registration.bindingNames.add(name);
+        }).catch((e) => {
+          log(label + ' binding failed: ' + (e && e.message));
+        });
+      };
+      const addScript = (source) => dbg.sendCommand('Page.addScriptToEvaluateOnNewDocument', { source }).then((result) => {
+        const identifier = result && result.identifier;
+        const current = ARM_REGISTRATIONS.get(wc);
+        if (current !== registration || !ARMED.has(wc)) {
+          if (identifier) dbg.sendCommand('Page.removeScriptToEvaluateOnNewDocument', { identifier }).catch(() => {});
+          return false;
+        }
+        if (identifier) registration.scriptIds.add(identifier);
+        return true;
+      });
       // Runtime 域必须先打开，bindingCalled 事件才会派发。
       dbg.sendCommand('Runtime.enable').catch(() => {});
       // 语音输入关掉时连通道都不注册：页面里不会出现那个可调用的全局函数。
       if (DICTATION) {
-        dbg.sendCommand('Runtime.addBinding', { name: BINDING }).catch((e) => {
-          log('dictation binding failed: ' + (e && e.message));
-        });
+        addBinding(BINDING, 'dictation');
         dbg.on('message', (_event, method, params) => {
           if (method !== 'Runtime.bindingCalled' || !params || params.name !== BINDING) return;
+          if (!isTrustedPage(wc)) {
+            clearArm(wc, 'untrusted binding call');
+            return;
+          }
           try {
             handleDictationCall(wc, params.payload);
           } catch (e) {
@@ -656,9 +775,7 @@ function install() {
         dbg.sendCommand('Page.getFrameTree').then((tree) => {
           mainFrame = (tree && tree.frameTree && tree.frameTree.frame && tree.frameTree.frame.id) || null;
         }).catch(() => {});
-        dbg.sendCommand('Runtime.addBinding', { name: EXT_BINDING.name }).catch((e) => {
-          log('extension binding failed: ' + (e && e.message));
-        });
+        addBinding(EXT_BINDING.name, 'extension');
         dbg.on('message', (_event, method, params) => {
           if (!params) return;
           if (method === 'Runtime.executionContextCreated' && params.context) {
@@ -671,6 +788,10 @@ function install() {
           } else if (method === 'Page.frameNavigated' && params.frame && !params.frame.parentId) {
             mainFrame = params.frame.id;
           } else if (method === 'Runtime.bindingCalled' && params.name === EXT_BINDING.name) {
+            if (!isTrustedPage(wc)) {
+              clearArm(wc, 'untrusted binding call');
+              return;
+            }
             const context = contexts.get(params.executionContextId);
             if (!context || !context.main || !mainFrame || context.frame !== mainFrame) {
               log('extension call ignored: not the top page');
@@ -685,32 +806,30 @@ function install() {
         });
       }
       dbg.sendCommand('Page.enable').catch(() => {});
-      dbg
-        .sendCommand('Page.addScriptToEvaluateOnNewDocument', {
-          source: SHIM + '\n;\n' + (DICTATION || ''),
-        })
-        .then(() => {
-          log('armed (' + why + ')');
-          // 已经加载完的页面不会再走 addScriptToEvaluateOnNewDocument，这里补一次注入；
-          // 脚本自身有幂等守卫，重复注入没有副作用。
-          if (DICTATION) {
-            dbg.sendCommand('Runtime.evaluate', { expression: DICTATION }).catch(() => {});
-          }
-          // 拓展包同理：页面已经解析完就补跑一次（运行时和每个包都只会生效一次）。
-          if (!wc.isLoading()) injectPackages(wc, 'armed');
-          verify(wc, '(armed)');
-        })
+      addScript(SHIM + '\n;\n' + (DICTATION || '')).then((registered) => {
+        if (!registered || !isTrustedPage(wc)) return;
+        log('armed (' + why + ')');
+        // 已经加载完的页面不会再走 addScriptToEvaluateOnNewDocument，这里补一次注入；
+        // 脚本自身有幂等守卫，重复注入没有副作用。
+        if (DICTATION && isTrustedPage(wc)) {
+          dbg.sendCommand('Runtime.evaluate', { expression: DICTATION }).catch(() => {});
+        }
+        // 拓展包同理：页面已经解析完就补跑一次（运行时和每个包都只会生效一次）。
+        if (!wc.isLoading() && isTrustedPage(wc)) injectPackages(wc, 'armed');
+        verify(wc, '(armed)');
+      })
         .catch((e) => {
-          ARMED.delete(wc);
+          clearArm(wc, 'arm failed');
           log('arm failed: ' + (e && e.message));
         });
       // 页面扩展各自一段，和汉化 / 听写分开：哪段注册失败都不连累别的。已加载的页面同样补跑一次（有幂等守卫）。
       for (const source of EXTENSIONS) {
-        dbg.sendCommand('Page.addScriptToEvaluateOnNewDocument', { source })
-          .then(() => dbg.sendCommand('Runtime.evaluate', { expression: source }))
+        addScript(source)
+          .then((registered) => registered && isTrustedPage(wc) && dbg.sendCommand('Runtime.evaluate', { expression: source }))
           .catch((e) => log('page extension failed: ' + (e && e.message)));
       }
     } catch (e) {
+      clearArm(wc, 'arm error');
       log('arm error: ' + (e && e.message));
     }
   };
@@ -720,7 +839,13 @@ function install() {
       if (!wc || wc.isDestroyed() || !isDefaultSession(wc)) return;
       arm(wc, 'created');
       wc.on('did-start-navigation', (_e, url, _ip, main) => {
-        if (main && hostOf(url)) arm(wc, 'navigation');
+        if (!main) return;
+        if (hostOf(url)) arm(wc, 'navigation');
+        else clearArm(wc, 'navigation away');
+      });
+      wc.on('did-navigate', (_e, url) => {
+        if (hostOf(url)) arm(wc, 'navigated');
+        else clearArm(wc, 'navigated away');
       });
       wc.on('did-finish-load', () => {
         if (hostOf(wc.getURL())) verify(wc, '(load)');
@@ -741,7 +866,13 @@ function install() {
     globalThis.__claudeCnHookInstalled = true;
     log('hook installed (Claude ' + app.getVersion() + ', pid ' + process.pid + ')');
     app.whenReady()
-      .then(() => allowMicrophone(session.defaultSession))
+      .then(() => allowMicrophone(session.defaultSession, (wc) => {
+        try {
+          return isDefaultSession(wc) && hostOf(wc.getURL());
+        } catch (e) {
+          return false;
+        }
+      }))
       .catch((e) => log('microphone permission handler failed: ' + (e && e.message)));
     // 等主窗口出来再查，弹窗才能挂在窗口上而不是孤零零浮在桌面。
     app.whenReady()

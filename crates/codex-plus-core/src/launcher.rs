@@ -2685,6 +2685,8 @@ pub(crate) enum HelperListener {
 
 /// `/diagnostics/log` 单次上报正文上限（256 KiB），避免日志被异常大包撑爆。
 const MAX_DIAGNOSTIC_LOG_BODY_BYTES: usize = 256 * 1024;
+/// DreamSkin 图片通过 helper 返回给本地注入页，避免异常大的配置文件一次性撑爆 helper。
+const MAX_DREAM_SKIN_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 /// 读取单个 HTTP 请求（头 + 正文）的超时上限，防止慢速连接占满 helper。
 const HTTP_REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -2908,6 +2910,20 @@ async fn dispatch_helper_connection(
         let (status, content_type, body) = crate::extension_backend::route_http(method, raw_path, &request_headers, &request.body).await;
         let status_line = format!("{status} {}", if (200..300).contains(&status) { "OK" } else { "Error" });
         write_http_response(&mut stream, &status_line, &content_type, &body).await?;
+        stream.shutdown().await?;
+        return Ok(());
+    }
+    if path == "/dream-skin/image" && has_disallowed_origin_header(&request_headers) {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "status": "forbidden",
+            "message": "DreamSkin 图片接口不接受来自跨源网页的请求"
+        }))?;
+        let response = format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await?;
+        stream.write_all(&body).await?;
         stream.shutdown().await?;
         return Ok(());
     }
@@ -3364,15 +3380,24 @@ fn dream_skin_image_response() -> (String, Vec<u8>, String, &'static str) {
     let Some(content_type) = overlay_image_content_type(&image_path) else {
         return not_found();
     };
-    match std::fs::read(&image_path) {
-        Ok(bytes) => (
+    match read_dream_skin_image(&image_path) {
+        Some(bytes) => (
             "200 OK".to_string(),
             bytes,
             content_type.to_string(),
             "helper.dream_skin_image_ok",
         ),
-        Err(_) => not_found(),
+        None => not_found(),
     }
+}
+
+fn read_dream_skin_image(path: &Path) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let file = std::fs::File::open(path).ok()?;
+    file.take((MAX_DREAM_SKIN_IMAGE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() <= MAX_DREAM_SKIN_IMAGE_BYTES).then_some(bytes)
 }
 
 /// 系统鼠标的逻辑坐标（与 Electron 的 window.screenX/screenY 同一坐标系）。拓展经 `/system/cursor-position` 读，
@@ -13599,5 +13624,42 @@ mod injection_budget_tests {
             diag_huge.starts_with("HTTP/1.1 413 Payload Too Large"),
             "{diag_huge}"
         );
+    }
+
+    #[tokio::test]
+    async fn dream_skin_image_rejects_cross_origin_requests_before_reading_settings() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, remote) = listener.accept().await.unwrap();
+            let _ = super::handle_helper_connection(stream, Some(remote)).await;
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(
+                b"GET /dream-skin/image HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        server.await.unwrap();
+
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.starts_with("HTTP/1.1 403 Forbidden"), "{response}");
+        assert!(!response.contains("Access-Control-Allow-Origin"), "{response}");
+    }
+
+    #[test]
+    fn dream_skin_image_reader_rejects_files_over_the_response_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("oversized.png");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len((super::MAX_DREAM_SKIN_IMAGE_BYTES + 1) as u64)
+            .unwrap();
+
+        assert!(super::read_dream_skin_image(&path).is_none());
     }
 }

@@ -256,7 +256,7 @@ test("页面脚本调用的 binding 名与主进程注册的一致", () => {
     `page-dictation.js 必须调用 window.${binding}`,
   );
   assert.ok(
-    hook.includes(`{ name: BINDING }`),
+    hook.includes("addBinding(BINDING, 'dictation')"),
     "hook.js 必须用同一个名字 addBinding，否则 bindingCalled 不会派发",
   );
 });
@@ -334,13 +334,49 @@ test("音频上传字段按白名单收敛，不把页面内容塞进请求头",
 test("hook 可能早于 app ready 装载，不能在装载时同步读 session.defaultSession", () => {
   // ready 之前读 defaultSession 会抛错，整条 hook 失败，汉化和语音入口一起消失。
   assert.ok(
-    hook.includes(".then(() => allowMicrophone(session.defaultSession))"),
+    hook.includes(".then(() => allowMicrophone(session.defaultSession, (wc) =>"),
     "麦克风放行必须等 app.whenReady()",
   );
   assert.ok(
     !/^\s*allowMicrophone\(session\.defaultSession\);/m.test(hook),
     "不能在装载时同步调用 allowMicrophone(session.defaultSession)",
   );
+});
+
+test("Claude 权限处理器只放行受管页面的麦克风", () => {
+  assert.ok(hook.includes("permission === 'media'"), "必须按 Electron 的媒体权限类型判断");
+  assert.ok(hook.includes("mediaTypes[0] === 'audio'"), "媒体权限必须限定为音频");
+  assert.ok(hook.includes("callback(allowed(wc) && isMicrophonePermission(permission, details))"), "权限请求必须绑定到受管页面并拒绝其他权限");
+  assert.ok(hook.includes("return allowed(wc) && isMicrophonePermission(permission, details)"), "权限检查必须绑定到受管页面并拒绝其他权限");
+  assert.ok(hook.includes("isDefaultSession(wc) && hostOf(wc.getURL())"), "权限不能授予默认 session 中的任意页面");
+  assert.ok(!hook.includes("setPermissionRequestHandler((_wc, _permission, callback) => callback(true))"), "不能无条件允许所有权限请求");
+  assert.ok(!hook.includes("setPermissionCheckHandler(() => true)"), "不能无条件允许所有权限检查");
+});
+
+test("Claude 听写桥在解码和收响应前后都有大小上限", () => {
+  assert.ok(hook.includes("MAX_DICTATION_AUDIO_BASE64_CHARS"), "base64 输入必须在解码前限制");
+  assert.ok(hook.includes("encoded.length > MAX_DICTATION_AUDIO_BASE64_CHARS"), "base64 输入必须在解码前拒绝超限数据");
+  assert.ok(hook.includes("audio.length > MAX_DICTATION_AUDIO_BYTES"), "解码后的音频仍必须复核大小");
+  assert.ok(hook.includes("MAX_DICTATION_RESPONSE_BYTES"), "听写响应必须有大小上限");
+  assert.ok(hook.includes("response.destroy()"), "响应超限后必须停止读取");
+  assert.ok(hook.includes("serialized.length > MAX_DICTATION_CALL_CHARS"), "JSON 桥接消息必须在解析前限制");
+  assert.ok(page.includes("MAX_RECORD_BYTES") && page.includes("blob.size > MAX_RECORD_BYTES"), "页面侧必须避免把超大录音交给解码器");
+});
+
+test("Claude 扩展 binding 在 JSON 解析前和响应读取时都有大小上限", () => {
+  assert.ok(hook.includes("EXT_MAX_CALL_CHARS"), "扩展 binding 消息必须在 JSON.parse 前限长");
+  assert.ok(hook.includes("serialized.length > EXT_MAX_CALL_CHARS"), "扩展 binding 消息超过上限时必须丢弃");
+  assert.ok(hook.includes("response.destroy()") && hook.includes("后台返回的内容太大"), "扩展响应超限后必须停止读取");
+  assert.ok(!hook.includes("request.destroy(new Error('后台返回的内容太大'))"), "响应超限时不能只销毁已经结束的请求对象");
+});
+
+test("Claude binding 在导航离开受管页面后失效并清理持久注入", () => {
+  assert.ok(hook.includes("const isTrustedPage = (wc)"), "binding 回调必须重新检查当前页面是否受管");
+  assert.ok(hook.includes("if (!isTrustedPage(wc)) return;"), "听写和扩展调用必须拒绝外部页面");
+  assert.ok(hook.includes("Runtime.removeBinding"), "离开受管页面时必须移除 CDP binding");
+  assert.ok(hook.includes("Page.removeScriptToEvaluateOnNewDocument"), "离开受管页面时必须移除持久脚本");
+  assert.ok(hook.includes("else clearArm(wc, 'navigation away')"), "导航到外部 host 时必须撤销页面能力");
+  assert.ok(hook.includes("did-navigate"), "重定向到外部 host 时也必须再次检查导航结果");
 });
 
 test("Code 与 Cowork 两套发送键都要认得", () => {
