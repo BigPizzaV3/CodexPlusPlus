@@ -22,13 +22,20 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{
+    Message,
+    protocol::{Role as WebSocketRole, WebSocketConfig},
+};
 
 use super::devices::{self, Principal, Role};
 use super::service::{RemoteService, StreamSource};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+/// 认证前最多保留这么多条连接，避免未认证的慢连接耗尽任务资源。
+pub const MAX_CONNECTIONS: usize = 64;
+/// 远程控制 WebSocket 的单条入站消息上限。
+pub const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024;
 /// 上传图片 / 文件的大小上限（手机原图常见 3–10 MB，网页端会先把大图压缩）。
 pub const MAX_UPLOAD_BYTES: usize = 30 * 1024 * 1024;
 const PAGE: &str = include_str!("../../assets/remote-control/index.html");
@@ -76,7 +83,7 @@ pub async fn serve(listener: TcpListener, context: Arc<ServerContext>) {
 pub(crate) async fn serve_with_connections(listener: TcpListener, context: Arc<ServerContext>, connections: &mut JoinSet<()>) {
     loop {
         let Ok((stream, peer)) = (tokio::select! {
-            result = listener.accept() => result,
+            result = listener.accept(), if connections.len() < MAX_CONNECTIONS => result,
             _ = connections.join_next(), if !connections.is_empty() => continue,
         }) else { continue };
         let _ = stream.set_nodelay(true);
@@ -100,7 +107,7 @@ pub(crate) async fn serve_tls_with_connections(
 ) {
     loop {
         let Ok((stream, peer)) = (tokio::select! {
-            result = listener.accept() => result,
+            result = listener.accept(), if connections.len() < MAX_CONNECTIONS => result,
             _ = connections.join_next(), if !connections.is_empty() => continue,
         }) else { continue };
         let _ = stream.set_nodelay(true);
@@ -320,7 +327,7 @@ pub fn required_role(method: &str, segments: &[&str]) -> Role {
         // 浏览电脑上的文件夹：新建会话选目录用，和新建会话同一档。
         ("GET", ["fs", ..]) => Role::Message,
         // 桌面镜像能操作 Codex 的一切（设置、审批……），只给完全控制。
-        ("GET", ["mirror"] | ["threads", _, "files" | "file"]) => Role::Full,
+        ("GET" | "POST", ["mirror"] | ["threads", _, "files" | "file"] | ["jiajia", "memory"]) => Role::Full,
         ("GET", _) => Role::View,
         // 标记加加的消息已读：只读设备也能看加加。
         ("POST", ["jiajia", "read"]) => Role::View,
@@ -329,7 +336,7 @@ pub fn required_role(method: &str, segments: &[&str]) -> Role {
             ["threads", _, "settings"]
             | ["threads", _, "requests", _]
             | ["automations"]
-            | ["jiajia", "settings" | "memory" | "clear" | "avatar"],
+            | ["jiajia", "settings" | "clear" | "avatar"],
         ) => Role::Full,
         _ => Role::Message,
     }
@@ -398,6 +405,9 @@ async fn handle_connection<S: Connection>(mut stream: S, peer: SocketAddr, conte
         return write_json(&mut stream, 400, &json!({ "ok": false, "error": error.to_string() })).await;
     }
     let segments: Vec<&str> = request.path.trim_start_matches("/api/").split('/').filter(|s| !s.is_empty()).collect();
+    if let Some((status, error)) = authorization_failure(&principal, required_role(&request.method, &segments)) {
+        return write_json(&mut stream, status, &json!({ "ok": false, "error": error })).await;
+    }
     // 上传的图片原样回给网页显示（只认上传目录里的文件）。
     if request.method == "GET" && segments.as_slice() == ["uploads", "raw"] {
         return match super::uploads::resolve(request.query.get("path").map(String::as_str).unwrap_or_default()) {
@@ -480,6 +490,11 @@ impl std::fmt::Display for InitialMessageFailed {
 }
 
 pub(super) async fn dispatch_authorized(request: &HttpRequest, segments: &[&str], context: &ServerContext, principal: &Principal) -> (u16, Value) {
+    if let Some((status, error)) = authorization_failure(principal, required_role(&request.method, segments)) {
+        return (status, json!({ "ok": false, "error": error }));
+    }
+    let current_principal = refreshed_principal(principal);
+    let principal = &current_principal;
     // 多个操作共用同一路径时，再按正文限制写权限。HTTP 和 QUIC 都必须经过这里。
     if !action_allowed(principal.role(), &request.method, segments, &request.body) {
         return (403, json!({"ok":false,"error":"此操作需要完全控制权限"}));
@@ -740,6 +755,40 @@ pub(super) fn still_authorized(principal: &Principal, min_role: Role) -> bool {
     }
 }
 
+fn authorization_failure(principal: &Principal, min_role: Role) -> Option<(u16, &'static str)> {
+    if still_authorized(principal, min_role) {
+        return None;
+    }
+    let revoked = match principal {
+        Principal::Master => false,
+        Principal::Device { id, .. } => !devices::device_exists(id),
+    };
+    Some(if revoked {
+        (401, "这台设备已被移除，请重新扫码配对")
+    } else {
+        (403, "这台设备的权限已改变，无法执行此操作")
+    })
+}
+
+fn refreshed_principal(principal: &Principal) -> Principal {
+    match principal {
+        Principal::Master => Principal::Master,
+        Principal::Device { id, name, .. } => {
+            let role = [Role::Full, Role::Message, Role::View]
+                .into_iter()
+                .find(|role| devices::device_has_role(id, *role))
+                .unwrap_or(Role::View);
+            Principal::Device { id: id.clone(), name: name.clone(), role }
+        }
+    }
+}
+
+fn websocket_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(MAX_WS_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_WS_MESSAGE_BYTES))
+}
+
 /// 手写的 WebSocket 握手（请求头已经读过了，不能再交给 tungstenite 的 accept）。
 async fn upgrade_websocket<S: Connection>(mut stream: S, request: &HttpRequest) -> anyhow::Result<WebSocketStream<S>> {
     let key = request.header("sec-websocket-key").context("缺少 Sec-WebSocket-Key")?;
@@ -748,7 +797,7 @@ async fn upgrade_websocket<S: Connection>(mut stream: S, request: &HttpRequest) 
         websocket_accept(key)
     );
     stream.write_all(handshake.as_bytes()).await?;
-    Ok(WebSocketStream::from_raw_socket(stream, tokio_tungstenite::tungstenite::protocol::Role::Server, None).await)
+    Ok(WebSocketStream::from_raw_socket(stream, WebSocketRole::Server, Some(websocket_config())).await)
 }
 
 async fn stream_thread<S: Connection>(
@@ -779,6 +828,11 @@ where
     E: std::error::Error + Send + Sync + 'static,
 {
     let send = |value: Value| Message::Text(value.to_string().into());
+    if !still_authorized(&principal, Role::View) {
+        let _ = socket.send(send(json!({ "type": "revoked", "reason": "这台设备已被移除" }))).await;
+        let _ = socket.close().await;
+        return Ok(());
+    }
     // 新版宿主管理器、旧版桌面跟随与后台执行共用同一条增量协议。
     let source = match context.service.stream_source(&thread_id).await {
         Ok(source) => source,
@@ -907,6 +961,9 @@ where
 
 /// 加加的推送：连上先给完整状态，之后每次变化推摘要和新增 / 改动的聊天记录。
 async fn stream_jiajia<S: Connection>(stream: S, request: &HttpRequest, context: Arc<ServerContext>, principal: Principal) -> anyhow::Result<()> {
+    if !still_authorized(&principal, Role::View) {
+        return Ok(());
+    }
     let socket = upgrade_websocket(stream, request).await?;
     let (output, input) = socket.split();
     stream_jiajia_channel(output, input, context, principal, true).await
@@ -925,6 +982,11 @@ where
     I: futures_util::Stream<Item = Result<Message, E>> + Unpin,
 {
     let send = |value: Value| Message::Text(value.to_string().into());
+    if !still_authorized(&principal, Role::View) {
+        let _ = output.send(send(json!({ "type": "revoked", "reason": "这台设备已被移除" }))).await;
+        let _ = output.close().await;
+        return Ok(());
+    }
     let jiajia = context.service.jiajia();
     let mut updates = jiajia.subscribe();
     let state = jiajia.state();

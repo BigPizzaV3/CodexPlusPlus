@@ -27,6 +27,8 @@ use tokio::time::Instant;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{Bytes, Message};
 
+use super::server::MAX_WS_MESSAGE_BYTES;
+
 const MAX_TEXT_CHARS: usize = 20_000;
 const MAX_KEY_FIELD_CHARS: usize = 32;
 const MAX_FRAME_SIDE: u32 = 2560;
@@ -341,6 +343,10 @@ where
     I: futures_util::Stream<Item = Result<Message, E>> + Unpin,
     F: Fn() -> bool,
 {
+    if !still_authorized() {
+        let _ = sink.close().await;
+        return Ok(());
+    }
     let send = |value: Value| Message::Text(value.to_string().into());
     let target = match crate::cdp::list_targets(debug_port).await.and_then(|targets| crate::cdp::pick_injectable_codex_page_target(&targets)) {
         Ok(target) => target,
@@ -418,9 +424,13 @@ where
                     restart = acks && quality.observe(ACK_TIMEOUT, Instant::now());
                 }
                 incoming = stream.next() => {
-                    let text = match incoming {
-                        Some(Ok(Message::Text(text))) => text,
+                    let message = match incoming {
                         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break None,
+                        Some(Ok(message)) if message.len() <= MAX_WS_MESSAGE_BYTES => message,
+                        Some(Ok(_)) => break Some("客户端消息过大"),
+                    };
+                    let text = match message {
+                        Message::Text(text) => text,
                         _ => continue,
                     };
                     let Ok(message) = serde_json::from_str::<Value>(&text) else { continue };

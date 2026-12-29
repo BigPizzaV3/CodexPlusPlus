@@ -261,6 +261,9 @@ fn routes_require_roles_by_capability() {
     assert_eq!(required_role("POST", &["threads", "x", "open"]), Role::Message);
     assert_eq!(required_role("POST", &["threads", "x", "requests", "3"]), Role::Full, "审批");
     assert_eq!(required_role("POST", &["threads", "x", "settings"]), Role::Full, "改权限模式");
+    assert_eq!(required_role("GET", &["jiajia", "memory"]), Role::Full, "记忆含有用户私密信息");
+    assert_eq!(required_role("POST", &["jiajia", "memory"]), Role::Full, "修改记忆");
+    assert_eq!(required_role("POST", &["mirror"]), Role::Full, "镜像输入");
     assert!(Role::View < Role::Message && Role::Message < Role::Full);
 }
 
@@ -1242,6 +1245,7 @@ fn mirror_requires_full_control() {
     use codex_plus_core::remote_control::devices::Role;
     use codex_plus_core::remote_control::server::required_role;
     assert_eq!(required_role("GET", &["mirror"]), Role::Full);
+    assert_eq!(required_role("POST", &["mirror"]), Role::Full);
     let page = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/remote-control/index.html")).unwrap();
     assert!(page.contains(r#"$("mirrorOpen").hidden = !can("full");"#));
     assert!(page.contains(r#"if (next === "mirror" && !can("full")) return toast("#));
