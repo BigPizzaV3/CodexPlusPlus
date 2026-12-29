@@ -15,11 +15,13 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
+use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -147,6 +149,14 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(180);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_SOURCE_LEN: usize = 512;
 const MAX_REPORT_BYTES: usize = 4 * 1024 * 1024;
+/// npm 包 tarball 的压缩文件上限；超过后不再让系统 tar 读取。
+const MAX_NPM_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
+/// npm 包最多包含的 TAR 条目数，防止大量空目录或元数据条目消耗资源。
+const MAX_NPM_TAR_ENTRIES: usize = 20_000;
+/// 单个 TAR 条目的内容上限。
+const MAX_NPM_TAR_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+/// TAR 解包后所有条目内容的总上限。
+const MAX_NPM_TAR_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 /// dsh 自己的纯工具包（dsh 仓库 `packages/util` 下与 typert 协议包）：发布在 npm 上、只把 cordis 列为 peer，
 /// 不碰 dsh 的 agent 循环与会话。插件把它们写成 peer（指望 dsh 宿主带着）时，导入时照样从 npm 装真包。
 pub const DSH_UTILITY_PACKAGES: &[&str] = &[
@@ -1372,6 +1382,14 @@ fn npm_command(toolchain: &Toolchain, directory: &Path) -> anyhow::Result<Comman
 
 /// `npm pack` 只下载 tarball，不执行任何脚本；随后用 tar 解包。`registry` 是自定义 npm registry。
 fn fetch_npm(spec: &str, registry: Option<&str>, toolchain: &Toolchain, staging: &Path) -> anyhow::Result<PathBuf> {
+    let result = fetch_npm_inner(spec, registry, toolchain, staging);
+    if result.is_err() {
+        let _ = remove_dir_quietly(staging);
+    }
+    result
+}
+
+fn fetch_npm_inner(spec: &str, registry: Option<&str>, toolchain: &Toolchain, staging: &Path) -> anyhow::Result<PathBuf> {
     let download = staging.join("download");
     std::fs::create_dir_all(&download)?;
     let mut command = npm_command(toolchain, &download)?;
@@ -1404,6 +1422,7 @@ fn fetch_npm(spec: &str, registry: Option<&str>, toolchain: &Toolchain, staging:
     if !tarball.is_file() {
         bail!("npm pack 没有生成 {}", tarball.display());
     }
+    validate_npm_tarball(&tarball)?;
     let extract = staging.join("extract");
     std::fs::create_dir_all(&extract)?;
     let mut tar = Command::new(if cfg!(windows) { "tar.exe" } else { "tar" });
@@ -1420,6 +1439,116 @@ fn fetch_npm(spec: &str, registry: Option<&str>, toolchain: &Toolchain, staging:
     }
     reject_links_outside(&package)?;
     Ok(package)
+}
+
+fn validate_npm_tarball(tarball: &Path) -> anyhow::Result<()> {
+    let size = std::fs::metadata(tarball)
+        .with_context(|| format!("无法读取 npm tarball 大小：{}", tarball.display()))?
+        .len();
+    if size > MAX_NPM_DOWNLOAD_BYTES {
+        bail!(
+            "npm tarball 太大：{} 字节，超过 {} 字节上限",
+            size,
+            MAX_NPM_DOWNLOAD_BYTES
+        );
+    }
+    let file = std::fs::File::open(tarball)
+        .with_context(|| format!("无法读取 npm tarball：{}", tarball.display()))?;
+    let mut decoder = GzDecoder::new(file);
+    validate_tar_entries(
+        &mut decoder,
+        MAX_NPM_TAR_ENTRIES,
+        MAX_NPM_TAR_ENTRY_BYTES,
+        MAX_NPM_TAR_TOTAL_BYTES,
+    )
+}
+
+fn validate_tar_entries(
+    reader: &mut impl Read,
+    max_entries: usize,
+    max_entry_bytes: u64,
+    max_total_bytes: u64,
+) -> anyhow::Result<()> {
+    let mut entries = 0usize;
+    let mut total_bytes = 0u64;
+    let mut header = [0u8; 512];
+    loop {
+        reader
+            .read_exact(&mut header)
+            .context("npm tarball 的 TAR 头部不完整")?;
+        if header.iter().all(|byte| *byte == 0) {
+            return Ok(());
+        }
+        entries = entries
+            .checked_add(1)
+            .context("npm tarball 的 TAR 条目数溢出")?;
+        if entries > max_entries {
+            bail!("npm tarball 的 TAR 条目数超过 {}", max_entries);
+        }
+
+        let size = parse_tar_size(&header[124..136])?;
+        let typeflag = header[156];
+        let is_file = matches!(typeflag, 0 | b'0' | b'7');
+        if is_file && size > max_entry_bytes {
+            bail!(
+                "npm tarball 的单个文件超过 {} 字节上限：{} 字节",
+                max_entry_bytes,
+                size
+            );
+        }
+        total_bytes = total_bytes
+            .checked_add(size)
+            .context("npm tarball 的解包总大小溢出")?;
+        if total_bytes > max_total_bytes {
+            bail!(
+                "npm tarball 的总解包大小超过 {} 字节上限",
+                max_total_bytes
+            );
+        }
+
+        let padded_size = size
+            .checked_add(511)
+            .and_then(|value| value.checked_div(512))
+            .and_then(|blocks| blocks.checked_mul(512))
+            .context("npm tarball 的 TAR 条目大小溢出")?;
+        let copied = io::copy(&mut reader.take(padded_size), &mut io::sink())
+            .context("读取 npm tarball 的 TAR 条目失败")?;
+        if copied != padded_size {
+            bail!("npm tarball 的 TAR 条目内容不完整");
+        }
+    }
+}
+
+fn parse_tar_size(field: &[u8]) -> anyhow::Result<u64> {
+    if field.first().is_some_and(|byte| byte & 0x80 != 0) {
+        let mut value = 0u64;
+        for (index, byte) in field.iter().enumerate() {
+            let byte = if index == 0 { *byte & 0x7f } else { *byte };
+            value = value
+                .checked_shl(8)
+                .and_then(|value| value.checked_add(byte as u64))
+                .context("npm tarball 的 TAR 大小字段溢出")?;
+        }
+        return Ok(value);
+    }
+
+    let mut value = 0u64;
+    let mut seen_digit = false;
+    for byte in field.iter().copied() {
+        match byte {
+            b'0'..=b'7' => {
+                seen_digit = true;
+                value = value
+                    .checked_mul(8)
+                    .and_then(|value| value.checked_add((byte - b'0') as u64))
+                    .context("npm tarball 的 TAR 大小字段溢出")?;
+            }
+            b' ' | 0 if !seen_digit => {}
+            0 | b' ' => break,
+            _ => bail!("npm tarball 的 TAR 大小字段无效"),
+        }
+    }
+    Ok(value)
 }
 
 fn fetch_git(
@@ -2597,5 +2726,100 @@ mod tests {
         assert!(truncated);
         assert!(empty.is_empty());
         assert_eq!(drained.position(), 10);
+    }
+
+    fn tar_entry(name: &str, typeflag: u8, contents: &[u8]) -> Vec<u8> {
+        let mut header = [0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        let size = format!("{:011o}\0", contents.len());
+        header[124..136].copy_from_slice(size.as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].fill(b' ');
+        header[156] = typeflag;
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let checksum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
+        let checksum = format!("{:06o}\0 ", checksum);
+        header[148..156].copy_from_slice(checksum.as_bytes());
+
+        let mut entry = header.to_vec();
+        entry.extend_from_slice(contents);
+        entry.resize((entry.len() + 511) / 512 * 512, 0);
+        entry
+    }
+
+    fn gzip_tar(entries: &[(&str, u8, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+
+        let mut tar = Vec::new();
+        for (name, typeflag, contents) in entries {
+            tar.extend(tar_entry(name, *typeflag, contents));
+        }
+        tar.extend_from_slice(&[0u8; 1024]);
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&tar).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn npm_tar_limits_reject_entry_count_single_file_and_total_size() {
+        let archive = gzip_tar(&[("package/a", b'0', b"12345")]);
+        let mut decoder = GzDecoder::new(archive.as_slice());
+        let error = validate_tar_entries(&mut decoder, 10, 4, 100).unwrap_err();
+        assert!(error.to_string().contains("单个文件"), "{error:#}");
+
+        let archive = gzip_tar(&[("package/a", b'0', b"123"), ("package/b", b'0', b"456")]);
+        let mut decoder = GzDecoder::new(archive.as_slice());
+        let error = validate_tar_entries(&mut decoder, 10, 100, 5).unwrap_err();
+        assert!(error.to_string().contains("总解包大小"), "{error:#}");
+
+        let archive = gzip_tar(&[("package/a", b'5', b""), ("package/b", b'5', b""), ("package/c", b'5', b"")]);
+        let mut decoder = GzDecoder::new(archive.as_slice());
+        let error = validate_tar_entries(&mut decoder, 2, 100, 100).unwrap_err();
+        assert!(error.to_string().contains("条目数"), "{error:#}");
+    }
+
+    #[test]
+    fn npm_tar_download_limit_is_checked_before_extraction() {
+        let temp = tempfile::tempdir().unwrap();
+        let tarball = temp.path().join("package.tgz");
+        let file = std::fs::File::create(&tarball).unwrap();
+        file.set_len(MAX_NPM_DOWNLOAD_BYTES + 1).unwrap();
+        let error = validate_npm_tarball(&tarball).unwrap_err();
+        assert!(error.to_string().contains("tarball 太大"), "{error:#}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn npm_fetch_limit_failure_removes_staging() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let Some(node) = locate_node() else { return };
+        let temp = tempfile::tempdir().unwrap();
+        let fake_npm = temp.path().join("npm");
+        std::fs::write(
+            &fake_npm,
+            format!(
+                "#!{}\nconst fs = require('fs');\nconst args = process.argv.slice(2);\nconst destination = args[args.indexOf('--pack-destination') + 1];\nfs.mkdirSync(destination, {{ recursive: true }});\nconst path = destination + '/demo.tgz';\nconst fd = fs.openSync(path, 'w');\nfs.ftruncateSync(fd, {});\nfs.closeSync(fd);\nprocess.stdout.write(JSON.stringify([{{ filename: 'demo.tgz' }}]));\n",
+                node.display(),
+                MAX_NPM_DOWNLOAD_BYTES + 1,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let staging = temp.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let toolchain = Toolchain {
+            node: Some(node),
+            npm: Some(fake_npm),
+            git: None,
+        };
+        let error = fetch_npm("demo", None, &toolchain, &staging).unwrap_err();
+        assert!(error.to_string().contains("tarball 太大"), "{error:#}");
+        assert!(!staging.exists(), "失败后必须清理 staging：{}", staging.display());
     }
 }
