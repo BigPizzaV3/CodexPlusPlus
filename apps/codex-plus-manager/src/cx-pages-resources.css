@@ -969,6 +969,9 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
 
 :root .shell .mg-session-page > .session-maintenance > .session-maintenance-content {
   max-height: none;
+  /* 内容随会话页展开，不再保留旧版独立滚动区。 */
+  overflow: visible;
+  overscroll-behavior: auto;
   padding: 0;
   border-top: 1px solid hsl(var(--cx-row-divider));
 }
