@@ -20,6 +20,8 @@ pub const DEFAULT_RELEASES_API_URL: &str =
 const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
 const UPDATE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+/// 安装包下载总大小上限，避免异常响应耗尽内存。
+const UPDATE_MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 
 /// 更新通道（#3461）：默认稳定通道；切到 `Beta` 时同时检测预发布（Pre-release）版本。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -983,6 +985,7 @@ where
     // 用流式读取替代 response.bytes()，让 UI 能拿到真实下载字节数；
     // 仍先把完整安装包收集到内存，写盘行为与旧实现保持一致。
     let total_bytes = response.content_length();
+    ensure_update_content_length(total_bytes)?;
     on_progress(UpdateProgress {
         stage: UpdateStage::Downloading,
         downloaded_bytes: 0,
@@ -1005,7 +1008,11 @@ where
                     break;
                 }
             };
-            downloaded_bytes += chunk.len() as u64;
+            let next_downloaded_bytes = downloaded_bytes
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| anyhow::anyhow!("下载安装包大小溢出"))?;
+            ensure_update_download_size(next_downloaded_bytes, "安装包下载总大小")?;
+            downloaded_bytes = next_downloaded_bytes;
             bytes.extend_from_slice(&chunk);
             let percent = total_bytes
                 .filter(|total| *total > 0)
@@ -1050,6 +1057,7 @@ where
                 "读取安装包失败：{error}（已断点续传 {resumes} 次仍未完成，请检查网络或代理后重试）"
             ));
         };
+        ensure_update_content_length(next.content_length())?;
         if restarted {
             // 服务器不支持续传、整包重新发：丢掉已下载的部分。
             bytes.clear();
@@ -1153,6 +1161,20 @@ where
         }),
     );
     Ok((installer_path, downloaded_bytes, total_bytes))
+}
+
+fn ensure_update_content_length(content_length: Option<u64>) -> anyhow::Result<()> {
+    if let Some(size) = content_length {
+        ensure_update_download_size(size, "安装包 Content-Length")?;
+    }
+    Ok(())
+}
+
+fn ensure_update_download_size(size: u64, label: &str) -> anyhow::Result<()> {
+    if size > UPDATE_MAX_DOWNLOAD_BYTES {
+        anyhow::bail!("{label}超过 {} 字节限制", UPDATE_MAX_DOWNLOAD_BYTES);
+    }
+    Ok(())
 }
 
 /// 安装包下载半途断开时最多断点续传几次。
@@ -1860,6 +1882,16 @@ mod tests {
             .iter()
             .any(|progress| progress.stage == UpdateStage::Downloading && progress.downloaded_bytes > 0));
         assert_eq!(observed.last().map(|progress| progress.stage), Some(UpdateStage::Writing));
+    }
+
+    #[test]
+    fn installer_download_size_limits_cover_content_length_and_stream_total() {
+        assert!(ensure_update_content_length(Some(UPDATE_MAX_DOWNLOAD_BYTES)).is_ok());
+        assert!(ensure_update_content_length(Some(UPDATE_MAX_DOWNLOAD_BYTES + 1)).is_err());
+        assert!(ensure_update_download_size(UPDATE_MAX_DOWNLOAD_BYTES, "下载总大小").is_ok());
+        assert!(
+            ensure_update_download_size(UPDATE_MAX_DOWNLOAD_BYTES + 1, "下载总大小").is_err()
+        );
     }
 
     /// #3567：下载半途断开时按 Range 从断点续传，拼出完整安装包。

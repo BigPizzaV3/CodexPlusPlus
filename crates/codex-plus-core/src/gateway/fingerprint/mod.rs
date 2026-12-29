@@ -10,11 +10,13 @@
 mod engine;
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -49,6 +51,14 @@ const CACHE_DIR_NAME: &str = "fingerprint-cache";
 
 const BUNDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const PART_TIMEOUT: Duration = Duration::from_secs(120);
+/// 参考库单次刷新允许下载的累计字节数。
+const FINGERPRINT_MAX_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
+/// 参考库单个响应允许声明的最大 `Content-Length`。
+const FINGERPRINT_MAX_CONTENT_LENGTH_BYTES: u64 = 64 * 1024 * 1024;
+/// shared detector 的 zstd 压缩输入上限。
+const FINGERPRINT_MAX_COMPRESSED_BYTES: usize = 32 * 1024 * 1024;
+/// shared detector 的 zstd 解压输出上限。
+const FINGERPRINT_MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 /// 换 token / OpenCode 协议准备上限。
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(30);
 /// 单轮采样上限：需输出约 300 个整数，给推理模型留出思考时间。
@@ -286,9 +296,18 @@ async fn download_from_source(
     base: &str,
     dir: &Path,
 ) -> anyhow::Result<FingerprintBankStatus> {
-    let bundle_bytes = fetch_bytes(client, &format!("{base}{BUNDLE_FILE}"), BUNDLE_TIMEOUT)
+    let mut downloaded_bytes = 0usize;
+    let bundle_bytes = fetch_bytes(
+        client,
+        &format!("{base}{BUNDLE_FILE}"),
+        BUNDLE_TIMEOUT,
+        FINGERPRINT_MAX_DOWNLOAD_BYTES,
+    )
         .await
         .context("拉取 bundle.json 失败")?;
+    downloaded_bytes = downloaded_bytes
+        .checked_add(bundle_bytes.len())
+        .context("参考库下载大小溢出")?;
     let bundle: Value =
         serde_json::from_slice(&bundle_bytes).context("解析 bundle.json 失败")?;
 
@@ -358,14 +377,35 @@ async fn download_from_source(
             .as_str()
             .filter(|name| !name.is_empty() && !name.contains("..") && !name.contains('/'))
             .context("bundle.json 中包含非法分片名")?;
-        let chunk = fetch_bytes(client, &format!("{base}chunks/{name}"), PART_TIMEOUT)
+        let remaining_download_bytes = FINGERPRINT_MAX_DOWNLOAD_BYTES
+            .checked_sub(downloaded_bytes)
+            .context("参考库下载超过大小限制")?;
+        let remaining_compressed_bytes = FINGERPRINT_MAX_COMPRESSED_BYTES
+            .checked_sub(compressed.len())
+            .context("参考库压缩输入超过大小限制")?;
+        let fetch_limit = remaining_download_bytes.min(remaining_compressed_bytes);
+        if fetch_limit == 0 {
+            bail!("参考库下载内容超过大小限制");
+        }
+        let chunk = fetch_bytes(
+            client,
+            &format!("{base}chunks/{name}"),
+            PART_TIMEOUT,
+            fetch_limit,
+        )
             .await
             .with_context(|| format!("下载分片 {name} 失败"))?;
+        downloaded_bytes = downloaded_bytes
+            .checked_add(chunk.len())
+            .context("参考库下载大小溢出")?;
+        if compressed.len().saturating_add(chunk.len()) > FINGERPRINT_MAX_COMPRESSED_BYTES {
+            bail!("参考库 zstd 压缩输入超过大小限制");
+        }
         compressed.extend_from_slice(&chunk);
     }
 
-    let detector_bytes = zstd::stream::decode_all(compressed.as_slice())
-        .context("解压 shared_detector.bin 失败")?;
+    let detector_bytes =
+        decode_zstd_limited(&compressed).context("解压 shared_detector.bin 失败")?;
     let actual_sha256 = sha256_hex(&detector_bytes);
     if !expected_sha256.is_empty() && actual_sha256 != expected_sha256 {
         bail!("参考库校验失败（SHA-256 不匹配）");
@@ -419,6 +459,7 @@ async fn fetch_bytes(
     client: &reqwest::Client,
     url: &str,
     timeout: Duration,
+    max_bytes: usize,
 ) -> anyhow::Result<Vec<u8>> {
     let response = client
         .get(url)
@@ -430,8 +471,66 @@ async fn fetch_bytes(
     if !status.is_success() {
         bail!("HTTP {}", status.as_u16());
     }
-    let bytes = response.bytes().await.context("读取响应体失败")?;
-    Ok(bytes.to_vec())
+    let content_length_limit = max_bytes.min(FINGERPRINT_MAX_CONTENT_LENGTH_BYTES as usize);
+    if response
+        .content_length()
+        .is_some_and(|size| size > content_length_limit as u64)
+    {
+        bail!("参考库响应 Content-Length 超过大小限制");
+    }
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("读取响应体失败")?;
+        if bytes.len().saturating_add(chunk.len()) > content_length_limit {
+            bail!("参考库下载内容超过大小限制");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+fn decode_zstd_limited(compressed: &[u8]) -> anyhow::Result<Vec<u8>> {
+    decode_zstd_with_limits(
+        compressed,
+        FINGERPRINT_MAX_COMPRESSED_BYTES,
+        FINGERPRINT_MAX_DECOMPRESSED_BYTES,
+    )
+}
+
+fn decode_zstd_with_limits(
+    compressed: &[u8],
+    max_compressed_bytes: usize,
+    max_decompressed_bytes: usize,
+) -> anyhow::Result<Vec<u8>> {
+    if compressed.len() > max_compressed_bytes {
+        bail!("参考库 zstd 压缩输入超过大小限制");
+    }
+    let decoder = zstd::stream::read::Decoder::new(compressed)
+        .context("创建 zstd 解压器失败")?;
+    let mut output = Vec::new();
+    decoder
+        .take((max_decompressed_bytes as u64).saturating_add(1))
+        .read_to_end(&mut output)
+        .context("读取 zstd 解压输出失败")?;
+    if output.len() > max_decompressed_bytes {
+        bail!("参考库 zstd 解压输出超过大小限制");
+    }
+    Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zstd_limits_reject_oversized_input_and_output() {
+        let compressed = zstd::stream::encode_all(std::io::Cursor::new(vec![7_u8; 64]), 1)
+            .unwrap();
+        assert!(decode_zstd_with_limits(&compressed, usize::MAX, 32).is_err());
+
+        assert!(decode_zstd_with_limits(&[0_u8; 33], 32, 1024).is_err());
+    }
 }
 
 fn write_atomic(target: &Path, bytes: &[u8]) -> anyhow::Result<()> {
