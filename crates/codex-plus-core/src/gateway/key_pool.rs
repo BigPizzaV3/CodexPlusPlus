@@ -209,6 +209,10 @@ pub fn classify_failure(
         403 if quota_hint => FailureClass::QuotaExhausted {
             reset_after: reset_after_from_body(&text).map(|wait| wait.min(QUOTA_MAX_COOLDOWN)),
         },
+        // 工具重名只有会拆开 namespace 的上游才拒收，换一家通常能用（#4025）。
+        400 if crate::responses_namespaces::is_conflict_rejection(status, body) => {
+            FailureClass::Failover
+        }
         400 | 410 | 413 | 422 => FailureClass::ClientError,
         409 if text.contains("encrypted_agent_recovery_owner_conflict")
             || text.contains("encrypted agent items have conflicting compatible owners") =>

@@ -7173,12 +7173,12 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
         let converted = converter.push_bytes(prefix);
         request_log.entry.usage = converter.request_usage();
         if converter.has_failed() {
-            request_log.record_stream(Some("上游返回了流式错误事件"), None, None);
+            request_log.record_stream(Some(converter.failure_reason()), None, None);
         }
         send_downstream_chunk(stream, &converted, request_log).await?;
         if converter.has_failed() {
             return Ok((
-                Some("上游返回了流式错误事件".to_string()),
+                Some(converter.failure_reason().to_string()),
                 None,
                 first_output_at_ms,
             ));
@@ -7199,12 +7199,12 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
                     let converted = converter.push_bytes(&bytes);
                     request_log.entry.usage = converter.request_usage();
                     if converter.has_failed() {
-                        request_log.record_stream(Some("上游返回了流式错误事件"), None, None);
+                        request_log.record_stream(Some(converter.failure_reason()), None, None);
                     }
                     send_downstream_chunk(stream, &converted, request_log).await?;
                     if converter.has_failed() {
                         return Ok((
-                            Some("上游返回了流式错误事件".to_string()),
+                            Some(converter.failure_reason().to_string()),
                             None,
                             first_output_at_ms,
                         ));
@@ -7237,7 +7237,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
     let last = converter.flush_eof();
     request_log.entry.usage = converter.request_usage();
     if converter.has_failed() {
-        let reason = "上游返回了流式错误事件";
+        let reason = converter.failure_reason();
         request_log.record_stream(Some(reason), None, None);
         send_downstream_chunk(stream, &last, request_log).await?;
         return Ok((Some(reason.to_string()), None, first_output_at_ms));
@@ -7262,7 +7262,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
     let tail = converter.finish();
     request_log.entry.usage = converter.request_usage();
     if converter.has_failed() {
-        let reason = "上游返回了流式错误事件";
+        let reason = converter.failure_reason();
         request_log.record_stream(Some(reason), None, None);
         send_downstream_chunk(stream, &tail, request_log).await?;
         return Ok((Some(reason.to_string()), None, first_output_at_ms));
@@ -12273,6 +12273,100 @@ mod tests {
             }
         }
         assert_eq!(server.received_requests().await.unwrap().len(), 4);
+        crate::paths::set_settings_path_for_tests(previous);
+    }
+
+    /// #4025：上游把 namespace 拆成顶层函数后撞名 400，换成唯一名字重发，返回时还原分组；
+    /// 之后的请求直接展开，不再先挨一次 400。上游不认 custom exec 时一并转换。
+    #[tokio::test]
+    async fn helper_flattens_namespaces_after_upstream_reports_tool_conflict() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let _settings_guard = crate::paths::settings_path_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let previous = crate::paths::set_settings_path_for_tests(None);
+        for rejects_exec in [false, true] {
+            let path = temp.path().join(format!("settings-{rejects_exec}.json"));
+            let server = MockServer::start().await;
+            // wiremock 会复用端口，按供应商 ID 区分才不会用上前一轮的拒收记忆。
+            let relay_id = format!("namespace-conflict-{rejects_exec}");
+            let settings = BackendSettings {
+                active_relay_id: relay_id.clone(),
+                relay_profiles: vec![crate::settings::RelayProfile {
+                    id: relay_id,
+                    base_url: format!("{}/v1", server.uri()),
+                    protocol: crate::settings::RelayProtocol::Responses,
+                    relay_mode: crate::settings::RelayMode::PureApi,
+                    api_key: "fixture-only".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            crate::settings::SettingsStore::new(path.clone()).save(&settings).unwrap();
+            crate::paths::set_settings_path_for_tests(Some(path));
+            Mock::given(method("POST"))
+                .respond_with(move |incoming: &wiremock::Request| {
+                    let body: serde_json::Value = incoming.body_json().unwrap();
+                    let tools = body["tools"].as_array().unwrap();
+                    if tools.iter().any(|tool| tool["type"] == "namespace") {
+                        return ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                            "error":{"type":"invalid_request_error","code":"tool_namespace_conflict",
+                                     "message":"The tool 'js' is declared in both 'mcp__artifact_session' and 'mcp__cua_repl'."}
+                        }));
+                    }
+                    if rejects_exec && tools.iter().any(|tool| tool["type"] == "custom") {
+                        return ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                            "error":{"type":"invalid_request_error",
+                                     "message":crate::responses_exec::EXEC_REJECTION_MESSAGE}
+                        }));
+                    }
+                    let response = serde_json::json!({
+                        "object":"response", "status":"completed", "output":[{
+                            "type":"function_call", "id":"fc_js", "call_id":"call_js",
+                            "name":"mcp__cua_repl__js", "arguments":"{}", "status":"completed"
+                        }]
+                    });
+                    if body["stream"] == true {
+                        let event = serde_json::json!({"type":"response.completed","response":response});
+                        ResponseTemplate::new(200)
+                            .insert_header("content-type", "text/event-stream")
+                            .set_body_string(format!("event: response.completed\ndata: {event}\n\ndata: [DONE]\n\n"))
+                    } else {
+                        ResponseTemplate::new(200).set_body_json(response)
+                    }
+                })
+                .mount(&server)
+                .await;
+            for is_stream in [false, true] {
+                let body = serde_json::json!({
+                    "model":"fixture", "stream":is_stream, "store":false, "input":"go",
+                    "tools":[
+                        {"type":"custom","name":"exec","format":{"type":"text"}},
+                        {"type":"namespace","name":"mcp__artifact_session","tools":[{"type":"function","name":"js"}]},
+                        {"type":"namespace","name":"mcp__cua_repl","tools":[{"type":"function","name":"js"}]}
+                    ]
+                })
+                .to_string();
+                let request = format!(
+                    "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let bytes = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    send_raw_helper_request(request.as_bytes()),
+                )
+                .await
+                .unwrap();
+                let text = String::from_utf8(bytes).unwrap();
+                assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+                assert!(text.contains("\"namespace\":\"mcp__cua_repl\""), "{text}");
+                assert!(text.contains("\"name\":\"js\""), "{text}");
+                assert!(!text.contains("mcp__cua_repl__js"), "{text}");
+            }
+            // 第一次请求：重名 400 →（可能再加一次 exec 400）→ 成功；第二次直接成功。
+            let expected = if rejects_exec { 4 } else { 3 };
+            assert_eq!(server.received_requests().await.unwrap().len(), expected);
+        }
         crate::paths::set_settings_path_for_tests(previous);
     }
 

@@ -75,7 +75,7 @@ pub(super) async fn forward_web_search_protocol_proxy_stream(
         stream.log.entry.usage = Some(usage);
     }
     let failure = match result {
-        Ok(reason) => reason.or_else(|| converter.has_failed().then(|| "上游返回了流式错误事件".to_string())),
+        Ok(reason) => reason.or_else(|| converter.has_failed().then(|| converter.failure_reason().to_string())),
         Err(error) => {
             let reason = error.to_string();
             if error.is::<std::io::Error>() {

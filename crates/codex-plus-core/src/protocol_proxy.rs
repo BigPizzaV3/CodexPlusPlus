@@ -22,6 +22,7 @@ mod responses_tool_retry;
 pub(crate) mod response_encoding;
 pub(crate) mod sse_framing;
 mod sse_repair;
+mod truncated_turn;
 
 use sse_framing::{
     append_utf8_safe, next_sse_boundary_bytes as next_sse_boundary, replace_sse_data_line,
@@ -5535,6 +5536,14 @@ impl ChatSseToResponsesConverter {
         self.failed
     }
 
+    /// 失败原因：转换层自己判定的写具体原因，其余是上游在流里给的错误事件。
+    pub(crate) fn failure_reason(&self) -> &str {
+        self.state
+            .own_failure
+            .as_deref()
+            .unwrap_or("上游返回了流式错误事件")
+    }
+
     pub fn has_terminal_event(&self) -> bool {
         self.failed || self.state.completed || self.state.finish_reason.is_some()
     }
@@ -6603,6 +6612,8 @@ async fn open_responses_proxy_request_once(
     // 以及最后一个候选也失败、且「请求避震」认为可重试时，退避后对这同一个候选重发
     // （只针对当前这个模型，不再从头把每个成员轮一遍）。
     let mut candidate_index = 0_usize;
+    // 要把 namespace 工具展开后重发的候选（#4025）：（候选下标，是否同时转换 custom exec）。
+    let mut flatten_namespaces_for: Option<(usize, bool)> = None;
     'request_attempts: loop {
         if candidate_index >= relay_count {
             anyhow::bail!("未找到可用的聚合供应商成员")
@@ -6863,6 +6874,25 @@ async fn open_responses_proxy_request_once(
                 }),
             );
         }
+        let flatten_possible = wire_api == UpstreamWireApi::Responses
+            && !via_gateway
+            && !xai_upstream
+            && !local_exec_adapted
+            && !is_compaction_request
+            && !experimental_local_compaction
+            && !crate::extension_gateway::builtin_replaced("builtin:exec-adapt");
+        let flatten = flatten_namespaces_for
+            .filter(|(candidate, _)| *candidate == attempt)
+            .map(|(_, with_exec)| with_exec)
+            .or_else(|| {
+                // 这个上游之前明确拒收过重名：再次出现重名时直接展开，不用每轮都先挨一次 400。
+                (flatten_possible && crate::responses_namespaces::has_conflict(&upstream_body))
+                    .then(|| crate::responses_namespaces::remembered(&relay.id, &endpoint))
+                    .flatten()
+            });
+        if let Some(with_exec) = flatten {
+            forced_adaptation = crate::responses_namespaces::flatten(&mut upstream_body, with_exec);
+        }
         if local_exec_adapted
             && wire_api == UpstreamWireApi::Responses
             && !xai_upstream
@@ -7011,6 +7041,7 @@ async fn open_responses_proxy_request_once(
         let eligible = wire_api == UpstreamWireApi::Responses
             && !via_gateway
             && !xai_upstream
+            && !forced_adapted
             && !is_compaction_request
             && !experimental_local_compaction
             && !crate::extension_gateway::builtin_replaced("builtin:exec-adapt")
@@ -7564,6 +7595,51 @@ async fn open_responses_proxy_request_once(
             status_code = upstream.status().as_u16();
             content_type = upstream.headers().get(reqwest::header::CONTENT_TYPE)
                 .and_then(|value| value.to_str().ok()).unwrap_or("").to_string();
+        }
+
+        // #4025：有的 Responses 中转把 namespace 里的工具拆成顶层函数，两个分组里有同名工具就整包 400。
+        // 换成带分组前缀的唯一名字，对同一候选重发；上游还不认 custom exec 时一并转换。
+        if flatten_possible && status_code == 400 && !replaying_tool_request {
+            let sent_flattened = flatten.is_some();
+            let mut with_exec = exec_adapted && !sent_flattened;
+            let inspected = crate::responses_exec_transport::inspect_error_body(
+                upstream,
+                |status, content_type, body| {
+                    if !sent_flattened {
+                        return crate::responses_namespaces::is_conflict_rejection(status, body)
+                            && crate::responses_namespaces::has_namespaces(&upstream_body);
+                    }
+                    with_exec = flatten == Some(false)
+                        && crate::responses_exec::is_explicit_exec_rejection(
+                            status, content_type, body, &upstream_body,
+                        );
+                    with_exec
+                },
+            )
+            .await;
+            match inspected {
+                Ok((response, matched)) => {
+                    upstream = response;
+                    if matched {
+                        crate::responses_namespaces::remember(&relay.id, &endpoint, with_exec);
+                        flatten_namespaces_for = Some((attempt, with_exec));
+                        retry_reasons.push("responses_namespace_conflict".to_string());
+                        candidate_index = attempt;
+                        continue 'request_attempts;
+                    }
+                }
+                Err(error) => {
+                    if !strict_aggregate_model {
+                        rotation.failure();
+                    }
+                    if has_more_candidates {
+                        continue;
+                    }
+                    return Err(error).with_context(|| {
+                        format!("供应商「{}」请求上游失败，endpoint: {}", relay.name, endpoint)
+                    });
+                }
+            }
         }
 
         let mut upstream_reasoning_included = wire_api == UpstreamWireApi::Responses
@@ -13159,6 +13235,10 @@ struct ChatSseState {
     /// 整段缓冲时等全批校验通过再分配 ID、发布工具事件和写入签名缓存。
     hold_tools: bool,
     conflicting_tool_fragments: bool,
+    /// 转换层自己判定失败的原因。上游在流里报错时为空。
+    own_failure: Option<String>,
+    /// 识别客户端重发同一轮用（#4024），请求没有会话标识时为空。
+    turn_key: Option<[u8; 32]>,
     output_items: Vec<(u32, Value)>,
     latest_usage: Option<Value>,
     /// 上游原始 usage，逐块合并：Anthropic 的输入在 message_start、输出在 message_delta 里分开到。
@@ -13195,6 +13275,8 @@ impl Default for ChatSseState {
             tools: BTreeMap::new(),
             hold_tools: false,
             conflicting_tool_fragments: false,
+            own_failure: None,
+            turn_key: None,
             output_items: Vec::new(),
             latest_usage: None,
             upstream_usage: None,
@@ -13234,6 +13316,7 @@ impl ChatSseState {
         Self {
             tool_context,
             original_request: Some(fields),
+            turn_key: truncated_turn::key(original_request),
             ..Self::default()
         }
     }
@@ -13596,21 +13679,23 @@ impl ChatSseState {
         if self.finish_reason.as_deref() == Some("length") && !self.text.text.trim().is_empty() {
             self.tools.clear();
         }
-        if !self.conflicting_tool_fragments
-            && prepare_chat_calls(
+        let checked = if self.conflicting_tool_fragments {
+            Err(CONFLICTING_TOOL_FRAGMENTS.to_string())
+        } else {
+            prepare_chat_calls(
                 &mut self.tools,
                 self.finish_reason.as_deref(),
                 &self.tool_context,
             )
-        {
+        };
+        let Err(reason) = checked else {
             return true;
-        }
+        };
+        let message = format!("{INVALID_TOOL_CALL_MESSAGE}：{reason}");
         self.tools.clear();
-        self.failed_into(
-            output,
-            "Chat 上游工具身份冲突、参数不完整或调用未正常结束".into(),
-            Some("invalid_upstream_tool_call".into()),
-        );
+        // 上游没有报错，是这里判定工具调用不可用：日志要写这个原因，不能写成上游的错误事件（#4027）。
+        self.own_failure = Some(message.clone());
+        self.failed_into(output, message, Some("invalid_upstream_tool_call".into()));
         false
     }
 
@@ -13660,9 +13745,25 @@ impl ChatSseState {
         let produced_answer = output_items
             .iter()
             .any(|item| item.get("type").and_then(Value::as_str) != Some("reasoning"));
+        // #4024：长上下文里上游偶尔只吐几十个 token 的思考就报 length，重发多半能过；终止会让自动续跑停住。
+        // 所以同一轮第一次给可重试的错误，再次出现才按 #3301 终止，最多多花一次请求。
+        let mut retry_once = false;
         let failure_message = match finish_reason {
-            Some("content_filter") => Some(content_filter_message(self.refusal.as_deref())),
-            Some("length") if !produced_answer => Some(LENGTH_WITHOUT_ANSWER_MESSAGE.to_string()),
+            Some("content_filter") => {
+                // 拒绝说明是模型原文，只给客户端，日志写固定原因。
+                self.own_failure = Some(content_filter_message(None));
+                Some(content_filter_message(self.refusal.as_deref()))
+            }
+            Some("length") if !produced_answer => {
+                retry_once = self.turn_key.is_some_and(truncated_turn::first_time);
+                let message = if retry_once {
+                    LENGTH_WITHOUT_ANSWER_RETRY_MESSAGE
+                } else {
+                    LENGTH_WITHOUT_ANSWER_MESSAGE
+                };
+                self.own_failure = Some(message.to_string());
+                Some(message.to_string())
+            }
             _ => None,
         };
         let status = if failure_message.is_some() {
@@ -13675,7 +13776,8 @@ impl ChatSseState {
             response["incomplete_details"] = json!({ "reason": "max_output_tokens" });
         }
         if let Some(message) = failure_message {
-            response["error"] = json!({ "code": "invalid_prompt", "message": message });
+            let code = if retry_once { STREAM_INCOMPLETE_CODE } else { "invalid_prompt" };
+            response["error"] = json!({ "code": code, "message": message });
         }
         copy_response_request_fields(&mut response, self.original_request.as_ref());
         if let Some(metadata) = self.response_metadata.take() {
@@ -17276,22 +17378,39 @@ impl ToolCallState {
     }
 }
 
+const INVALID_TOOL_CALL_MESSAGE: &str = "Chat 上游返回的工具调用无法执行";
+const CONFLICTING_TOOL_FRAGMENTS: &str = "同一个调用的多个片段身份冲突或格式错误";
+
 /// 只在完整终态补缺失的 ID。普通函数参数必须是完整 JSON 对象，不能用自由文本兜底包装。
+/// 失败时返回具体原因；只写工具名和字段名，不带参数内容。
 fn prepare_chat_calls(
     calls: &mut BTreeMap<usize, ToolCallState>,
     finish: Option<&str>,
     context: &CodexToolContext,
-) -> bool {
+) -> Result<(), String> {
     if calls.is_empty() || calls.values().all(|call| call.done) {
-        return true;
+        return Ok(());
     }
     if !matches!(finish, Some("stop" | "tool_calls" | "function_call")) {
-        return false;
+        let names = calls
+            .values()
+            .map(|call| call.name.as_str())
+            .filter(|name| !name.is_empty())
+            .collect::<Vec<_>>()
+            .join("、");
+        return Err(match finish {
+            Some("length") => format!("达到输出上限，工具「{names}」的调用没有输出完（finish_reason=length）"),
+            Some(other) => format!("工具「{names}」的调用没有正常结束（finish_reason={other}）"),
+            None => format!("上游没有给出结束原因，工具「{names}」的调用可能不完整"),
+        });
     }
     let mut ids = BTreeSet::new();
     for call in calls.values() {
-        if call.name.is_empty() || (!call.call_id.is_empty() && !ids.insert(call.call_id.clone())) {
-            return false;
+        if call.name.is_empty() {
+            return Err("有一个调用缺少工具名".to_string());
+        }
+        if !call.call_id.is_empty() && !ids.insert(call.call_id.clone()) {
+            return Err(format!("工具「{}」的调用 ID 与另一个调用重复", call.name));
         }
     }
     for (index, call) in calls {
@@ -17308,16 +17427,20 @@ fn prepare_chat_calls(
         if call.arguments.trim().is_empty() {
             call.arguments = "{}".to_string();
         }
-        let Ok(Value::Object(arguments)) = serde_json::from_str(&call.arguments) else {
-            return false;
+        let arguments = match serde_json::from_str(&call.arguments) {
+            Ok(Value::Object(arguments)) => arguments,
+            Err(error) if error.is_eof() => {
+                return Err(format!("工具「{}」的参数没有输出完", call.name));
+            }
+            _ => return Err(format!("工具「{}」的参数不是 JSON 对象", call.name)),
         };
         if let Some(spec) = context.function_tools.get(&call.name)
-            && spec.required.iter().any(|key| !arguments.contains_key(key))
+            && let Some(missing) = spec.required.iter().find(|key| !arguments.contains_key(*key))
         {
-            return false;
+            return Err(format!("工具「{}」缺少必填参数 {missing}", call.name));
         }
     }
-    true
+    Ok(())
 }
 
 fn next_chat_call_id(index: usize, ids: &mut BTreeSet<String>) -> String {
@@ -17345,10 +17468,9 @@ fn chat_tool_calls_to_response_output_items(
         state.append_fragment(&fragment);
         states.insert(index, state);
     }
-    anyhow::ensure!(
-        prepare_chat_calls(&mut states, finish, tool_context),
-        "invalid_upstream_tool_call: Chat 上游工具身份冲突、参数不完整或调用未正常结束"
-    );
+    prepare_chat_calls(&mut states, finish, tool_context).map_err(|reason| {
+        anyhow::anyhow!("invalid_upstream_tool_call: {INVALID_TOOL_CALL_MESSAGE}：{reason}")
+    })?;
     let mut output = Vec::with_capacity(states.len());
     for (index, mut state) in states {
         state.pending_extra_content = tool_call_extra_content(&calls[index]);
@@ -18142,12 +18264,14 @@ fn response_status(finish_reason: Option<&str>) -> &'static str {
     }
 }
 
-/// issue #3301：上游拒绝（finish_reason=content_filter）时，优先透出上游的
-/// refusal 文本；没有就用一条明确的中文说明，Codex 对 invalid_prompt 会
-/// 原样展示 message 且不重试。
 /// issue #3301：Chat 上游只输出了思考就以 finish_reason=length 结束时给用户的说明。
 const LENGTH_WITHOUT_ANSWER_MESSAGE: &str = "模型只输出了思考就用满了输出上限（finish_reason=length），这一轮没有回答。可以调高这个模型的输出上限或调低推理强度后再试。";
 
+const LENGTH_WITHOUT_ANSWER_RETRY_MESSAGE: &str = "模型只输出了思考就结束了（finish_reason=length），这一轮还没有回答，可以重试一次。";
+
+/// issue #3301：上游拒绝（finish_reason=content_filter）时，优先透出上游的
+/// refusal 文本；没有就用一条明确的中文说明，Codex 对 invalid_prompt 会
+/// 原样展示 message 且不重试。
 fn content_filter_message(refusal: Option<&str>) -> String {
     match refusal {
         Some(text) if !text.trim().is_empty() => text.trim().to_string(),
@@ -19479,6 +19603,32 @@ pub(crate) mod response_compatibility_tests {
         let events = chat_sse_to_responses_sse(&format!("data: {chunk}\n\ndata: [DONE]\n\n"));
         assert!(events.contains("response.failed"));
         assert!(!events.contains("response.output_item.done"));
+    }
+
+    /// #4027：四类失败共用一句话时没法定位；日志也要写转换层的原因，不能写成上游报错。
+    #[test]
+    fn invalid_chat_function_reports_the_specific_reason() {
+        let request = json!({"tools":[
+            {"type":"function","name":"read","parameters":{"type":"object","required":["path"]}}
+        ]});
+        for (finish, arguments, expected) in [
+            ("length", "{}", "finish_reason=length"),
+            ("tool_calls", "{\"path\":", "没有输出完"),
+            ("tool_calls", "[]", "不是 JSON 对象"),
+            ("tool_calls", "{}", "缺少必填参数 path"),
+        ] {
+            let chunk = json!({"choices":[{"finish_reason":finish,"delta":{"tool_calls":[
+                {"id":"r","function":{"name":"read","arguments":arguments}}]}}]});
+            let mut converter = ChatSseToResponsesConverter::with_request(&request);
+            let mut events = converter.push_bytes(format!("data: {chunk}\n\ndata: [DONE]\n\n").as_bytes());
+            events.extend(converter.finish());
+            let events = String::from_utf8(events).unwrap();
+            assert!(events.contains(expected) && events.contains("read"), "{events}");
+            assert!(converter.failure_reason().contains(expected));
+        }
+        let mut converter = ChatSseToResponsesConverter::with_request(&request);
+        converter.push_bytes(b"data: {\"error\":{\"message\":\"boom\"}}\n\n");
+        assert_eq!(converter.failure_reason(), "上游返回了流式错误事件");
     }
 
     #[test]

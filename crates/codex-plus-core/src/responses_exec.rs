@@ -406,7 +406,7 @@ fn flatten_namespace_request(request: &mut Value, namespaced: &BTreeMap<String, 
 }
 
 /// `{name, namespace}` → `{name: 扁平名}`；没有 namespace 的原样不动。
-fn flatten_namespaced_call(value: &mut Value) {
+pub(crate) fn flatten_namespaced_call(value: &mut Value) {
     let Some(object) = value.as_object_mut() else {
         return;
     };
@@ -493,7 +493,7 @@ pub(crate) fn restore_adapted_event(event: &mut Value, adaptation: &ToolAdaptati
 }
 
 /// 把 `names` 里的 custom 工具声明、tool_choice 和历史调用都改写成 function 形式。
-fn adapt_custom_request(mut request: Value, names: &BTreeSet<String>) -> Result<Value> {
+pub(crate) fn adapt_custom_request(mut request: Value, names: &BTreeSet<String>) -> Result<Value> {
     if names.is_empty() {
         return Ok(request);
     }

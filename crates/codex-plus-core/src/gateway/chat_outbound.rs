@@ -106,7 +106,8 @@ impl ResponsesSseToChatSse {
             let (message, code) = upstream_failure(event);
             let error_type = if code.contains("rate_limit") {
                 "rate_limit_error"
-            } else if code.contains("invalid") {
+            } else if code.contains("invalid") && code != "invalid_upstream_tool_call" {
+                // 模型这次吐坏了工具调用，不是客户端请求有误：重发通常就好，不能标成不可重试（#4027）。
                 "invalid_request_error"
             } else {
                 "server_error"
@@ -1224,6 +1225,19 @@ mod tests {
         let last = chunks.last().unwrap();
         assert_eq!(last["choices"][0]["finish_reason"], "tool_calls");
         assert_eq!(last["usage"]["prompt_tokens"], 5);
+    }
+
+    /// #4027：模型吐坏工具调用不是客户端请求有误，不能标成 invalid_request_error 让客户端停手。
+    #[test]
+    fn broken_upstream_tool_call_is_reported_as_server_error() {
+        let mut converter = ResponsesSseToChatSse::new("m", false);
+        let event = json!({"type":"response.failed","response":{"error":{
+            "type":"invalid_upstream_tool_call","message":"工具「read」的参数没有输出完"}}});
+        let output = converter.push_bytes(format!("event: response.failed\ndata: {event}\n\n").as_bytes());
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("\"type\":\"server_error\""), "{output}");
+        assert!(output.contains("invalid_upstream_tool_call"), "{output}");
+        assert!(output.contains("没有输出完"), "{output}");
     }
 
     #[test]

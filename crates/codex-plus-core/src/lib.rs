@@ -120,6 +120,7 @@ pub mod resident_helper;
 pub(crate) mod responses_exec;
 pub(crate) mod responses_exec_sse;
 pub(crate) mod responses_exec_transport;
+pub(crate) mod responses_namespaces;
 pub(crate) mod rollout_file;
 pub mod rollout_history;
 pub mod rollout_read_cache;
