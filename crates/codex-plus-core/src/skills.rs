@@ -56,6 +56,10 @@ const SKILL_FRONTMATTER_LIMIT_BYTES: usize = 256 * 1024;
 pub const LOCAL_IMPORT_REPO_KEY: &str = "local";
 /// 单个仓库 zip 的下载上限。skill 仓库都是纯文本，64 MiB 足够宽松了。
 const REPO_ZIP_DOWNLOAD_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+/// GitHub 文件树只需要保存 JSON 文件清单，16 MiB 足够覆盖正常仓库。
+const REPO_TREE_RESPONSE_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+/// raw SKILL.md 只解析 frontmatter，不需要读取完整正文。
+const REPO_SKILL_MANIFEST_RESPONSE_LIMIT_BYTES: usize = SKILL_FRONTMATTER_LIMIT_BYTES;
 const REPO_ZIP_UNPACKED_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
 const REPO_ZIP_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const REPO_ZIP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -5584,6 +5588,31 @@ fn github_token() -> Option<String> {
 
 type GithubAuth = fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder;
 
+async fn read_bounded_github_response(
+    mut response: reqwest::Response,
+    limit: usize,
+    label: &str,
+) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(
+        response
+            .content_length()
+            .is_none_or(|length| length <= limit as u64),
+        "{label}响应超过 {limit} 字节，未下载"
+    );
+
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        anyhow::Error::new(error.without_url()).context(format!("读取 {label}响应内容失败"))
+    })? {
+        anyhow::ensure!(
+            chunk.len() <= limit.saturating_sub(bytes.len()),
+            "{label}响应超过 {limit} 字节，已停止下载"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 fn with_github_auth(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     match github_token() {
         Some(token) => request.header(reqwest::header::AUTHORIZATION, format!("token {token}")),
@@ -5691,7 +5720,13 @@ async fn fetch_repo_skills_with_client_timeout(
         .into());
     }
 
-    let tree = match response.bytes().await {
+    let tree = match read_bounded_github_response(
+        response,
+        REPO_TREE_RESPONSE_LIMIT_BYTES,
+        "GitHub 文件树",
+    )
+    .await
+    {
         Ok(bytes) => {
             let repo = repo.clone();
             tokio::task::spawn_blocking(move || -> anyhow::Result<Option<Vec<RemoteSkill>>> {
@@ -5708,8 +5743,15 @@ async fn fetch_repo_skills_with_client_timeout(
             .await
             .context("解析 GitHub 文件树后台任务失败")?
         }
-        Err(error) if error.is_timeout() => {
-            let error = error.without_url();
+        Err(error)
+            if error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout) =>
+        {
+            let error = match error.downcast::<reqwest::Error>() {
+                Ok(error) => error.without_url().to_string(),
+                Err(error) => error.to_string(),
+            };
             return fetch_repo_skills_from_zip(repo, cached, client, zip_url, authorize)
                 .await
                 .map_err(|zip_error| {
@@ -5718,11 +5760,11 @@ async fn fetch_repo_skills_with_client_timeout(
                         .is_some_and(|error| error.status == 404);
                     zip_error.context(RepoTreeFallbackError {
                         archive_missing,
-                        message: format!("读取 GitHub 文件树响应超时（{error:#}），压缩包回退也失败"),
+                        message: format!("读取 GitHub 文件树响应超时（{error}），压缩包回退也失败"),
                     })
                 });
         }
-        Err(error) => Err(anyhow::Error::new(error.without_url())),
+        Err(error) => Err(error),
     };
     let skills = match tree {
         Ok(Some(skills)) => skills,
@@ -5762,8 +5804,14 @@ async fn fetch_repo_skills_with_client_timeout(
             if let Ok(response) = authorize(client.get(manifest_url))
                 .timeout(std::time::Duration::from_secs(15)).send().await
                 && let Ok(response) = response.error_for_status()
-                && let Ok(text) = response.text().await
+                && let Ok(bytes) = read_bounded_github_response(
+                    response,
+                    REPO_SKILL_MANIFEST_RESPONSE_LIMIT_BYTES,
+                    "GitHub raw SKILL.md",
+                )
+                .await
             {
+                let text = String::from_utf8_lossy(&bytes);
                 let (name, description) = parse_skill_frontmatter(&text, &skill.id);
                 skill.name = name;
                 skill.description = description;
@@ -10525,6 +10573,53 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn github_response_limit_accepts_boundary_and_rejects_success_over_limit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let limit = 4;
+        let cases = [
+            (
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", limit + 1),
+                Vec::new(),
+                Some("未下载"),
+            ),
+            (
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {limit}\r\n\r\n"),
+                vec![b'x'; limit],
+                None,
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nxx\r\n3\r\nyyy\r\n0\r\n\r\n".into(),
+                Vec::new(),
+                Some("已停止下载"),
+            ),
+        ];
+
+        for (header, body, expected_error) in cases {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 2048];
+                socket.read(&mut request).await.unwrap();
+                socket.write_all(header.as_bytes()).await.unwrap();
+                if !body.is_empty() {
+                    socket.write_all(&body).await.unwrap();
+                }
+            });
+
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let response = client.get(format!("http://{address}/response")).send().await.unwrap();
+            let result = read_bounded_github_response(response, limit, "GitHub 测试响应").await;
+            match expected_error {
+                Some(suffix) => assert!(format!("{}", result.unwrap_err()).contains(suffix)),
+                None => assert_eq!(result.unwrap(), vec![b'x'; limit]),
+            }
+            server.await.unwrap();
         }
     }
 
