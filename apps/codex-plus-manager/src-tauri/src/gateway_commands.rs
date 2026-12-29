@@ -817,15 +817,28 @@ fn saved_native_accounts(
     (accounts, id, name)
 }
 
+/// 权限被拒时说明是哪个文件、怎么查，只报「拒绝访问」用户无从下手（#4029）。
+fn native_auth_read_hint(kind: std::io::ErrorKind) -> &'static str {
+    if kind == std::io::ErrorKind::PermissionDenied {
+        "：当前系统账户没有读取权限。请检查这个文件和所在文件夹的权限与所有者，不要用管理员身份运行 Codex 或 Codex++"
+    } else {
+        ""
+    }
+}
+
 fn native_auth_state() -> anyhow::Result<NativeAuthState> {
-    let settings = SettingsStore::default().load()?;
+    let settings = SettingsStore::default().load().context("读取 Codex++ 设置失败")?;
     let home = codex_plus_core::relay_config::default_codex_home_dir();
-    let live = match std::fs::read_to_string(home.join("auth.json")) {
+    let auth_path = home.join("auth.json");
+    let live = match std::fs::read_to_string(&auth_path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error.into()),
+        Err(error) => {
+            let hint = native_auth_read_hint(error.kind());
+            return Err(error).with_context(|| format!("无法读取 {}{hint}", auth_path.display()));
+        }
     };
-    let gateway = GatewayStore::default().load()?;
+    let gateway = GatewayStore::default().load().context("读取本地服务配置失败")?;
     let has_native_login = codex_plus_core::official_login::official_login_from_auth_contents(&live).is_some();
     let (accounts, actual_account_ref, name) = saved_native_accounts(
         &gateway, &live, codex_plus_core::native_auth::selection_account_ref(&settings),
@@ -1005,13 +1018,13 @@ pub fn gateway_request_policy_mode(
 pub fn get_native_auth_state() -> CommandResult<NativeAuthState> {
     match native_auth_state() {
         Ok(state) => ok("", state),
-        Err(error) => failed(&format!("读取原生登录状态失败：{error}"), NativeAuthState {
+        Err(error) => failed(&format!("读取原生登录状态失败：{error:#}"), NativeAuthState {
             managed: false,
             selection: None,
             actual_account_ref: None,
             actual_label: String::new(),
             accounts: Vec::new(),
-            drift: Some(error.to_string()),
+            drift: Some(format!("{error:#}")),
             restart_blocked_reason: None,
             metadata_repair_available: false,
             current_login_revision: None,
