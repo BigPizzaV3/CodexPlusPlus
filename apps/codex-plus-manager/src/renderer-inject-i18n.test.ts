@@ -276,6 +276,51 @@ describe("renderer-inject i18n", () => {
     assert.equal(h.codexPlusT("已导出为 Markdown：chat.md"), "Exported as Markdown: chat.md");
   });
 
+  it("微信连接页的保存结果、扫码失败和不可用选项能翻成英文", async () => {
+    const h = await createI18nHarness("en-US");
+    // 45-weixin-connect-page.js 会直接展示后端返回的提示，菜单里也会拼上不可用或当前值。
+    const samples = [
+      "已保存，下一条微信消息生效。",
+      "已保存重置请求，下一条消息开启新会话，原历史保留。",
+      "gpt-5.2 (不可用)",
+      "high (当前值)",
+      "project-a (不可用)",
+      "当前没有待确认的微信二维码。",
+      "微信登录二维码已更新，请使用当前二维码。",
+      "查询微信扫码状态失败：timeout",
+      "生成微信登录二维码失败：timeout",
+      "微信已确认登录，但网关未返回完整凭据。",
+      "微信登录成功，但读取连接设置失败：io",
+      "微信登录成功，但保存连接凭据失败：io",
+      "微信登录成功，但连接运行锁已损坏。",
+      "微信登录成功，但旧连接退出异常：io",
+      "微信登录成功，但启动连接失败：io",
+      "获取或检查登录状态失败，请刷新二维码重试。",
+      "请先扫码登录微信。",
+      "保存微信连接设置失败：io",
+      "微信连接正在启动。",
+      "启动微信连接失败：io",
+      "正在停止微信连接。",
+      "微信连接已停止。",
+      "已请求停止微信连接，但保存设置失败，下次启动时可能自动连接：io",
+      "账号设置尚未保存，请保存后重试",
+      "请填写需要重置的微信联系人 ID",
+      "保存重置请求失败：io",
+      "读取微信连接设置失败：io",
+      "无法读取当前工作目录：io",
+      "读取微信连接项目失败：io",
+      "未知操作：qrStart",
+    ];
+    const untranslated = samples
+      .map((text) => [text, h.codexPlusT(text)])
+      .filter(([, out]) => /[\u4e00-\u9fff]/.test(out))
+      .map(([text, out]) => `${text} => ${out}`);
+    assert.deepEqual(untranslated, [], `发现未翻译文案：\n${untranslated.join("\n")}`);
+    assert.equal(h.codexPlusT("已保存，下一条微信消息生效。"), "Saved; takes effect on the next WeChat message.");
+    assert.equal(h.codexPlusT("gpt-5.2 (不可用)"), "gpt-5.2 (Unavailable)");
+    assert.equal(h.codexPlusT("微信连接正在启动。"), "WeChat connection is starting.");
+  });
+
   it("任务面板的关联会话、草稿冲突和提示文案能翻成英文", async () => {
     const h = await createI18nHarness("en-US");
     // 都是 47-task-board-page.js 运行时实际拼出来的文本。
