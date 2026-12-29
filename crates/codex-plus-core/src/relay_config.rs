@@ -5088,7 +5088,12 @@ fn prepare_live_app_settings(
     };
     if let Some(live_desktop) = live_doc.get("desktop").cloned() {
         if !live_desktop.is_none() {
+            // 工作树偏好是数组表，通用合并会逐条追加：模板快照与 live 各有 N 条时每次应用都变成 2N（#4028）。
+            let worktrees = merged_worktree_preferences(target_doc.get("desktop"), &live_desktop);
             merge_toml_item(&mut target_doc["desktop"], &live_desktop);
+            if let Some(worktrees) = worktrees {
+                target_doc["desktop"][WORKTREE_PREFERENCES_KEY] = Item::ArrayOfTables(worktrees);
+            }
         }
     }
     // Windows 沙盒实现及终端偏好属于本机设置，切换模板时保留，避免重启后重新要求设置或丢失 WSL 偏好（#3457）。
@@ -7713,6 +7718,83 @@ fn toml_remove_array_items(target: &mut toml_edit::Array, source: &toml_edit::Ar
             target.remove(index);
         }
     }
+}
+
+const WORKTREE_PREFERENCES_KEY: &str = "worktree-repository-preferences";
+
+/// 合并两边的 `[[desktop.worktree-repository-preferences]]`：同一仓库只留一条，以 live 为准，
+/// 只在模板里出现的仓库保留。live 没有这个数组表时返回 None，沿用模板的。
+fn merged_worktree_preferences(
+    template_desktop: Option<&Item>,
+    live_desktop: &Item,
+) -> Option<toml_edit::ArrayOfTables> {
+    let entries = |desktop: &Item| {
+        desktop
+            .get(WORKTREE_PREFERENCES_KEY)
+            .and_then(Item::as_array_of_tables)
+            .cloned()
+    };
+    let live = entries(live_desktop)?;
+    let template = template_desktop.and_then(entries).unwrap_or_default();
+    // 同一侧的多条先去掉完全相同的，再按仓库比较，避免丢掉同仓库下看不懂的新字段组合。
+    let repository = |entry: &toml_edit::Table| {
+        let mut value = toml_item_to_json(&Item::Table(entry.clone())).unwrap_or_default();
+        if let Some(object) = value.as_object_mut() {
+            object.remove("preference");
+        }
+        value.to_string()
+    };
+    let live_repositories: HashSet<String> = live.iter().map(repository).collect();
+    let mut merged = toml_edit::ArrayOfTables::new();
+    for entry in live.iter() {
+        merged.push(entry.clone());
+    }
+    for entry in template.iter() {
+        if !live_repositories.contains(&repository(entry)) {
+            merged.push(entry.clone());
+        }
+    }
+    dedupe_identical_tables(&mut merged);
+    Some(merged)
+}
+
+/// 去掉内容完全相同的条目，保留首次出现的顺序。返回去掉的条数。
+fn dedupe_identical_tables(tables: &mut toml_edit::ArrayOfTables) -> usize {
+    let before = tables.len();
+    let mut seen = HashSet::new();
+    tables.retain(|entry| {
+        toml_item_to_json(&Item::Table(entry.clone()))
+            .is_none_or(|value| seen.insert(value.to_string()))
+    });
+    before - tables.len()
+}
+
+/// 旧版本已经写进供应商快照的重复工作树偏好（#4028）在读取设置时收拢，下次保存即写回。
+/// 每次读设置都会经过这里，先按文本判断有没有重复块，没有就不解析 TOML。
+pub(crate) fn collapse_duplicate_worktree_preferences(contents: &str) -> Option<String> {
+    let header = format!("[[desktop.{WORKTREE_PREFERENCES_KEY}]]");
+    if contents.matches(header.as_str()).nth(1).is_none() {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let duplicated = contents.split(header.as_str()).skip(1).any(|block| {
+        let body = block
+            .lines()
+            .map(str::trim)
+            .take_while(|line| !line.starts_with('['))
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>();
+        !seen.insert(body)
+    });
+    if !duplicated {
+        return None;
+    }
+    let mut doc = parse_toml_document(contents).ok()?;
+    let tables = doc
+        .get_mut("desktop")?
+        .get_mut(WORKTREE_PREFERENCES_KEY)?
+        .as_array_of_tables_mut()?;
+    (dedupe_identical_tables(tables) > 0).then(|| doc.to_string())
 }
 
 fn merge_toml_item(target: &mut Item, source: &Item) {

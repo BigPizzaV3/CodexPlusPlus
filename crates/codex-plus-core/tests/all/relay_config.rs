@@ -9854,3 +9854,78 @@ base_url = "https://responses.example.test/v1"
         );
     }
 }
+
+fn worktree_preference(repo: &str, preference: &str) -> String {
+    format!(
+        "[[desktop.worktree-repository-preferences]]\nhostId = \"local\"\ncommonDir = \"/tmp/{repo}/.git\"\nroot = \"/tmp/{repo}\"\npreference = \"{preference}\"\n\n"
+    )
+}
+
+fn worktree_preferences(config: &str) -> Vec<(String, String)> {
+    let doc = config.parse::<toml_edit::DocumentMut>().unwrap();
+    doc["desktop"]["worktree-repository-preferences"]
+        .as_array_of_tables()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            (
+                entry["root"].as_str().unwrap().to_string(),
+                entry["preference"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// 回归（#4028）：供应商快照与 live 里各有一份工作树偏好，每次应用都追加一遍，
+/// 回填后再应用就翻倍，最终把 config.toml 撑到几 MB。
+#[test]
+fn repeated_apply_keeps_one_worktree_preference_per_repository() {
+    let temp = tempfile::tempdir().unwrap();
+    let live_path = temp.path().join("config.toml");
+    let pair = |repo: &str, preference: &str| (format!("/tmp/{repo}"), preference.to_string());
+    // live 已经被旧版本写重，且 a 仓库的选择比快照新；b 只在快照里有。
+    std::fs::write(
+        &live_path,
+        format!("model = \"m\"\n\n{}", worktree_preference("a", "never").repeat(3)),
+    )
+    .unwrap();
+    let mut template = format!(
+        "model = \"m\"\n\n{}{}",
+        worktree_preference("a", "always"),
+        worktree_preference("b", "always")
+    );
+    for _ in 0..4 {
+        let out = codex_plus_core::relay_config::preserve_live_app_settings_for_test(
+            temp.path(),
+            &template,
+        )
+        .unwrap();
+        assert_eq!(worktree_preferences(&out), [pair("a", "never"), pair("b", "always")]);
+        std::fs::write(&live_path, &out).unwrap();
+        // 切换供应商时 live 会回填进快照。
+        template = out;
+    }
+}
+
+/// 旧版本已经写进供应商快照的重复条目，读取设置时收拢（#4028）。
+#[test]
+fn loading_settings_collapses_duplicated_worktree_preferences() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("settings.json");
+    let config = format!(
+        "model = \"m\"\n\n{}{}",
+        worktree_preference("a", "always").repeat(5),
+        worktree_preference("b", "always")
+    );
+    std::fs::write(
+        &path,
+        serde_json::json!({
+            "activeRelayId": "one",
+            "relayProfiles": [{ "id": "one", "name": "one", "configContents": config }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let settings = codex_plus_core::settings::SettingsStore::new(path).load().unwrap();
+    assert_eq!(worktree_preferences(&settings.relay_profiles[0].config_contents).len(), 2);
+}

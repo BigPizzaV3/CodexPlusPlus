@@ -5446,6 +5446,11 @@ fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendS
         &crate::relay_config::normalize_config_text(&context),
     );
     for profile in &mut settings.relay_profiles {
+        if let Some(collapsed) =
+            crate::relay_config::collapse_duplicate_worktree_preferences(&profile.config_contents)
+        {
+            profile.config_contents = collapsed;
+        }
         let mut normalized = profile.clone();
         if crate::relay_config::normalize_relay_profile_for_storage(&mut normalized).is_ok() {
             *profile = normalized;
