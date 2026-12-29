@@ -431,11 +431,25 @@ pub async fn fetch_market_index(url: &str) -> anyhow::Result<Vec<MarketEntry>> {
     if !response.status().is_success() {
         bail!("下载索引失败：HTTP {}", response.status());
     }
-    let bytes = response.bytes().await?;
-    if bytes.len() > MAX_REPORT_BYTES {
+    let bytes = read_http_body_limited(response, MAX_REPORT_BYTES).await?;
+    parse_market_index(&serde_json::from_slice(&bytes).context("索引不是有效 JSON")?)
+}
+
+async fn read_http_body_limited(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> anyhow::Result<Vec<u8>> {
+    if response.content_length().is_some_and(|length| length > limit as u64) {
         bail!("索引超过 4 MiB");
     }
-    parse_market_index(&serde_json::from_slice(&bytes).context("索引不是有效 JSON")?)
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            bail!("索引超过 4 MiB");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 /// 解析用户输入的来源：绝对路径 / `~/` 是本地目录；URL、`git@`、`.git` 结尾是 git；其余按 npm spec。

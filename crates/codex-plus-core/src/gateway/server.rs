@@ -2059,15 +2059,22 @@ async fn write_native(
         request_log.entry.success = false;
         let reading = async {
             if (200..300).contains(&response.status_code) {
-                upstream.bytes().await.map(|body| body.to_vec())
+                crate::protocol_proxy::read_limited_upstream_body(
+                    &mut upstream,
+                    crate::protocol_proxy::UPSTREAM_SUCCESS_BODY_READ_LIMIT,
+                )
+                .await
             } else {
-                read_capped(upstream, ERROR_BODY_READ_LIMIT).await.map(|(body, _)| body)
+                read_capped(upstream, ERROR_BODY_READ_LIMIT)
+                    .await
+                    .map(|(body, _)| body)
+                    .map_err(|error| anyhow::Error::new(error.without_url()))
             }
         };
         let body = match pipeline::cancellable(Some(&request_log.entry.id), Some(stream), reading).await {
             Ok(Ok(body)) => body,
             Ok(Err(error)) => {
-                let error = anyhow::Error::new(error.without_url()).context("上游正文读取失败");
+                let error = error.context("上游正文读取失败");
                 return write_bad_upstream(stream, &Dialect::Anthropic, request_log, &error, remote_addr_text).await;
             }
             Err(cancelled) => {

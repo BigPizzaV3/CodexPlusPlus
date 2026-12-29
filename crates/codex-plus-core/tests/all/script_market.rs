@@ -2,6 +2,7 @@ use codex_plus_core::script_market::{
     download_script, fetch_market_manifest, install_market_script_content, market_package_request, market_scripts_payload,
     parse_market_manifest,
 };
+use codex_plus_core::dsh_plugins::fetch_market_index;
 use codex_plus_core::user_scripts::UserScriptManager;
 use serde_json::json;
 use wiremock::matchers::{method, path};
@@ -162,6 +163,24 @@ async fn fetch_market_manifest_error_keeps_status_context() {
 
     assert!(message.contains("script market index returned an error status"));
     assert!(message.contains("404"));
+}
+
+#[tokio::test]
+async fn fetch_dsh_market_index_rejects_oversized_success_bodies_before_parsing() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/dsh-index.json"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_bytes(vec![b'a'; 4 * 1024 * 1024 + 1]),
+        )
+        .mount(&server)
+        .await;
+
+    let error = fetch_market_index(&format!("{}/dsh-index.json", server.uri()))
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("索引超过 4 MiB"), "{error:#}");
 }
 
 #[tokio::test]
