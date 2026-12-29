@@ -74,15 +74,12 @@
           resolveRuntime: codexRspackRuntime,
           options() {
             const s = codexPlusBackendSettings;
-            const profile = s.activeRelayProfilePublic;
             return {
               manual: s.codexAppPredictionManual === true,
               cache: s.codexAppPredictionCache === true,
               source: s.modelCatalogSourceIdentity,
               compact: s.codexAppPredictionCompact === true,
-              managed: s.relayProfilesEnabled === true && profile?.aggregate === false &&
-                ["pureApi", "mixedApi"].includes(profile.relayMode) && profile.protocol === "responses" &&
-                s.activeRelayCodexProvider === s.nativePredictionsProvider,
+              managed: codexPlusNativePredictionCompactManaged(s),
             };
           },
         });
@@ -94,6 +91,21 @@
       { id: "native-browser-identification", name: "原生 Edge / Chrome 请求标识兼容" },
       { id: "standalone-quota-unlock", name: "官方额度解锁" },
     ];
+  }
+
+  /** 精简预测只走 Codex++ 管理的单一 Responses 供应商。模型路由会把请求转到别的供应商，后端会拒绝。 */
+  function codexPlusNativePredictionCompactManaged(settings) {
+    const profile = settings?.activeRelayProfilePublic;
+    const profiles = Array.isArray(settings?.relayProfiles) ? settings.relayProfiles : [];
+    const activeId = settings?.activeRelayId || profile?.id;
+    const active = profiles.find((entry) => entry?.id === activeId);
+    const routes = Array.isArray(active?.modelRoutes) ? active.modelRoutes : [];
+    const routed = routes.some((route) =>
+      String(route?.model || "").trim() && String(route?.targetRelayId || "").trim());
+    return settings?.relayProfilesEnabled === true && profile?.aggregate === false &&
+      ["pureApi", "mixedApi"].includes(profile.relayMode) && profile.protocol === "responses" &&
+      settings.activeRelayCodexProvider === settings.nativePredictionsProvider &&
+      active != null && !routed;
   }
 
   /** 下发的停用 / 顶替状态：{ disabled: [id], replacedBy: { id: 拓展 key } }。 */

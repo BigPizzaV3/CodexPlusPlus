@@ -10,6 +10,7 @@ const catalog = JSON.parse(read("../../../crates/codex-plus-core/assets/enhancem
 const app = readAppSource();
 const settingsPage = read("../../../assets/inject/renderer-inject/40-backend-settings.js");
 const serviceTier = read("../../../assets/inject/renderer-inject/30-service-tier.js");
+const builtins = read("../../../assets/inject/renderer-inject/96-builtin-extensions.js");
 
 test("native predictions is an experimental opt-in shown only on the Codex settings page that explains cost and scope", () => {
   const item = catalog.items.find((entry: { key: string }) => entry.key === "codexAppNativePredictions");
@@ -40,6 +41,28 @@ test("optional prediction controls are off by default and belong to the native s
     assert.equal(EN_PLAIN[option.description], option.descriptionEn);
     assert.match(option.description, /默认关闭/);
   }
+});
+
+test("compact predictions stay unmanaged when the active provider routes models elsewhere", () => {
+  const body = builtins.match(/^  function codexPlusNativePredictionCompactManaged\([^]*?^  \}/m)?.[0];
+  assert.ok(body, "codexPlusNativePredictionCompactManaged");
+  const managed = new Function(`${body}\nreturn codexPlusNativePredictionCompactManaged;`)() as (settings: Record<string, unknown>) => boolean;
+  const base = {
+    relayProfilesEnabled: true,
+    activeRelayId: "relay-a",
+    activeRelayCodexProvider: "custom",
+    nativePredictionsProvider: "custom",
+    activeRelayProfilePublic: { id: "relay-a", aggregate: false, relayMode: "mixedApi", protocol: "responses" },
+    relayProfiles: [{ id: "relay-a", modelRoutes: [] }],
+  };
+  assert.equal(managed(base), true);
+  assert.equal(managed({ ...base, relayProfiles: [{ id: "relay-a", modelRoutes: [{ model: "gpt", targetRelayId: "relay-b" }] }] }), false);
+  assert.equal(managed({ ...base, relayProfiles: [{ id: "relay-a", modelRoutes: [{ model: " ", targetRelayId: "relay-b" }, { model: "gpt", targetRelayId: " " }] }] }), true);
+  assert.equal(managed({ ...base, activeRelayProfilePublic: { ...base.activeRelayProfilePublic, protocol: "chatCompletions" } }), false);
+  assert.equal(managed({ ...base, activeRelayProfilePublic: { ...base.activeRelayProfilePublic, aggregate: true } }), false);
+  assert.equal(managed({ ...base, nativePredictionsProvider: "other" }), false);
+  assert.equal(managed({ ...base, relayProfiles: [] }), false);
+  assert.match(builtins, /managed: codexPlusNativePredictionCompactManaged\(s\)/);
 });
 
 test("backend loads and saves publish only native prediction flags and the effective provider id", async () => {
