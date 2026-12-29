@@ -405,25 +405,56 @@ fn run(dir: &Path, args: Vec<std::ffi::OsString>) -> anyhow::Result<i32> {
     let home = std::env::var_os("CODEX_HOME")
         .filter(|value| !value.is_empty())
         .map_or_else(|| config.home.clone(), PathBuf::from);
+    let mut child_args = Vec::new();
     let overrides = (is_stdio_app_server(&text_args) && config.active)
         .then(|| login_overrides(&std::fs::read_to_string(home.join("config.toml")).unwrap_or_default()))
         .flatten();
     if let Some(overrides) = &overrides {
         for value in overrides {
-            command.arg("-c").arg(value);
+            child_args.push(std::ffi::OsString::from("-c"));
+            child_args.push(std::ffi::OsString::from(value));
         }
     }
-    command.args(&args);
+    child_args.extend(args);
     if is_stdio_app_server(&text_args)
         && !text_args.iter().any(|arg| arg == "--mcp-launch-cwd")
         && supports_launch_cwd_flags(&real_cli)
     {
-        command.args(launch_cwd_args(&real_cli, &home));
+        child_args.extend(launch_cwd_args(&real_cli, &home).into_iter().map(std::ffi::OsString::from));
     }
+    command.args(&child_args);
     if overrides.is_none() {
         return forward(command);
     }
     chatgpt_compat::set_profile(Profile::from_settings(&config.name, &config.username, &config.email));
+
+    #[cfg(target_os = "macos")]
+    let mut child = {
+        let arg_refs: Vec<&std::ffi::OsStr> = child_args.iter().map(std::ffi::OsString::as_os_str).collect();
+        let mut envs = vec![
+            (CLI_PATH_ENV.to_string(), String::new()),
+            (
+                RUNTIME_CLI_PATH_ENV.to_string(),
+                real_cli.to_string_lossy().into_owned(),
+            ),
+        ];
+        if let (Some(path), Some(real_dir)) = (std::env::var_os("PATH"), real_cli.parent())
+            && let Ok(path) = std::env::join_paths(
+                std::env::split_paths(&path)
+                    .map(|entry| if entry == dir { real_dir.to_path_buf() } else { entry }),
+            )
+        {
+            envs.push(("PATH".to_string(), path.to_string_lossy().into_owned()));
+        }
+        crate::disclaimed_spawn::spawn(
+            &real_cli,
+            &arg_refs,
+            &envs,
+        )
+        .with_context(|| format!("启动 {} 失败", real_cli.display()))?
+    };
+
+    #[cfg(not(target_os = "macos"))]
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -432,7 +463,7 @@ fn run(dir: &Path, args: Vec<std::ffi::OsString>) -> anyhow::Result<i32> {
     let input = child.stdin.take().context("内核没有标准输入")?;
     let output = child.stdout.take().context("内核没有标准输出")?;
     pump(std::io::stdin(), std::io::stdout(), input, output, |message| log(dir, message))?;
-    Ok(child.wait()?.code().unwrap_or(1))
+    Ok(child.wait().unwrap_or(1))
 }
 
 /// 不需要登录时只转发。Unix 直接换成真正的内核，不多留一个进程。

@@ -64,7 +64,7 @@ impl DisclaimedChild {
         }
     }
 
-    pub fn wait(&mut self) {
+    pub fn wait(&mut self) -> Option<i32> {
         match &mut self.inner {
             #[cfg(target_os = "macos")]
             Inner::Spawned { pid, reaped } => {
@@ -73,12 +73,17 @@ impl DisclaimedChild {
                     // SAFETY: 回收自己的子进程，避免留下僵尸。
                     unsafe { macos::waitpid(*pid, &mut status, 0) };
                     *reaped = true;
+                    if status & 0x7f == 0 {
+                        return Some((status >> 8) & 0xff);
+                    }
+                    return Some(128 + (status & 0x7f));
                 }
             }
             Inner::Command(child) => {
-                let _ = child.wait();
+                return child.wait().ok().and_then(|status| status.code());
             }
         }
+        None
     }
 }
 

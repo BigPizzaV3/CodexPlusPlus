@@ -173,7 +173,7 @@ it("拒绝会写坏 config 键路径的 feature 名", async () => {
   }
 });
 
-it("分页拉全量、按名称去重、按 stage 和标题排序", async () => {
+it("分页拉全量、过滤已移除开关、按名称去重并按 stage 和标题排序", async () => {
   const api = await runtime();
   const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
   const client = {
@@ -184,6 +184,7 @@ it("分页拉全量、按名称去重、按 stage 和标题排序", async () => 
           data: [
             { name: "dev_b", stage: "underDevelopment" },
             { name: "stable_z", stage: "stable" },
+            { name: "old_removed", stage: "removed" },
           ],
           nextCursor: "page-2",
         };

@@ -213,6 +213,15 @@ pub fn classify_failure(
         400 if crate::responses_namespaces::is_conflict_rejection(status, body) => {
             FailureClass::Failover
         }
+        // 第三方 Responses 上游可能只拒收 compaction_trigger / compaction，普通请求仍可用。
+        // 这类能力差异属于候选级失败，不能把模型组锁死在第一个 Responses 成员（#4039）。
+        400 | 422 if crate::protocol_proxy::compaction_input_rejected(status, body) => {
+            FailureClass::Failover
+        }
+        // 混合模型组保留 tool_search 时，不接受该客户端工具的 Responses 候选应让位给支持成员（#4037）。
+        400 | 422 if crate::protocol_proxy::tool_search_input_rejected(status, body) => {
+            FailureClass::Failover
+        }
         400 | 410 | 413 | 422 => FailureClass::ClientError,
         409 if text.contains("encrypted_agent_recovery_owner_conflict")
             || text.contains("encrypted agent items have conflicting compatible owners") =>
@@ -2969,6 +2978,24 @@ mod tests {
         let generic_409 = br#"{"error":{"message":"resource busy"}}"#;
         assert!(!is_encrypted_agent_owner_conflict(409, generic_409));
         assert_eq!(classify_failure(409, &headers, generic_409), FailureClass::Failover);
+    }
+
+    #[test]
+    fn compaction_capability_rejection_fails_over_between_model_group_members() {
+        let headers = reqwest::header::HeaderMap::new();
+        let body = br#"{"error":{"type":"invalid_request_error","message":"Model \"deepseek/deepseek-v4.1-flash-1214\" is not available on OpenAI; input items of type \"compaction\" and \"compaction_trigger\" are only supported for OpenAI-routed models"}}"#;
+        let class = classify_failure(400, &headers, body);
+        assert_eq!(class, FailureClass::Failover);
+        assert!(class.should_failover());
+    }
+
+    #[test]
+    fn tool_search_capability_rejection_fails_over_between_model_group_members() {
+        let headers = reqwest::header::HeaderMap::new();
+        let body = br#"{"error":{"type":"invalid_request_error","message":"tools[3].type tool_search is not supported by this Responses model"}}"#;
+        let class = classify_failure(400, &headers, body);
+        assert_eq!(class, FailureClass::Failover);
+        assert!(class.should_failover());
     }
 
     /// 上游 429 的重置头若给出超出 Duration 上限的数值（如单位时长或超大伪时间戳），

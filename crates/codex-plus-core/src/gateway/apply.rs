@@ -809,12 +809,6 @@ fn codex_model_metadata(
                 .collect();
             let mut fields = member_fields.first().cloned().unwrap_or_default();
             narrow_search_tool(&mut fields, &member_fields);
-            if members
-                .iter()
-                .any(|(relay, _)| crate::relay_config::upstream_rejects_tool_search(relay))
-            {
-                fields.insert("supports_search_tool".into(), json!(false));
-            }
             fields.insert("display_name".into(), json!(model.clone()));
             fields.insert("visibility".into(), json!("hide"));
             fields.insert("codex_plus_group_id".into(), Value::Null);
@@ -838,10 +832,6 @@ fn codex_model_metadata(
             // 组的推理档位取第一个成员的；Fast 要每个成员都支持才开（#2740）：
             // 请求轮到不支持的那家会被拒。成员一个都对不上时退回按组名生成的通用条目。
             let members = route::model_entry_members(gateway, binding, &model);
-            // 组里任何一家上游不认 tool_search 时都关掉（#2871）。
-            let group_rejects_search = members
-                .iter()
-                .any(|(relay, _)| crate::relay_config::upstream_rejects_tool_search(relay));
             let distinct_providers = members
                 .iter()
                 .map(|(relay, _)| relay.id.as_str())
@@ -914,9 +904,6 @@ fn codex_model_metadata(
             if codex_favorite(gateway, &relays, &model) {
                 fields.insert("codex_plus_favorite".into(), json!(true));
             }
-            if group_rejects_search {
-                fields.insert("supports_search_tool".into(), json!(false));
-            }
             insert_metadata(&mut metadata, model, fields);
             continue;
         }
@@ -951,12 +938,6 @@ fn codex_model_metadata(
                 .collect();
             let mut fields = model_fields(member_entries.first().unwrap_or(&Value::Null));
             fields.insert("codex_plus_group_id".into(), Value::Null);
-            if member_entries
-                .iter()
-                .any(|entry| entry["supports_search_tool"] == json!(false))
-            {
-                fields.insert("supports_search_tool".into(), json!(false));
-            }
             let member_fields: Vec<Map<String, Value>> =
                 member_entries.iter().map(catalog_ui_fields).collect();
             let distinct_providers = members
@@ -965,6 +946,7 @@ fn codex_model_metadata(
                 .collect::<std::collections::HashSet<_>>()
                 .len();
             narrow_chat_tools(&mut fields, &member_fields);
+            narrow_search_tool(&mut fields, &member_fields);
             narrow_image_capability(&mut fields, &member_fields);
             narrow_max_output_tokens(&mut fields, &member_fields);
             narrow_multi_agent_version(&mut fields, &member_fields, distinct_providers);
@@ -993,12 +975,6 @@ fn codex_model_metadata(
             if !all_support_fast {
                 fields.insert("service_tiers".into(), json!([]));
                 fields.insert("additional_speed_tiers".into(), json!([]));
-            }
-            if members
-                .iter()
-                .any(|(relay, _)| crate::relay_config::upstream_rejects_tool_search(relay))
-            {
-                fields.insert("supports_search_tool".into(), json!(false));
             }
             if codex_favorite(gateway, &relays, &model) {
                 fields.insert("codex_plus_favorite".into(), json!(true));
@@ -1106,23 +1082,6 @@ fn codex_model_metadata(
             }
             if codex_favorite(gateway, &relays, &model) {
                 fields.insert("codex_plus_favorite".into(), json!(true));
-            }
-            // 自动组任何一家不认 tool_search 都关掉（#2871）。
-            let rejects = relays
-                .iter()
-                .filter(|candidate| {
-                    route::relay_models(*candidate)
-                        .iter()
-                        .any(|known| known.eq_ignore_ascii_case(&model))
-                })
-                .any(|candidate| crate::relay_config::upstream_rejects_tool_search(*candidate))
-                || auto_members
-                    .iter()
-                    .any(|(candidate, _)| {
-                        crate::relay_config::upstream_rejects_tool_search(candidate)
-                    });
-            if rejects {
-                fields.insert("supports_search_tool".into(), json!(false));
             }
             insert_metadata(&mut metadata, model, fields);
             continue;
@@ -1399,10 +1358,16 @@ fn narrow_chat_tools(fields: &mut Map<String, Value>, members: &[Map<String, Val
 }
 
 fn narrow_search_tool(fields: &mut Map<String, Value>, members: &[Map<String, Value>]) {
-    if members
+    // tool_search 是客户端延迟加载 MCP 工具的能力。组里只要有一家支持，就应保留它，
+    // 由网关在请求失败时切换掉不接受该工具的候选。只有所有成员都明确关闭时才关闭组能力，
+    // 避免一个同名 Responses 备选把 Chat Completions 成员的能力一起压掉（#4037）。
+    let supports = members
         .iter()
-        .any(|m| m.get("supports_search_tool") == Some(&json!(false)))
-    {
+        .filter_map(|member| member.get("supports_search_tool").and_then(Value::as_bool))
+        .collect::<Vec<_>>();
+    if supports.iter().any(|supported| *supported) {
+        fields.insert("supports_search_tool".into(), json!(true));
+    } else if !supports.is_empty() && supports.iter().all(|supported| !*supported) {
         fields.insert("supports_search_tool".into(), json!(false));
     }
 }
@@ -7115,7 +7080,8 @@ mod tests {
         flag_off.disable_tool_search = true;
         assert_eq!(member_entry(&flag_off)["supports_search_tool"], false);
 
-        // 混合路由（Chat + Responses 共用裸名/模型组）必须收敛到 false，避免轮到 Responses 成员时 400。
+        // 混合路由（Chat + Responses 共用裸名/模型组）只要有 Chat 成员支持，就保留延迟加载能力。
+        // Responses 成员若拒收 tool_search，由网关把这次请求切到下一家。
         let mut gw_mixed = gateway.clone();
         gw_mixed
             .providers
@@ -7130,8 +7096,8 @@ mod tests {
         .unwrap();
         assert_eq!(find(&cat_mixed, "opencode-go/deepseek-v4.1-flash")["supports_search_tool"], true);
         assert_eq!(find(&cat_mixed, "deepseek-responses/deepseek-v4.1-flash")["supports_search_tool"], false);
-        assert_eq!(find(&cat_mixed, "deepseek-v4.1-flash")["supports_search_tool"], false);
-        assert_eq!(find(&cat_mixed, "group/deepseek")["supports_search_tool"], false);
+        assert_eq!(find(&cat_mixed, "deepseek-v4.1-flash")["supports_search_tool"], true);
+        assert_eq!(find(&cat_mixed, "group/deepseek")["supports_search_tool"], true);
 
         // Responses 供应商若用户显式覆写 supports_search_tool=true，网关目录也应保留用户覆写。
         let mut responses_override = responses;

@@ -5078,12 +5078,8 @@ fn upstream_compaction_item_count(body: &[u8], content_type: &str) -> Option<usi
     json_compaction_count(&json)
 }
 
-fn compaction_input_rejected(status_code: u16, body: &[u8]) -> bool {
-    if status_code != 400 && status_code != 422 {
-        return false;
-    }
-    // 只读取错误本身，避免回显请求中的 trigger 让无关参数错误触发降级。
-    let text = match serde_json::from_slice::<Value>(body) {
+fn input_rejection_error_text(body: &[u8]) -> String {
+    match serde_json::from_slice::<Value>(body) {
         Ok(json) => {
             let error = json.get("error").unwrap_or(&json);
             [
@@ -5099,36 +5095,76 @@ fn compaction_input_rejected(status_code: u16, body: &[u8]) -> bool {
         }
         Err(_) => String::from_utf8_lossy(body).into_owned(),
     }
-    .to_ascii_lowercase();
+    .to_ascii_lowercase()
+}
+
+fn unsupported_input_rejection(text: &str, marker: &str) -> bool {
+    let unrecognized = text.contains("unknown")
+        || text.contains("unrecognized")
+        || text.contains("unsupported")
+        || text.contains("unexpected")
+        || text.contains("not supported")
+        || text.contains("only supported")
+        || text.contains("only available")
+        || text.contains("not available on")
+        || text.contains("invalid type")
+        || text.contains("invalid_type")
+        || text.contains("additional propert");
+    text.contains(marker) && unrecognized
+}
+
+pub(crate) fn compaction_input_rejected(status_code: u16, body: &[u8]) -> bool {
+    if status_code != 400 && status_code != 422 {
+        return false;
+    }
+    // 只读取错误本身，避免回显请求中的 trigger 让无关参数错误触发降级。
+    let text = input_rejection_error_text(body);
     // #3101：ChatGPT 订阅共享（「ChatGPT API」上游，api.openai.com + ChatGPT 登录）按白名单收输入项，
     // compaction_trigger 不在其中；报错只列白名单、不点名被拒的项，只能按错误码认。
     // 这里只用于带 trigger 的探测请求：若真正被拒的是历史里别的项，降级重发后上游会再报同样的错，原样交回。
     if text.contains("subscription_sharing_unsupported_capability") {
         return true;
     }
-    let unrecognized = text.contains("unknown")
-        || text.contains("unrecognized")
-        || text.contains("unsupported")
-        || text.contains("unexpected")
-        || text.contains("not supported")
-        || text.contains("invalid type")
-        || text.contains("invalid_type")
-        || text.contains("additional propert");
-    text.contains(COMPACTION_TRIGGER_TYPE) && unrecognized
+    unsupported_input_rejection(&text, COMPACTION_TRIGGER_TYPE)
+}
+
+/// 只把明确拒收客户端延迟加载工具的上游错误交给模型组切换，避免把普通 400 当成可恢复错误。
+pub(crate) fn tool_search_input_rejected(status_code: u16, body: &[u8]) -> bool {
+    if status_code != 400 && status_code != 422 {
+        return false;
+    }
+    unsupported_input_rejection(&input_rejection_error_text(body), "tool_search")
 }
 
 #[cfg(test)]
 mod compaction_input_rejected_tests {
-    use super::compaction_input_rejected;
+    use super::{compaction_input_rejected, tool_search_input_rejected};
 
     /// #3371：Kimi Code 官方 Responses 拒收 compaction_trigger 时的错误正文。
     const KIMI_COMPACTION_TRIGGER_REJECTION: &[u8] = br#"{"error":{"code":"invalid_request_error","message":"invalid_request_error: invalid_request_error: input.8: item type \"compaction_trigger\" is not supported","type":"invalid_request_error"}}"#;
+    const VERCEL_COMPACTION_TRIGGER_REJECTION: &[u8] = br#"{"error":{"type":"invalid_request_error","message":"Model \"deepseek/deepseek-v4.1-flash-1214\" is not available on OpenAI; input items of type \"compaction\" and \"compaction_trigger\" are only supported for OpenAI-routed models"}}"#;
 
     #[test]
     fn kimi_official_compaction_trigger_rejection_is_recognized() {
         assert!(compaction_input_rejected(400, KIMI_COMPACTION_TRIGGER_REJECTION));
         assert!(compaction_input_rejected(422, KIMI_COMPACTION_TRIGGER_REJECTION));
         assert!(!compaction_input_rejected(401, KIMI_COMPACTION_TRIGGER_REJECTION));
+    }
+
+    #[test]
+    fn third_party_only_supported_compaction_rejection_is_recognized() {
+        assert!(compaction_input_rejected(400, VERCEL_COMPACTION_TRIGGER_REJECTION));
+        assert!(compaction_input_rejected(422, VERCEL_COMPACTION_TRIGGER_REJECTION));
+        assert!(!compaction_input_rejected(400, br#"{"error":{"message":"only supported for this request"}}"#));
+    }
+
+    #[test]
+    fn tool_search_rejection_is_recognized_without_matching_unrelated_errors() {
+        let body = br#"{"error":{"message":"tools[3].type tool_search is not supported by this Responses model"}}"#;
+        assert!(tool_search_input_rejected(400, body));
+        assert!(tool_search_input_rejected(422, body));
+        assert!(!tool_search_input_rejected(400, br#"{"error":{"message":"tool_search is required"}}"#));
+        assert!(!tool_search_input_rejected(401, body));
     }
 }
 
@@ -6789,6 +6825,13 @@ async fn open_responses_proxy_request_once(
             if !(has_more_candidates && !strict_aggregate_model) {
                 native_compaction_degraded = degrade_native_compaction_history(&mut logical_body);
             }
+        }
+        // 跨供应商的 Responses 文本压缩也不能把原供应商签发的 checkpoint 原样交给压缩模型。
+        // 该分支只由 gateway::compaction_model 在确认需要明文摘要时打开，因此同供应商原生
+        // 压缩和普通 Responses 请求仍保留原 checkpoint。
+        if text_compaction && !via_gateway {
+            native_compaction_degraded =
+                degrade_native_compaction_history(&mut logical_body);
         }
         if native_compaction_degraded > 0 {
             log_foreign_compaction_dropped(&relay, native_compaction_degraded, "bridge_placeholder");

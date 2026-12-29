@@ -58513,7 +58513,10 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       const data = Array.isArray(result?.data) ? result.data : Array.isArray(result) ? result : [];
       for (const raw of data) {
         const feature = codexPlusFeatureLabNormalizeFeature(raw);
-        if (feature && !features.has(feature.name)) features.set(feature.name, feature);
+        // 已移除的开关只保留在 app-server 的历史列表里，不再出现在 Feature Lab。
+        if (feature && feature.stage !== "removed" && !features.has(feature.name)) {
+          features.set(feature.name, feature);
+        }
       }
       const next = typeof result?.nextCursor === "string" && result.nextCursor ? result.nextCursor : null;
       if (!next || next === cursor) break;
@@ -59127,7 +59130,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       </div>
       <div class="cpl-status" role="status"></div>
       <div class="cpl-list"></div>
-      <div class="cpl-note">开发中 / 已弃用的 feature 可能让会话异常或丢失数据；已移除的写入后不一定生效，面板会回读并如实提示。中文说明由 Codex++ 补充，服务端带了说明时以服务端为准。服务端校验的能力（云端任务、真实配额）不受这里影响。</div>
+      <div class="cpl-note">开发中 / 已弃用的 feature 可能让会话异常或丢失数据。中文说明由 Codex++ 补充，服务端带了说明时以服务端为准。服务端校验的能力（云端任务、真实配额）不受这里影响。</div>
     `;
     container.replaceChildren(root);
 
@@ -59148,7 +59151,6 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
         ["beta", "Beta"],
         ["underDevelopment", "开发中"],
         ["deprecated", "已弃用"],
-        ["removed", "已移除"],
       ],
       onChange: (value) => {
         state.stage = value;
@@ -59219,7 +59221,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
         const meta = document.createElement("div");
         meta.className = "cpl-meta";
         const defaultText = feature.defaultEnabled ? "开" : "关";
-        meta.textContent = `默认${defaultText}${feature.stage === "removed" ? " · 已移除，写入后不一定生效" : ""}`;
+        meta.textContent = `默认${defaultText}`;
 
         main.append(title, desc, meta);
         if (feature.pushNote) {
@@ -59252,9 +59254,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       if (next && feature.risky) {
         const answer = await ctx.ask({
           title: `开启「${feature.title}」？`,
-          message: feature.stage === "removed"
-            ? "该 feature 已在当前版本标记为「已移除」：写入后不一定生效，生效的话行为也可能和旧版本不一样。确定要试试吗？"
-            : `该 feature 标记为「${codexPlusFeatureLabStageMeta[feature.stage]?.label || feature.stage}」，可能让会话异常或丢失数据。确定要打开吗？`,
+          message: `该 feature 标记为「${codexPlusFeatureLabStageMeta[feature.stage]?.label || feature.stage}」，可能让会话异常或丢失数据。确定要打开吗？`,
           options: [{ value: "enable", label: "仍然开启" }],
         });
         if (!answer || answer.value !== "enable") return;
