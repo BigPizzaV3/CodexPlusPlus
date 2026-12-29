@@ -179,8 +179,8 @@ export function TrayPanel() {
   };
   const loadSettings = async () => {
     try {
-      const result = await invoke<{ settings?: TraySettings }>("load_settings");
-      if (result.settings) setSettings(result.settings);
+      const result = await invoke<TraySettings>("load_tray_settings");
+      if (Array.isArray(result.relayProfiles)) setSettings(result);
     } catch {
       // 同上。
     }
@@ -188,7 +188,7 @@ export function TrayPanel() {
   const loadGateway = async () => {
     const sequence = ++gatewaySequence.current;
     try {
-      const result = await invoke<GatewayResult>("load_gateway");
+      const result = await invoke<GatewayResult>("load_tray_gateway");
       if (sequence !== gatewaySequence.current || result.status !== "ok"
         || !result.gateway || !Array.isArray(result.pool) || typeof result.helperRunning !== "boolean") return null;
       setPayload(result as GatewayPayload);

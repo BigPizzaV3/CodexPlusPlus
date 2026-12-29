@@ -118,6 +118,13 @@ pub trait BridgeSettingsService: Send + Sync {
         cached_route_declared(route)
     }
 
+    /// 该路由是否由指定的启用中、清单有效的拓展包声明。
+    /// 公开桥接请求会在这里再次核对清单，不能只依赖 renderer 里可被修改的副本。
+    fn extension_route_permission(&self, extension_id: &str, route: &str) -> Option<bool> {
+        crate::user_scripts::default_user_script_manager()
+            .route_permission_for_extension(extension_id, route)
+    }
+
     /// 虚拟账号（本地 ChatGPT 兼容后端）当前是否实际生效；测试可覆盖。
     fn chatgpt_compat_active(&self) -> bool {
         crate::chatgpt_compat_apply::enabled_for(&self.codex_home_dir())
@@ -525,8 +532,40 @@ async fn fetch_proxy_status(
 pub async fn handle_bridge_request(
     ctx: BridgeContext,
     path: &str,
-    payload: Value,
+    mut payload: Value,
 ) -> serde_json::Value {
+    let bridge_kind = payload
+        .as_object_mut()
+        .and_then(|object| object.remove("__codexPlusBridgeKind"))
+        .and_then(|value| value.as_str().map(str::to_owned));
+    let extension_id = payload
+        .as_object_mut()
+        .and_then(|object| object.remove("__codexPlusExtensionId"))
+        .and_then(|value| {
+            value
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        });
+    let _ = payload
+        .as_object_mut()
+        .and_then(|object| object.remove("__codexPlusExtensionManifest"));
+    if bridge_kind.as_deref() == Some("extension") {
+        let Some(extension_id) = extension_id.as_deref() else {
+            return json!({ "status": "failed", "message": "拓展桥接请求缺少扩展身份" });
+        };
+        if !extension_route_is_public(path) {
+            return json!({ "status": "failed", "message": "该路由未开放给拓展" });
+        }
+        if ctx
+            .settings
+            .extension_route_permission(extension_id, path)
+            .is_some_and(|allowed| !allowed)
+        {
+            return json!({ "status": "failed", "message": "拓展未在清单 permissions.routes 里声明该路由" });
+        }
+    }
     let started = Instant::now();
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "bridge.request",
@@ -1278,6 +1317,42 @@ pub async fn handle_bridge_request(
         }),
     );
     response
+}
+
+/// 与 renderer 的公开拓展路由白名单保持一致。这里必须有 Rust 侧复核，不能只信任
+/// 注入脚本中的 Set，因为页面脚本可以被同一 renderer 中的其它代码修改。
+fn extension_route_is_public(path: &str) -> bool {
+    matches!(
+        path,
+        "/diagnostics/log"
+            | "/thread-usage-history"
+            | "/usage/history"
+            | "/usage/executions"
+            | "/usage/execution-detail"
+            | "/usage/archive"
+            | "/archived-thread"
+            | "/export-markdown"
+            | "/user-scripts/list"
+            | "/cdp/targets"
+            | "/cdp/evaluate"
+            | "/system/cursor-position"
+            | "/request-log/recent"
+            | "/proxy-status"
+            | "/thread-usage-live"
+            | "/backend/status"
+            | "/settings/public"
+            | "/provider-prices/public"
+            | "/model-catalog/public"
+            | "/agent-pet/catalog"
+            | "/agent-pet/image"
+            | "/agent-pet/sound"
+            | "/agent-pet/import-sound"
+            | "/whale/media"
+            | "/whale/full"
+            | "/whale/history"
+            | "/whale/session"
+            | "/image-overlay/image"
+    )
 }
 
 #[derive(Default)]

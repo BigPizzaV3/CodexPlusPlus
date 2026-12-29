@@ -1,3 +1,11 @@
+  window.__codexPlusHostBridgeReady = typeof codexPlusAuthorizeHostBridge === "function"
+    ? codexPlusAuthorizeHostBridge()
+    : false;
+  window.addEventListener("codex-plus-load-user-scripts", () => {
+    codexPlusHostBridge("/user-scripts/load", {}).then((result) => {
+      if (result?.status === "failed") console.warn("[Codex++] user scripts:", result.message);
+    }).catch((error) => console.warn("[Codex++] user scripts:", error));
+  });
   installCodexConfigReadDeadline();
   void installCodexForkReadinessFallback();
   installCodexForkStatsigFallback();

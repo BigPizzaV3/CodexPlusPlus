@@ -149,10 +149,12 @@
     window.__codexPlusRegistryLog.push(entry);
     if (window.__codexPlusRegistryLog.length > 200) window.__codexPlusRegistryLog.shift();
     try {
-      window.__codexSessionDeleteBridge?.("/diagnostics/log", {
-        event: "extension_registry",
-        detail: entry,
-      })?.catch?.(() => {});
+      if (typeof codexPlusHostBridge === "function") {
+        codexPlusHostBridge("/diagnostics/log", {
+          event: "extension_registry",
+          detail: entry,
+        })?.catch?.(() => {});
+      }
     } catch {}
   }
 
@@ -243,9 +245,11 @@
         Promise.resolve(sendCodexPlusDiagnostic("extension.kernel_failure", detail)).catch(() => {});
         return;
       }
-      window.__codexSessionDeleteBridge?.("/diagnostics/log", {
-        event: "extension.kernel_failure",
-        detail,
-      })?.catch?.(() => {});
+      if (typeof codexPlusHostBridge === "function") {
+        codexPlusHostBridge("/diagnostics/log", {
+          event: "extension.kernel_failure",
+          detail,
+        })?.catch?.(() => {});
+      }
     } catch {}
   }

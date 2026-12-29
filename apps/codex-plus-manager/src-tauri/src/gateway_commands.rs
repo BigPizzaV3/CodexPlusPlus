@@ -1491,7 +1491,19 @@ fn notify_codex_model_catalog_changed() {
 /// 界面每隔几秒轮询一次：读设置、gateway.json、检查各 Agent 配置漂移都是文件 IO，
 /// 放到阻塞线程池里做，不占主线程。返回格式不变。
 #[tauri::command]
-pub async fn load_gateway(rescan_agents: Option<bool>) -> CommandResult<Option<GatewayPayload>> {
+pub async fn load_gateway(
+    window: tauri::WebviewWindow,
+    rescan_agents: Option<bool>,
+) -> CommandResult<Option<GatewayPayload>> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return failed("请从管理器主窗口操作。", None);
+    }
+    load_gateway_impl(rescan_agents).await
+}
+
+pub(crate) async fn load_gateway_impl(
+    rescan_agents: Option<bool>,
+) -> CommandResult<Option<GatewayPayload>> {
     match tauri::async_runtime::spawn_blocking(move || {
         if rescan_agents == Some(true) {
             *INSTALLED_AGENTS.lock().unwrap_or_else(|err| err.into_inner()) = None;
@@ -1501,6 +1513,18 @@ pub async fn load_gateway(rescan_agents: Option<bool>) -> CommandResult<Option<G
         Ok(result) => result,
         Err(error) => failed(&format!("读取网关状态失败：{error}"), None),
     }
+}
+
+/// 托盘面板使用的网关快照。与主窗口共用构造逻辑，但清除每个 Agent 的本地访问令牌。
+#[tauri::command]
+pub async fn load_tray_gateway() -> CommandResult<Option<GatewayPayload>> {
+    let mut result = load_gateway_impl(None).await;
+    if let Some(payload) = result.payload.as_mut() {
+        for binding in payload.gateway.bindings.values_mut() {
+            binding.token.clear();
+        }
+    }
+    result
 }
 
 /// #3625：仅恢复已配置的监听。不能借「启动」重写第一个 Agent 的配置或重置令牌。
@@ -5448,7 +5472,7 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
     }
     let run = || -> Result<serde_json::Value, String> {
         Ok(match command {
-            "load_gateway" => to_value(tauri::async_runtime::block_on(load_gateway(None))),
+            "load_gateway" => to_value(tauri::async_runtime::block_on(load_gateway_impl(None))),
             "probe_provider_row_billing" => {
                 let id: String = arg(&args, "id")?;
                 let direct: bool = arg(&args, "direct")?;

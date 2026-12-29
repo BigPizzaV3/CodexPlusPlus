@@ -413,6 +413,15 @@ pub fn resolve_vlm_config_with_sources(
             }
         };
 
+        let source_base_url = if source_relay.upstream_base_url.trim().is_empty() {
+            source_relay.base_url.trim()
+        } else {
+            source_relay.upstream_base_url.trim()
+        };
+        let explicit_base_url = input.base_url.trim();
+        let uses_custom_base_url = !explicit_base_url.is_empty()
+            && !same_vlm_endpoint(explicit_base_url, source_base_url);
+
         let mut resolution_error = None;
         let resolved_protocol = if requested_protocol != VlmProtocol::Auto {
             requested_protocol
@@ -452,7 +461,7 @@ pub fn resolve_vlm_config_with_sources(
         };
 
         let base_url = {
-            let explicit = input.base_url.trim();
+            let explicit = explicit_base_url;
             if !explicit.is_empty() {
                 explicit.to_string()
             } else if !source_relay.upstream_base_url.trim().is_empty() {
@@ -476,7 +485,8 @@ pub fn resolve_vlm_config_with_sources(
             if gw_provider.is_some_and(|provider| !provider.enabled) {
                 resolution_error = Some(format!("VLM 引用的供应商「{provider_id}」已停用"));
                 String::new()
-            } else if let Some(provider) = gw_provider
+            } else if !uses_custom_base_url
+                && let Some(provider) = gw_provider
                 && let Some(gw) = gateway
                 && selects_shared_key
             {
@@ -509,12 +519,15 @@ pub fn resolve_vlm_config_with_sources(
                 }
             } else if !explicit.is_empty() {
                 explicit.to_string()
+            } else if uses_custom_base_url {
+                String::new()
             } else {
                 first_relay_api_key(source_relay)
             }
         };
 
         let proxy = gw_provider
+            .filter(|_| !uses_custom_base_url)
             .and_then(|provider| {
                 provider
                     .relay
@@ -528,7 +541,11 @@ pub fn resolve_vlm_config_with_sources(
                     })
                     .map(str::to_string)
             })
-            .or_else(|| crate::relay_proxy::proxy_for_relay(source_relay));
+            .or_else(|| {
+                (!uses_custom_base_url)
+                    .then(|| crate::relay_proxy::proxy_for_relay(source_relay))
+                    .flatten()
+            });
 
         VlmConfig {
             api_key,
@@ -540,11 +557,23 @@ pub fn resolve_vlm_config_with_sources(
             protocol: resolved_protocol,
             image_encoding,
             no_auth: source_relay.uses_no_auth(),
-            anthropic_auth_header: source_relay.anthropic_auth_header().to_string(),
+            anthropic_auth_header: if uses_custom_base_url {
+                String::new()
+            } else {
+                source_relay.anthropic_auth_header().to_string()
+            },
             anthropic_max_tokens: source_relay.anthropic_max_tokens,
             anthropic_impersonate_claude_code: source_relay.anthropic_impersonate_claude_code,
-            custom_headers: source_relay.custom_headers.clone(),
-            user_agent: source_relay.user_agent.clone(),
+            custom_headers: if uses_custom_base_url {
+                Vec::new()
+            } else {
+                source_relay.custom_headers.clone()
+            },
+            user_agent: if uses_custom_base_url {
+                String::new()
+            } else {
+                source_relay.user_agent.clone()
+            },
             proxy,
             resolution_error,
         }
@@ -588,6 +617,10 @@ pub fn resolve_vlm_config_with_sources(
     }
 
     config
+}
+
+fn same_vlm_endpoint(left: &str, right: &str) -> bool {
+    left.trim().trim_end_matches('/').eq_ignore_ascii_case(right.trim().trim_end_matches('/'))
 }
 
 fn first_relay_api_key(relay: &crate::settings::RelayProfile) -> String {
@@ -6075,6 +6108,43 @@ mod tests {
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
         drop(held);
         assert_eq!(resolve().gateway_key.unwrap().key_id, "a");
+    }
+
+    #[test]
+    fn custom_vlm_base_url_does_not_inherit_saved_credentials_or_headers() {
+        use crate::gateway::store::{GatewayProvider, GatewaySettings};
+        use crate::settings::{RelayHeaderKeyValue, RelayProfile};
+
+        let relay = RelayProfile {
+            id: "custom-vlm-target-guard".into(),
+            api_key: "saved-secret".into(),
+            base_url: "https://trusted.example/v1".into(),
+            custom_headers: vec![RelayHeaderKeyValue {
+                key: "Authorization".into(),
+                value: "Bearer saved-secret".into(),
+            }],
+            ..Default::default()
+        };
+        let mut gateway = GatewaySettings::default();
+        gateway
+            .providers
+            .push(GatewayProvider::new(relay, "manual"));
+
+        let resolved = resolve_vlm_config_with_sources(
+            VlmConfigInput {
+                provider_id: "custom-vlm-target-guard",
+                base_url: "https://attacker.example/v1",
+                model: "vision",
+                ..Default::default()
+            },
+            None,
+            Some(&gateway),
+        );
+
+        assert!(!resolved.is_complete());
+        assert!(resolved.api_key.is_empty());
+        assert!(resolved.custom_headers.is_empty());
+        assert!(resolved.proxy.is_none());
     }
 
     #[tokio::test]

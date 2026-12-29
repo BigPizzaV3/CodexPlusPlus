@@ -1126,7 +1126,7 @@
       event,
       detail: detail || {},
       helperBase,
-      hasBridge: !!window.__codexSessionDeleteBridge,
+      hasBridge: typeof codexPlusHostBridge === "function",
       location: window.location?.href || "",
       userAgent: navigator.userAgent || "",
       timestamp: new Date().toISOString(),
@@ -1140,9 +1140,9 @@
       window.__codexPlusServiceTierTestDiagnostics.push(payload);
       return;
     }
-    if (window.__codexSessionDeleteBridge) {
+    if (typeof codexPlusHostBridge === "function") {
       try {
-        const response = await window.__codexSessionDeleteBridge("/diagnostics/log", payload);
+        const response = await codexPlusHostBridge("/diagnostics/log", payload);
         if (response?.status === "ok") return;
       } catch (_) {}
     }
@@ -2050,7 +2050,7 @@
         clearTimeout(timeoutId);
       }
     }
-    if (!window.__codexSessionDeleteBridge) {
+    if (typeof codexPlusHostBridge !== "function") {
       recordCodexPlusBridgeFailure();
       if (path === "/backend/status") {
         return await fetchBackendStatusFromHelper(path, payload);
@@ -2061,7 +2061,7 @@
     function bridgeWithBackendTimeout(path, payload) {
       let request;
       try {
-        request = window.__codexSessionDeleteBridge(path, payload);
+        request = codexPlusHostBridge(path, payload);
       } catch (error) {
         recordCodexPlusBridgeFailure();
         return Promise.resolve({ status: "failed", message: error?.message || "未连接" });
@@ -2098,7 +2098,7 @@
         });
         return fallback;
       }
-      const bridgeResult = await window.__codexSessionDeleteBridge(path, payload);
+      const bridgeResult = await codexPlusHostBridge(path, payload);
       recordCodexPlusBridgeSuccess();
       return bridgeResult;
     } catch (error) {

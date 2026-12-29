@@ -115,6 +115,32 @@
   const codexPlusExtensionCallCache = new Map();
   const codexPlusExtensionCallCacheLimit = 64;
 
+  function codexPlusBridgePayload(payload, kind, extension) {
+    const body = payload && typeof payload === "object" && !Array.isArray(payload)
+      ? { ...payload }
+      : { value: payload };
+    if (kind === "extension") {
+      body.__codexPlusExtensionId = extension?.id || "";
+      body.__codexPlusExtensionManifest = extension?.hasManifest === true;
+    }
+    return body;
+  }
+
+  function codexPlusAuthorizeHostBridge() {
+    const bridge = window.__codexSessionDeleteBridge;
+    const register = bridge?.__codexPlusRegisterHostToken;
+    if (typeof register !== "function" || register(codexPlusHostToken) !== true) return false;
+    try { delete bridge.__codexPlusRegisterHostToken; } catch {}
+    return true;
+  }
+
+  /** 内置页面和 Codex++ 自己的注入逻辑使用的桥接入口。没有挂到 window，第三方脚本不能伪造 host 调用。 */
+  function codexPlusHostBridge(route, payload = {}) {
+    const bridge = window.__codexSessionDeleteBridge;
+    if (typeof bridge !== "function") return Promise.reject(new Error("Codex 页面尚未连接，请稍后重试"));
+    return Promise.resolve(bridge(route, codexPlusBridgePayload(payload, "host"), codexPlusHostToken, "host"));
+  }
+
   function codexPlusExtensionCallCacheKey(route, payload) {
     try {
       return `${route}\u0000${JSON.stringify(payload ?? {})}`;
@@ -167,12 +193,18 @@
       return Promise.reject(new Error(`未开放的路由：${route}`));
     }
     const bridge = window.__codexSessionDeleteBridge;
-    if (typeof bridge !== "function") {
-      return Promise.reject(new Error("Codex 页面尚未连接，请稍后重试"));
-    }
+    if (typeof bridge !== "function") return Promise.reject(new Error("Codex 页面尚未连接，请稍后重试"));
+    const caller = options?.__codexPlusExtensionContext;
+    const scriptKey = caller?.scriptKey || codexPlusCurrentExtensionScriptKey(options);
+    const manifest = caller?.manifest || (scriptKey ? codexPlusExtensionManifest(scriptKey) : null);
+    const extensionPayload = codexPlusBridgePayload(payload, "extension", {
+      id: caller?.extensionId || manifest?.id || "",
+      hasManifest: caller ? caller.hasManifest : Boolean(manifest),
+    });
     const windowMs = codexPlusExtensionCoalesceWindowMs.get(route);
-    const cacheKey = windowMs ? codexPlusExtensionCallCacheKey(route, payload) : "";
-    if (!windowMs || !cacheKey) return codexPlusExtensionCallOnce(route, payload, options, bridge);
+    const privilegedBridge = (bridgeRoute, bridgePayload) => bridge(bridgeRoute, bridgePayload, codexPlusHostToken, "extension");
+    const cacheKey = windowMs ? codexPlusExtensionCallCacheKey(route, extensionPayload) : "";
+    if (!windowMs || !cacheKey) return codexPlusExtensionCallOnce(route, extensionPayload, options, privilegedBridge);
     const now = Date.now();
     const scheduler = route === "/proxy-status" ? window.__codexPlusReadScheduler : null;
     const statusVersion = scheduler?.statusVersion?.();
@@ -181,7 +213,7 @@
     const staleStatus = scheduler && entry?.settled &&
       (entry.statusVersion !== statusVersion || (scheduler.active() && now - entry.at >= 1000));
     if (!entry || now - entry.at >= windowMs || staleStatus) {
-      const fresh = { at: now, windowMs, statusVersion, settled: false, request: codexPlusExtensionBridgeRequest(route, payload, bridge) };
+      const fresh = { at: now, windowMs, statusVersion, settled: false, request: codexPlusExtensionBridgeRequest(route, extensionPayload, privilegedBridge) };
       entry = fresh;
       codexPlusExtensionCallCacheStore(cacheKey, fresh);
       // 失败不留在缓存里：否则一次偶发错误会在一个窗口内被放大给所有轮询者。
@@ -251,6 +283,7 @@
    * 第三方脚本无法获取这些 Symbol，因此无法通过 options.scriptKey 伪造 builtin:* 归属。
    */
   const codexPlusBuiltinContextToken = Symbol("codexPlusBuiltinContext");
+  const codexPlusExtensionContextToken = Symbol("codexPlusExtensionContext");
   const codexPlusPublicApiToken = Symbol("codexPlusPublicApi");
 
   function codexPlusMarkPublicExtensionOptions(options) {

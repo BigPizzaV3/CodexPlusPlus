@@ -704,9 +704,13 @@ fn handle_build_prompt_link(payload: &Value) -> Result<Value, String> {
 
 #[tauri::command]
 pub async fn resource_import_request(
+    window: tauri::WebviewWindow,
     action: String,
     payload: Option<Value>,
 ) -> Result<Value, String> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return Err("请从管理器主窗口操作。".to_string());
+    }
     let payload = payload.unwrap_or(Value::Null);
     match action.as_str() {
         "loadPending" => {

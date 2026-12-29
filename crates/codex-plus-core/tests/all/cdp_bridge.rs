@@ -1,6 +1,6 @@
 use base64::Engine;
 use codex_plus_core::assets;
-use codex_plus_core::bridge::{self, BRIDGE_BINDING_NAME};
+use codex_plus_core::bridge::{self, BRIDGE_BINDING_NAME, BRIDGE_CAPABILITY_FIELD};
 use codex_plus_core::cdp::{
     CdpTarget, is_avatar_overlay_page_target, is_primary_codex_page_target,
     is_quick_chat_page_target, list_targets, pick_injectable_codex_page_target, pick_page_target,
@@ -15,8 +15,8 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::process::Command;
-use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, oneshot};
@@ -35,7 +35,7 @@ fn target(id: &str, kind: &str, title: &str, url: &str, websocket_url: Option<&s
 
 #[test]
 fn bridge_script_defines_expected_globals_and_binding() {
-    let script = bridge::build_bridge_script(BRIDGE_BINDING_NAME);
+    let script = bridge::build_bridge_script(BRIDGE_BINDING_NAME, "test-capability");
 
     assert!(script.contains("window.__codexSessionDeleteBridge"));
     assert!(script.contains("window.__codexSessionDeleteResolve"));
@@ -44,6 +44,9 @@ fn bridge_script_defines_expected_globals_and_binding() {
     assert!(script.contains("previousCallbacks"));
     assert!(script.contains("桥接已重新连接"));
     assert!(script.contains("Number.isFinite(window.__codexSessionDeleteSeq)"));
+    assert!(script.contains("__codexPlusRegisterHostToken"));
+    assert!(script.contains("桥接请求未通过宿主授权"));
+    assert!(script.contains("authorization !== hostToken"));
 }
 
 /// Codex++ 设置页的分组导航（40-backend-settings.js）：左栏列哪些分组、切换与记住选择。
@@ -112,7 +115,9 @@ fn injection_script_retries_sidebar_nav_after_startup() {
 fn injection_script_preserves_legacy_native_marketplace_display_names() {
     let script = assets::injection_script(57321);
 
-    assert!(script.contains(r#"name === "codex-plus-curated" || name === "openai-curated-remote""#));
+    assert!(
+        script.contains(r#"name === "codex-plus-curated" || name === "openai-curated-remote""#)
+    );
     assert!(script.contains("OpenAI插件5(Codex++)"));
 }
 
@@ -520,26 +525,22 @@ fn official_login_usage_alert_setting_controls_renderer_injection() {
         }
     };
 
-    assert!(assets::injection_script_with_settings(
-        57321,
-        &settings(RelayMode::Official, true, false)
-    )
-    .contains("window.__CODEX_PLUS_HIDE_OFFICIAL_USAGE_ALERT__ = false;"));
-    assert!(assets::injection_script_with_settings(
-        57321,
-        &settings(RelayMode::Official, false, true)
-    )
-    .contains("window.__CODEX_PLUS_HIDE_OFFICIAL_USAGE_ALERT__ = true;"));
-    assert!(assets::injection_script_with_settings(
-        57321,
-        &settings(RelayMode::Official, false, false)
-    )
-    .contains("window.__CODEX_PLUS_HIDE_OFFICIAL_USAGE_ALERT__ = false;"));
-    assert!(assets::injection_script_with_settings(
-        57321,
-        &settings(RelayMode::PureApi, true, false)
-    )
-    .contains("window.__CODEX_PLUS_HIDE_OFFICIAL_USAGE_ALERT__ = false;"));
+    assert!(
+        assets::injection_script_with_settings(57321, &settings(RelayMode::Official, true, false))
+            .contains("window.__CODEX_PLUS_HIDE_OFFICIAL_USAGE_ALERT__ = false;")
+    );
+    assert!(
+        assets::injection_script_with_settings(57321, &settings(RelayMode::Official, false, true))
+            .contains("window.__CODEX_PLUS_HIDE_OFFICIAL_USAGE_ALERT__ = true;")
+    );
+    assert!(
+        assets::injection_script_with_settings(57321, &settings(RelayMode::Official, false, false))
+            .contains("window.__CODEX_PLUS_HIDE_OFFICIAL_USAGE_ALERT__ = false;")
+    );
+    assert!(
+        assets::injection_script_with_settings(57321, &settings(RelayMode::PureApi, true, false))
+            .contains("window.__CODEX_PLUS_HIDE_OFFICIAL_USAGE_ALERT__ = false;")
+    );
 }
 
 #[test]
@@ -838,7 +839,9 @@ fn image_overlay_extension_installs_from_data_uri() {
     assert!(!script.contains("JSON.stringify(source)"));
     assert!(overlay_script.contains("zIndex: String(wallpaperLayer)"));
     // #2813：祖先带 translate/transform 时 fixed 背景会退化为元素局部坐标，受影响表面改按视口换算。
-    assert!(overlay_script.contains("[paint.transform, paint.translate, paint.scale, paint.rotate]"));
+    assert!(
+        overlay_script.contains("[paint.transform, paint.translate, paint.scale, paint.rotate]")
+    );
     assert!(overlay_script.contains(
         "background-attachment:scroll!important;background-size:${geometry.size}!important"
     ));
@@ -900,7 +903,10 @@ fn dream_skin_is_an_optional_renderer_module_and_remembers_legacy_choices() {
     assert!(!settings.dream_skin_installed());
     assert!(!script().contains(module));
     assert!(!script().contains(engine));
-    assert!(script().contains("function codexPlusDreamSkinPageRender("), "保留安装入口");
+    assert!(
+        script().contains("function codexPlusDreamSkinPageRender("),
+        "保留安装入口"
+    );
 
     settings.codex_app_dream_skin_installed = Some(true);
     let installed = assets::injection_script_with_settings(57321, &settings);
@@ -909,13 +915,22 @@ fn dream_skin_is_an_optional_renderer_module_and_remembers_legacy_choices() {
 
     settings.codex_app_dream_skin_installed = None;
     settings.codex_app_dream_skin_theme_config.name = "My Custom Theme".into();
-    assert!(settings.dream_skin_installed(), "保留旧版未开启的自定义主题");
+    assert!(
+        settings.dream_skin_installed(),
+        "保留旧版未开启的自定义主题"
+    );
     settings.codex_app_dream_skin_installed = Some(false);
     let removed = assets::injection_script_with_settings(57321, &settings);
     assert!(!removed.contains(module));
-    assert!(!removed.contains("My Custom Theme"), "卸载状态不再把私有主题配置发送到页面");
+    assert!(
+        !removed.contains("My Custom Theme"),
+        "卸载状态不再把私有主题配置发送到页面"
+    );
     settings.codex_app_dream_skin_enabled = true;
-    assert!(settings.dream_skin_installed(), "仍支持用户显式打开原有开关");
+    assert!(
+        settings.dream_skin_installed(),
+        "仍支持用户显式打开原有开关"
+    );
     assert!(assets::injection_script_with_settings(57321, &settings).contains(engine));
 }
 
@@ -980,9 +995,9 @@ fn injection_script_installs_dream_skin_from_backend_settings() {
     assert!(script.contains("function refreshDreamSkin()"));
     // 外部运行时：设置读到且明确关闭 / 暂停才清理；没读到时不清理（#2680）。
     assert!(script.contains("function dreamSkinRefreshAction("));
-    assert!(script.contains(
-        "if (backendLoaded) return enabled && !paused ? \"ensure\" : \"cleanup\";"
-    ));
+    assert!(
+        script.contains("if (backendLoaded) return enabled && !paused ? \"ensure\" : \"cleanup\";")
+    );
     assert!(script.contains("if (action === \"cleanup\") {"));
     assert!(script.contains("window.__CODEX_PLUS_DREAM_SKIN_RUNTIME_REVISION__"));
     assert!(script.contains("window.__CODEX_PLUS_DREAM_SKIN_ART_SIGNATURE__"));
@@ -1089,7 +1104,9 @@ fn injection_script_fetches_ads_without_bridge() {
     assert!(script.contains("cacheBustCodexPlusAdUrl"));
     assert!(script.contains("Date.now()"));
     assert!(script.contains("ads.codexpp.cc/ads.json"));
-    assert!(!script.contains("codexPlusAds = normalizeCodexPlusAds(await postJson(\"/ads\", {}));"));
+    assert!(
+        !script.contains("codexPlusAds = normalizeCodexPlusAds(await postJson(\"/ads\", {}));")
+    );
 }
 
 #[test]
@@ -1211,7 +1228,9 @@ fn injection_script_menu_exposes_stepwise_switch_and_syncs_panel() {
     assert!(script.contains("window.__codexStepwisePanel?.syncSettings"));
     // 开关改了由内置拓展「下一步建议」订阅 settings/changed 让悬浮球重算，写进后端后再重读设置。
     assert!(script.contains("function codexPlusStepwiseExtension"));
-    assert!(script.contains("codexPlusAlignWith(ctx, () => syncStepwisePanel(), { settings: true });"));
+    assert!(
+        script.contains("codexPlusAlignWith(ctx, () => syncStepwisePanel(), { settings: true });")
+    );
     assert!(script.contains("emitCodexPlusSettingsChanged(key, value, true)"));
     assert!(script.contains("if (patch?.enabled === true)"));
     assert!(script.contains("activateRuntime();"));
@@ -1239,8 +1258,10 @@ fn stepwise_keeps_settings_sync_alive_when_features_are_disabled() {
     assert!(script.contains("function scheduleSettingsSync("));
     assert!(script.contains("await reloadSettings();"));
     assert!(script.contains("scheduleSettingsSync();"));
-    assert!(script
-        .contains("if (state.settingsSyncTimer) window.clearTimeout(state.settingsSyncTimer);"));
+    assert!(
+        script
+            .contains("if (state.settingsSyncTimer) window.clearTimeout(state.settingsSyncTimer);")
+    );
     assert!(!script.contains("function stopRuntime() {\n    if (state.settingsSyncTimer)"));
 }
 
@@ -1336,8 +1357,11 @@ fn stepwise_manual_mode_waits_for_refresh_while_auto_mode_reuses_successful_cach
         "if (generationMode === \"manual\" && !manualResultVisible && !manualRequestPending) {"
     ));
     assert!(script.contains("} else if (manualRequestPending) {"));
-    assert!(script
-        .contains("if (normalizedMode === \"manual\" && options.userInitiated !== true) return;"));
+    assert!(
+        script.contains(
+            "if (normalizedMode === \"manual\" && options.userInitiated !== true) return;"
+        )
+    );
     assert!(script.contains("state.bridgeStatus = \"manual-ready\";"));
     assert!(script.contains("title: \"当前为手动模式\","));
     assert!(script.contains("state: \"manual\","));
@@ -1354,14 +1378,19 @@ fn stepwise_generation_mode_is_shared_through_backend_settings() {
 
     assert!(script.contains("bridgeCall(\"/settings/set\", {"));
     assert!(script.contains("codexAppStepwiseGenerationMode: nextMode"));
-    assert!(script
-        .contains("Object.prototype.hasOwnProperty.call(normalizedPatch, \"generationMode\")"));
+    assert!(
+        script
+            .contains("Object.prototype.hasOwnProperty.call(normalizedPatch, \"generationMode\")")
+    );
     assert!(script.contains("settingsSyncEpoch += 1;"));
     assert!(
         script.contains("pendingSettingsPatch = { ...pendingSettingsPatch, ...normalizedPatch };")
     );
-    assert!(script
-        .contains("if (!Object.prototype.hasOwnProperty.call(nextSettings, \"generationMode\"))"));
+    assert!(
+        script.contains(
+            "if (!Object.prototype.hasOwnProperty.call(nextSettings, \"generationMode\"))"
+        )
+    );
     assert!(script.contains("nextSettings.generationMode = stepwiseGenerationMode();"));
 }
 
@@ -1391,8 +1420,11 @@ fn stepwise_releases_only_the_stale_request_that_still_owns_pending_state() {
     assert!(script.contains("state.bridgePendingRequestId = 0;"));
     assert!(script.contains("if (state.bridgeStatus === \"pending\") {"));
     assert!(script.contains("state.bridgeStatus = \"idle\";"));
-    assert!(!script
-        .contains("if (!requestCurrent()) return;\n        if (state.bridgePendingHash === key)"));
+    assert!(
+        !script.contains(
+            "if (!requestCurrent()) return;\n        if (state.bridgePendingHash === key)"
+        )
+    );
 }
 
 #[test]
@@ -1400,7 +1432,9 @@ fn stepwise_rejects_generation_results_after_the_answer_identity_changes() {
     let script = assets::stepwise_script();
 
     assert!(script.contains("bridgeActiveKey: \"\","));
-    assert!(script.contains("const requestAssistantMessageId = requestContext.assistantMessageId;"));
+    assert!(
+        script.contains("const requestAssistantMessageId = requestContext.assistantMessageId;")
+    );
     assert!(script.contains("&& contextMatches(requestContext)"));
     assert!(
         script.contains("&& state.activeContext.assistantMessageId === requestAssistantMessageId")
@@ -1456,8 +1490,11 @@ fn stepwise_records_only_real_bridge_generation_requests() {
     assert_eq!(script.matches("bridge:generate-request").count(), 1);
     assert!(script.contains("function requestBridgeStepwise(key, userText, assistantText, requestMode = stepwiseGenerationMode(), options = {})"));
     assert!(script.contains("if (!stepwiseEnabled() || !key || state.bridgePendingHash === key || state.bridgeCache.has(key)) return;"));
-    assert!(script
-        .contains("if (normalizedMode === \"manual\" && options.userInitiated !== true) return;"));
+    assert!(
+        script.contains(
+            "if (normalizedMode === \"manual\" && options.userInitiated !== true) return;"
+        )
+    );
     assert!(script.contains("pushDiagnostic(\"bridge:generate-request\""));
 }
 
@@ -2168,8 +2205,11 @@ fn stepwise_keeps_context_stable_during_passive_scrolling() {
     assert!(script.contains("latestTurnAnchor: null,"));
     assert!(script.contains("function latestConversationTurnByKey(turns)"));
     assert!(script.contains("function nextLatestTurnAnchor(previous, turns, sessionId)"));
-    assert!(script
-        .contains("const sameSession = Boolean(sessionId) && previous?.sessionId === sessionId;"));
+    assert!(
+        script.contains(
+            "const sameSession = Boolean(sessionId) && previous?.sessionId === sessionId;"
+        )
+    );
     assert!(script.contains(
         "if (sameSession && compareConversationTurnKeys(mounted.turnKey, previous.turnKey) < 0) return previous;"
     ));
@@ -2367,8 +2407,10 @@ fn injection_script_defers_backend_mapped_toggles_until_settings_load() {
     let script = assets::injection_script(57321);
 
     assert!(script.contains("const codexPlusBackendMappedSettings = new Set"));
-    assert!(script
-        .contains("codexPlusBackendMappedSettings.has(key) && !codexPlusBackendSettingsLoaded"));
+    assert!(
+        script
+            .contains("codexPlusBackendMappedSettings.has(key) && !codexPlusBackendSettingsLoaded")
+    );
     assert!(script.contains("button.dataset.pending = String(waitsForBackend)"));
     assert!(script.contains(
         "button.disabled = waitsForBackend || button.dataset.relayUnneeded === \"true\""
@@ -2853,7 +2895,9 @@ fn injection_script_heartbeat_syncs_backend_settings() {
     assert!(script.contains("function syncBackendSettingsFromHeartbeat"));
     assert!(script.contains("syncBackendSettingsInFlight"));
     assert!(script.contains("void syncBackendSettingsFromHeartbeat().then((loaded) =>"));
-    assert!(script.contains("if (loaded && codexPlusBackendGeneration === window.__codexPlusBackendGeneration)"));
+    assert!(script.contains(
+        "if (loaded && codexPlusBackendGeneration === window.__codexPlusBackendGeneration)"
+    ));
     // 跟着设置走的功能由内置拓展订阅 settings/loaded（对话宽度开关变了就重算宽度）。
     // 心跳还带上变了的设置字段名，并比较供应商发 relayProfile/switched、modelCatalog/changed。
     assert!(script.contains("emitCodexPlusSettingsLoaded(\"heartbeat\", "));
@@ -2876,8 +2920,12 @@ fn injection_script_exposes_sidebar_thread_id_badge_control() {
     assert!(script.contains("function refreshThreadIdBadges()"));
     assert!(script.contains("uuidV7TimestampMs(sessionId)"));
     // 由内置拓展「会话 ID 角标」经公开的 ctx.onScan 登记扫描步骤（卸下时再对齐一次把角标撤掉）。
-    assert!(script.contains(r#"{ id: "thread-id-badge", name: "会话 ID 角标", apply: codexPlusThreadIdBadgeExtension }"#));
-    assert!(script.contains(r#"codexPlusAlignWith(ctx, refreshThreadIdBadges, { scan: "deferred" });"#));
+    assert!(script.contains(
+        r#"{ id: "thread-id-badge", name: "会话 ID 角标", apply: codexPlusThreadIdBadgeExtension }"#
+    ));
+    assert!(
+        script.contains(r#"codexPlusAlignWith(ctx, refreshThreadIdBadges, { scan: "deferred" });"#)
+    );
 }
 
 #[test]
@@ -2896,7 +2944,10 @@ fn injection_script_exposes_capacity_auto_retry_control() {
         .collect();
     assert_eq!(
         inputs,
-        ["capacityAutoRetryIntervalSeconds", "capacityAutoRetryMaxAttempts"]
+        [
+            "capacityAutoRetryIntervalSeconds",
+            "capacityAutoRetryMaxAttempts"
+        ]
     );
     assert!(script.contains(r#"attribute: "data-codex-plus-capacity-retry-max-attempts""#));
     assert!(script.contains(r#"attribute: "data-codex-plus-capacity-retry-interval""#));
@@ -2916,7 +2967,9 @@ fn injection_script_exposes_capacity_auto_retry_control() {
     // 插进 DOM 的浮标必须带归属标记，否则会触发自喂扫描循环（issue #1960）。
     assert!(script.contains("data-codex-plus-ext\", \"capacity-auto-retry\""));
     // 定时器随内置拓展「容量不足自动重试」装卸，读到 / 改了设置后由它订阅的 settings/loaded、settings/changed 同步。
-    assert!(script.contains(r#"codexPlusAlignWith(ctx, syncCodexPlusCapacityAutoRetry, { settings: "heartbeat" });"#));
+    assert!(script.contains(
+        r#"codexPlusAlignWith(ctx, syncCodexPlusCapacityAutoRetry, { settings: "heartbeat" });"#
+    ));
     assert!(script.contains(r#"ctx.on("settings/changed", run);"#));
 }
 
@@ -2934,7 +2987,9 @@ fn injection_script_exposes_quota_auto_continue_control() {
     assert!(script.contains("function syncCodexPlusQuotaAutoContinue"));
     assert!(script.contains("function renderQuotaAutoContinueRowAction"));
     assert!(script.contains(r#"data-codex-plus-ext", "quota-auto-continue""#));
-    assert!(script.contains(r#"codexPlusAlignWith(ctx, syncCodexPlusQuotaAutoContinue, { settings: "heartbeat" });"#));
+    assert!(script.contains(
+        r#"codexPlusAlignWith(ctx, syncCodexPlusQuotaAutoContinue, { settings: "heartbeat" });"#
+    ));
 }
 
 #[test]
@@ -3309,10 +3364,21 @@ process.stdout.write(JSON.stringify(cases));
 
 #[test]
 fn remote_delete_uses_only_the_matching_native_host_without_local_fallback() {
-    let shard = std::fs::read_to_string("../../assets/inject/renderer-inject/60-plugin-marketplace.js").unwrap();
-    let helpers = &shard[shard.find("  function isClientNewThreadId(value)").unwrap()..shard.find("  if (window.__CODEX_PLUS_TEST_SESSION_REF__)").unwrap()];
-    let native = &shard[shard.find("  const codexNativeHostClients =").unwrap()..shard.find("  function threadIdBadgeTitleNode(row)").unwrap()];
-    let post = &shard[shard.find("  async function postJson(path, payload)").unwrap()..shard.find("  function downloadMarkdownFallback(").unwrap()];
+    let shard =
+        std::fs::read_to_string("../../assets/inject/renderer-inject/60-plugin-marketplace.js")
+            .unwrap();
+    let helpers = &shard[shard.find("  function isClientNewThreadId(value)").unwrap()
+        ..shard
+            .find("  if (window.__CODEX_PLUS_TEST_SESSION_REF__)")
+            .unwrap()];
+    let native = &shard[shard.find("  const codexNativeHostClients =").unwrap()
+        ..shard
+            .find("  function threadIdBadgeTitleNode(row)")
+            .unwrap()];
+    let post = &shard[shard
+        .find("  async function postJson(path, payload)")
+        .unwrap()
+        ..shard.find("  function downloadMarkdownFallback(").unwrap()];
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("native-delete.cjs");
     std::fs::write(&path, format!(r#"
@@ -3331,6 +3397,7 @@ function recordCodexPlusBridgeSuccess() {{}}
 function recordCodexPlusBridgeFailure() {{}}
 function sendCodexPlusDiagnostic() {{}}
 window.__codexSessionDeleteBridge = async () => {{bridgeCalls++;return {{status:"local_deleted",undo_token:"local-backup"}};}};
+const codexPlusHostBridge = (path, payload) => window.__codexSessionDeleteBridge(path, payload);
 {helpers}
 {native}
 {post}
@@ -3386,12 +3453,32 @@ class NativeClient {{
 }})().catch(error=>{{console.error(error);process.exit(1);}});
 "#)).unwrap();
     let output = Command::new("node").arg(&path).output().unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let cases: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    for name in ["isolated", "unknownSafe", "failureSafe", "wrongSafe", "missingSafe", "localKept", "freshSafe", "freshWrongSafe"] {
+    for name in [
+        "isolated",
+        "unknownSafe",
+        "failureSafe",
+        "wrongSafe",
+        "missingSafe",
+        "localKept",
+        "freshSafe",
+        "freshWrongSafe",
+    ] {
         assert_eq!(cases[name], true, "{name}: {cases}");
     }
-    for name in ["unknown", "conflicting", "failure", "wrongHost", "missing", "freshWrong"] {
+    for name in [
+        "unknown",
+        "conflicting",
+        "failure",
+        "wrongHost",
+        "missing",
+        "freshWrong",
+    ] {
         assert_eq!(cases[name]["status"], "failed");
     }
     for name in ["success", "freshSuccess"] {
@@ -3412,7 +3499,9 @@ fn injection_script_moves_export_and_project_move_into_more_menu() {
     );
     // 导出是内置拓展「Markdown 导出」注册的菜单项（会话行操作），由宿主画进「…」菜单。
     assert!(script.contains("id: \"markdown-export\","));
-    assert!(script.contains("appendCodexPlusExtensionRowActions(moreMenu, row, moreButton, items)"));
+    assert!(
+        script.contains("appendCodexPlusExtensionRowActions(moreMenu, row, moreButton, items)")
+    );
     assert!(!script.contains("createSessionMoreMenuItem(\"移动\""));
     assert!(script.contains("group.appendChild(moreButton)"));
     assert!(script.contains("installMoreButtonEvents(row, moreButton, openMoreMenu)"));
@@ -3445,7 +3534,13 @@ fn injection_script_does_not_add_delete_controls_on_archived_page() {
     assert!(script.contains("button.dataset.codexArchiveRowAction = item.id"));
     assert!(script.contains("surfaces: [\"sidebar\", \"archived\"],"));
     let delete_action = script.split("id: \"session-delete\",").nth(1).unwrap();
-    assert!(!delete_action.split("onActivate").next().unwrap().contains("archived"));
+    assert!(
+        !delete_action
+            .split("onActivate")
+            .next()
+            .unwrap()
+            .contains("archived")
+    );
     assert!(!script.contains("installArchivedDeleteAllButton"));
     assert!(!script.contains("删除全部归档"));
 }
@@ -3603,7 +3698,10 @@ fn injection_script_retires_legacy_fast_controls_and_preserves_native_unlock() {
         "setCodexThreadServiceTierMode",
         "applyCodexServiceTierRequestOnly",
     ] {
-        assert!(!script.contains(retired), "retired legacy Fast behavior: {retired}");
+        assert!(
+            !script.contains(retired),
+            "retired legacy Fast behavior: {retired}"
+        );
     }
     assert_codex_setting_row(&script, "codexAppNativeFastUnlock", "nativeFastUnlock");
     assert!(script.contains("__codexPlusNativeFastUnlock"));
@@ -3617,8 +3715,10 @@ fn injection_script_retires_legacy_fast_controls_and_preserves_native_unlock() {
 fn injection_script_keeps_remote_provider_patch_installed_for_openai_identity() {
     let script = assets::injection_script(57321);
 
-    assert!(script
-        .contains("codexPlusBackendSettingsLoaded && codexRemoteSessionProviderPatchEnabled()"));
+    assert!(
+        script
+            .contains("codexPlusBackendSettingsLoaded && codexRemoteSessionProviderPatchEnabled()")
+    );
     assert!(script.contains("if (!codexRemoteSessionProviderPatchEnabled()\n        && !(codexPlusBackendSettingsLoaded && codexPlusBackendSettings.providerSyncEnabled)) return;"));
 }
 
@@ -3679,15 +3779,32 @@ fn injection_script_refreshes_sidebar_after_undo_without_stale_asset_exports() {
 #[test]
 fn injection_script_preserves_native_tiers_and_shared_provider_contracts() {
     let cases = run_native_tier_and_provider_contract_harness();
-
     // 旧浏览器开关和线程模式残留不能再注入或剥离原生 service tier。
-    assert_eq!(cases["withoutNativeTier"]["serviceTier"], serde_json::Value::Null);
-    assert_eq!(cases["withoutNativeTier"]["service_tier"], serde_json::Value::Null);
-    assert_eq!(cases["customModelNativeTier"]["serviceTier"], serde_json::Value::Null);
+    assert_eq!(
+        cases["withoutNativeTier"]["serviceTier"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        cases["withoutNativeTier"]["service_tier"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        cases["customModelNativeTier"]["serviceTier"],
+        serde_json::Value::Null
+    );
     assert_eq!(cases["customModelNativeTier"]["service_tier"], "priority");
-    assert_eq!(cases["threadOnlyRequest"]["serviceTier"], serde_json::Value::Null);
-    assert_eq!(cases["customModelNativeSnakeTier"]["service_tier"], "priority");
-    assert_eq!(cases["startConversation"]["serviceTier"], serde_json::Value::Null);
+    assert_eq!(
+        cases["threadOnlyRequest"]["serviceTier"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        cases["customModelNativeSnakeTier"]["service_tier"],
+        "priority"
+    );
+    assert_eq!(
+        cases["startConversation"]["serviceTier"],
+        serde_json::Value::Null
+    );
     assert_eq!(
         cases["explicitProjectStartConversation"]["workspaceKind"],
         "project"
@@ -3704,10 +3821,15 @@ fn injection_script_preserves_native_tiers_and_shared_provider_contracts() {
         cases["projectlessStartConversation"]["projectlessOutputDirectory"],
         "C:/projectless/outputs"
     );
-    assert!(cases["projectlessStartConversation"]
-        .get("projectAssignment")
-        .is_none());
-    assert_eq!(cases["fetchStartConversation"]["serviceTier"], serde_json::Value::Null);
+    assert!(
+        cases["projectlessStartConversation"]
+            .get("projectAssignment")
+            .is_none()
+    );
+    assert_eq!(
+        cases["fetchStartConversation"]["serviceTier"],
+        serde_json::Value::Null
+    );
     assert_eq!(
         cases["fetchSendCliRequest"]["params"]["serviceTier"],
         serde_json::Value::Null
@@ -3823,8 +3945,14 @@ fn injection_script_preserves_native_tiers_and_shared_provider_contracts() {
             "turn/start:"
         ])
     );
-    assert_eq!(cases["hungSettingsForwarded"], json!(["instance", "prototype"]));
-    assert_eq!(cases["lateSettingsIgnored"], json!(["stale_vendor", "stale_vendor"]));
+    assert_eq!(
+        cases["hungSettingsForwarded"],
+        json!(["instance", "prototype"])
+    );
+    assert_eq!(
+        cases["lateSettingsIgnored"],
+        json!(["stale_vendor", "stale_vendor"])
+    );
     assert_eq!(cases["turnCompletedBeforeCatalogRead"], true);
     assert_eq!(cases["hungCatalogListReturned"], true);
     assert_eq!(cases["lateCatalogIgnored"], "failed");
@@ -4537,9 +4665,10 @@ for (const kind of ["instance", "prototype"]) {{
     relayProfiles: [{{ id: "hung-settings", relayMode: "pureApi", officialMixApiKey: true, configContents: 'model_provider = "stale_vendor"' }}],
   }});
   let resolveSettings;
-  window.__codexSessionDeleteBridge = (path) => path === "/settings/get"
+  window.__codexSessionDeleteBridge = (path) => {{ return path === "/settings/get"
     ? new Promise((resolve) => {{ resolveSettings = resolve; }})
     : Promise.resolve({{ status: "ok" }});
+  }};
   const nativeParams = {{ threadId: `hung-settings-${{kind}}`, model: "gpt-5.4", modelProvider: "openai" }};
   const nativeOptions = {{ marker: kind }};
   class HungSettingsClient {{
@@ -5069,9 +5198,11 @@ fn pick_page_target_rejects_non_pages_and_pages_without_websocket() {
 
     let error = pick_page_target(&targets).expect_err("no injectable page should be selected");
 
-    assert!(error
-        .to_string()
-        .contains("No injectable page target found"));
+    assert!(
+        error
+            .to_string()
+            .contains("No injectable page target found")
+    );
 }
 
 #[test]
@@ -5096,9 +5227,11 @@ fn pick_injectable_codex_page_target_rejects_non_codex_pages() {
     let error = pick_injectable_codex_page_target(&targets)
         .expect_err("non-Codex page must not be selected for injection");
 
-    assert!(error
-        .to_string()
-        .contains("No injectable Codex page target found"));
+    assert!(
+        error
+            .to_string()
+            .contains("No injectable Codex page target found")
+    );
 }
 
 #[test]
@@ -5164,9 +5297,11 @@ fn pick_injectable_codex_page_target_rejects_embedded_browser_only_page() {
     let error = pick_injectable_codex_page_target(&targets)
         .expect_err("embedded browser content must not be selected for injection");
 
-    assert!(error
-        .to_string()
-        .contains("No injectable Codex page target found"));
+    assert!(
+        error
+            .to_string()
+            .contains("No injectable Codex page target found")
+    );
 }
 
 #[test]
@@ -5370,9 +5505,11 @@ fn quick_chat_only_target_is_not_injectable_as_codex_main_page() {
     let error = pick_injectable_codex_page_target(&targets)
         .expect_err("Quick Chat helper renderer must not be selected for injection");
 
-    assert!(error
-        .to_string()
-        .contains("No injectable Codex page target found"));
+    assert!(
+        error
+            .to_string()
+            .contains("No injectable Codex page target found")
+    );
 }
 
 #[test]
@@ -5382,9 +5519,11 @@ fn pick_injectable_codex_page_target_requires_websocket() {
     let error = pick_injectable_codex_page_target(&targets)
         .expect_err("Codex page without websocket must not be selected for injection");
 
-    assert!(error
-        .to_string()
-        .contains("No injectable Codex page target found"));
+    assert!(
+        error
+            .to_string()
+            .contains("No injectable Codex page target found")
+    );
 }
 
 #[tokio::test]
@@ -5404,8 +5543,8 @@ async fn list_targets_can_query_ipv6_loopback_cdp_endpoint() {
 
     // 不能把一次 readable 通知当成完整的 GET。让 HTTP 服务端读完请求再应答，
     // 同时校验实际访问的是这个 IPv6 监听者，避免并行用例在同号 IPv4 端口上造成假阳性。
-    let listener = std::net::TcpListener::bind("[::1]:0")
-        .expect("IPv6 loopback listener should bind");
+    let listener =
+        std::net::TcpListener::bind("[::1]:0").expect("IPv6 loopback listener should bind");
     let server = MockServer::builder().listener(listener).start().await;
     let port = server.address().port();
     let websocket = format!("ws://[::1]:{port}/devtools/page/page-1");
@@ -5428,7 +5567,10 @@ async fn list_targets_can_query_ipv6_loopback_cdp_endpoint() {
 
     assert_eq!(targets.len(), 1);
     assert_eq!(targets[0].id, "page-1");
-    assert_eq!(targets[0].web_socket_debugger_url.as_deref(), Some(websocket.as_str()));
+    assert_eq!(
+        targets[0].web_socket_debugger_url.as_deref(),
+        Some(websocket.as_str())
+    );
 }
 
 #[tokio::test]
@@ -5441,37 +5583,40 @@ async fn install_bridge_routes_binding_while_waiting_for_command_response() {
     codex_plus_core::diagnostic_log::set_diagnostic_log_path_for_tests(Some(log_path.clone()));
     let (url, request_rx) = spawn_cdp_server(|mut socket| async move {
         acknowledge_page_enable(&mut socket).await;
+        let mut capability = None;
         for expected_id in 1..=4 {
             let command = recv_json(&mut socket).await;
             assert_eq!(command["id"], expected_id);
+            if expected_id == 4 {
+                capability = Some(bridge_capability_from_install_command(&command));
+            }
             send_json(&mut socket, json!({ "id": expected_id, "result": {} })).await;
         }
+        let capability = capability.expect("bridge capability should be captured");
 
         let evaluate = recv_json(&mut socket).await;
         assert_eq!(evaluate["id"], 5);
         assert_eq!(evaluate["method"], "Runtime.evaluate");
         send_json(
             &mut socket,
-            json!({
-                "method": "Runtime.bindingCalled",
-                "params": {
-                    "payload": serde_json::to_string(&json!({
-                        "id": "request-1",
-                        "path": "delete",
-                        "payload": { "target": "session" },
-                    })).unwrap(),
-                },
-            }),
+            binding_called(
+                &capability,
+                "request-1",
+                "delete",
+                json!({ "target": "session" }),
+            ),
         )
         .await;
         send_json(&mut socket, json!({ "id": 5, "result": {} })).await;
 
         let response = recv_json(&mut socket).await;
         assert_eq!(response["method"], "Runtime.evaluate");
-        assert!(response["params"]["expression"]
-            .as_str()
-            .expect("expression should be string")
-            .contains("__codexSessionDeleteResolve"));
+        assert!(
+            response["params"]["expression"]
+                .as_str()
+                .expect("expression should be string")
+                .contains("__codexSessionDeleteResolve")
+        );
         send_json(&mut socket, json!({ "id": response["id"], "result": {} })).await;
         close_socket(&mut socket).await;
     })
@@ -5517,8 +5662,18 @@ async fn install_bridge_isolates_preload_syntax_errors_before_registration() {
     std::fs::write(&broken, "const broken = ;").unwrap();
     std::fs::write(&working, "window.good = codexPlusPreload.id;").unwrap();
     let scripts = codex_plus_core::extension_launch::preload_document_scripts(&[
-        ("user:broken".into(), "broken".into(), json!({}), vec![broken]),
-        ("user:working".into(), "working".into(), json!({}), vec![working]),
+        (
+            "user:broken".into(),
+            "broken".into(),
+            json!({}),
+            vec![broken],
+        ),
+        (
+            "user:working".into(),
+            "working".into(),
+            json!({}),
+            vec![working],
+        ),
     ]);
     let (url, finished) = spawn_cdp_server(|mut socket| async move {
         acknowledge_bridge_install(&mut socket).await;
@@ -5526,7 +5681,11 @@ async fn install_bridge_isolates_preload_syntax_errors_before_registration() {
             let compile = recv_json(&mut socket).await;
             assert_eq!(compile["method"], "Runtime.compileScript");
             assert_eq!(compile["params"]["persistScript"], false);
-            let result = if broken { json!({"exceptionDetails":{"text":"SyntaxError"}}) } else { json!({}) };
+            let result = if broken {
+                json!({"exceptionDetails":{"text":"SyntaxError"}})
+            } else {
+                json!({})
+            };
             send_json(&mut socket, json!({"id":compile["id"], "result":result})).await;
             let add = recv_json(&mut socket).await;
             assert_eq!(add["method"], "Page.addScriptToEvaluateOnNewDocument");
@@ -5534,7 +5693,9 @@ async fn install_bridge_isolates_preload_syntax_errors_before_registration() {
             assert!(!source.contains("new Function"));
             assert!(!source.contains("const broken = ;"));
             if broken {
-                assert!(source.contains("user:broken") && source.contains("__codexPlusPreloadErrors"));
+                assert!(
+                    source.contains("user:broken") && source.contains("__codexPlusPreloadErrors")
+                );
             } else {
                 assert!(source.contains("window.good = codexPlusPreload.id;"));
             }
@@ -5544,8 +5705,11 @@ async fn install_bridge_isolates_preload_syntax_errors_before_registration() {
             assert_eq!(evaluate["params"]["expression"], source);
             send_json(&mut socket, json!({"id":evaluate["id"], "result":{}})).await;
         }
-    }).await;
-    install_test_bridge(&url, BRIDGE_BINDING_NAME, noop_handler(), &scripts).await.unwrap();
+    })
+    .await;
+    install_test_bridge(&url, BRIDGE_BINDING_NAME, noop_handler(), &scripts)
+        .await
+        .unwrap();
     finished.await.unwrap();
 }
 
@@ -5659,11 +5823,16 @@ async fn install_bridge_rolls_back_when_bridge_or_document_script_throws() {
 async fn install_bridge_returns_after_installing_and_keeps_message_pump_alive() {
     let (url, request_rx) = spawn_cdp_server(|mut socket| async move {
         acknowledge_page_enable(&mut socket).await;
+        let mut capability = None;
         for expected_id in 1..=5 {
             let command = recv_json(&mut socket).await;
             assert_eq!(command["id"], expected_id);
+            if expected_id == 4 {
+                capability = Some(bridge_capability_from_install_command(&command));
+            }
             send_json(&mut socket, json!({ "id": expected_id, "result": {} })).await;
         }
+        let capability = capability.expect("bridge capability should be captured");
 
         let add_script = recv_json(&mut socket).await;
         assert_eq!(
@@ -5682,24 +5851,17 @@ async fn install_bridge_returns_after_installing_and_keeps_message_pump_alive() 
 
         send_json(
             &mut socket,
-            json!({
-                "method": "Runtime.bindingCalled",
-                "params": {
-                    "payload": serde_json::to_string(&json!({
-                        "id": "after-return",
-                        "path": "status",
-                        "payload": {},
-                    })).unwrap(),
-                },
-            }),
+            binding_called(&capability, "after-return", "status", json!({})),
         )
         .await;
 
         let resolve = recv_json(&mut socket).await;
-        assert!(resolve["params"]["expression"]
-            .as_str()
-            .expect("expression should be string")
-            .contains("after-return"));
+        assert!(
+            resolve["params"]["expression"]
+                .as_str()
+                .expect("expression should be string")
+                .contains("after-return")
+        );
         send_json(&mut socket, json!({ "id": resolve["id"], "result": {} })).await;
         close_socket(&mut socket).await;
     })
@@ -5777,11 +5939,16 @@ async fn install_bridge_command_error_mentions_method_and_id() {
 async fn install_bridge_rejects_bad_payload_with_id_and_continues_after_unparseable_payload() {
     let (url, request_rx) = spawn_cdp_server(|mut socket| async move {
         acknowledge_page_enable(&mut socket).await;
+        let mut capability = None;
         for expected_id in 1..=5 {
             let command = recv_json(&mut socket).await;
             assert_eq!(command["id"], expected_id);
+            if expected_id == 4 {
+                capability = Some(bridge_capability_from_install_command(&command));
+            }
             send_json(&mut socket, json!({ "id": expected_id, "result": {} })).await;
         }
+        let capability = capability.expect("bridge capability should be captured");
 
         send_json(
             &mut socket,
@@ -5801,39 +5968,38 @@ async fn install_bridge_rejects_bad_payload_with_id_and_continues_after_unparsea
         .await;
         send_json(
             &mut socket,
-            json!({
-                "method": "Runtime.bindingCalled",
-                "params": {
-                    "payload": serde_json::to_string(&json!({
-                        "id": "ok-1",
-                        "path": "delete",
-                        "payload": {},
-                    })).unwrap(),
-                },
-            }),
+            binding_called(&capability, "ok-1", "delete", json!({})),
         )
         .await;
 
         let reject = recv_json(&mut socket).await;
-        assert!(reject["params"]["expression"]
-            .as_str()
-            .expect("expression should be string")
-            .contains("__codexSessionDeleteReject"));
-        assert!(reject["params"]["expression"]
-            .as_str()
-            .expect("expression should be string")
-            .contains("bad-1"));
+        assert!(
+            reject["params"]["expression"]
+                .as_str()
+                .expect("expression should be string")
+                .contains("__codexSessionDeleteReject")
+        );
+        assert!(
+            reject["params"]["expression"]
+                .as_str()
+                .expect("expression should be string")
+                .contains("bad-1")
+        );
         send_json(&mut socket, json!({ "id": reject["id"], "result": {} })).await;
 
         let resolve = recv_json(&mut socket).await;
-        assert!(resolve["params"]["expression"]
-            .as_str()
-            .expect("expression should be string")
-            .contains("__codexSessionDeleteResolve"));
-        assert!(resolve["params"]["expression"]
-            .as_str()
-            .expect("expression should be string")
-            .contains("ok-1"));
+        assert!(
+            resolve["params"]["expression"]
+                .as_str()
+                .expect("expression should be string")
+                .contains("__codexSessionDeleteResolve")
+        );
+        assert!(
+            resolve["params"]["expression"]
+                .as_str()
+                .expect("expression should be string")
+                .contains("ok-1")
+        );
         send_json(&mut socket, json!({ "id": resolve["id"], "result": {} })).await;
         close_socket(&mut socket).await;
     })
@@ -5855,25 +6021,26 @@ async fn install_bridge_rejects_bad_payload_with_id_and_continues_after_unparsea
 async fn install_bridge_queues_consecutive_bindings_without_recursive_dispatch() {
     let (url, request_rx) = spawn_cdp_server(|mut socket| async move {
         acknowledge_page_enable(&mut socket).await;
+        let mut capability = None;
         for expected_id in 1..=5 {
             let command = recv_json(&mut socket).await;
             assert_eq!(command["id"], expected_id);
+            if expected_id == 4 {
+                capability = Some(bridge_capability_from_install_command(&command));
+            }
             send_json(&mut socket, json!({ "id": expected_id, "result": {} })).await;
         }
+        let capability = capability.expect("bridge capability should be captured");
 
         for request_id in ["first", "second", "third"] {
             send_json(
                 &mut socket,
-                json!({
-                    "method": "Runtime.bindingCalled",
-                    "params": {
-                        "payload": serde_json::to_string(&json!({
-                            "id": request_id,
-                            "path": "delete",
-                            "payload": { "request": request_id },
-                        })).unwrap(),
-                    },
-                }),
+                binding_called(
+                    &capability,
+                    request_id,
+                    "delete",
+                    json!({ "request": request_id }),
+                ),
             )
             .await;
         }
@@ -5917,24 +6084,20 @@ async fn install_bridge_queues_consecutive_bindings_without_recursive_dispatch()
 async fn install_bridge_does_not_wait_for_resolve_runtime_evaluate_ack() {
     let (url, request_rx) = spawn_cdp_server(|mut socket| async move {
         acknowledge_page_enable(&mut socket).await;
+        let mut capability = None;
         for expected_id in 1..=5 {
             let command = recv_json(&mut socket).await;
             assert_eq!(command["id"], expected_id);
+            if expected_id == 4 {
+                capability = Some(bridge_capability_from_install_command(&command));
+            }
             send_json(&mut socket, json!({ "id": expected_id, "result": {} })).await;
         }
+        let capability = capability.expect("bridge capability should be captured");
 
         send_json(
             &mut socket,
-            json!({
-                "method": "Runtime.bindingCalled",
-                "params": {
-                    "payload": serde_json::to_string(&json!({
-                        "id": "first",
-                        "path": "/backend/status",
-                        "payload": {},
-                    })).unwrap(),
-                },
-            }),
+            binding_called(&capability, "first", "/backend/status", json!({})),
         )
         .await;
         let first_resolve = recv_json(&mut socket).await;
@@ -5943,16 +6106,7 @@ async fn install_bridge_does_not_wait_for_resolve_runtime_evaluate_ack() {
 
         send_json(
             &mut socket,
-            json!({
-                "method": "Runtime.bindingCalled",
-                "params": {
-                    "payload": serde_json::to_string(&json!({
-                        "id": "second",
-                        "path": "/backend/status",
-                        "payload": {},
-                    })).unwrap(),
-                },
-            }),
+            binding_called(&capability, "second", "/backend/status", json!({})),
         )
         .await;
         let second_resolve =
@@ -5991,20 +6145,11 @@ async fn install_bridge_keeps_status_responsive_while_generate_is_pending() {
     let server_generate_started = Arc::clone(&generate_started);
     let server_release_generate = Arc::clone(&release_generate);
     let (url, request_rx) = spawn_cdp_server(move |mut socket| async move {
-        acknowledge_bridge_install(&mut socket).await;
+        let capability = acknowledge_bridge_install(&mut socket).await;
 
         send_json(
             &mut socket,
-            json!({
-                "method": "Runtime.bindingCalled",
-                "params": {
-                    "payload": serde_json::to_string(&json!({
-                        "id": "generate",
-                        "path": "/stepwise/generate",
-                        "payload": {},
-                    })).unwrap(),
-                },
-            }),
+            binding_called(&capability, "generate", "/stepwise/generate", json!({})),
         )
         .await;
         tokio::time::timeout(
@@ -6016,16 +6161,7 @@ async fn install_bridge_keeps_status_responsive_while_generate_is_pending() {
 
         send_json(
             &mut socket,
-            json!({
-                "method": "Runtime.bindingCalled",
-                "params": {
-                    "payload": serde_json::to_string(&json!({
-                        "id": "status",
-                        "path": "/backend/status",
-                        "payload": {},
-                    })).unwrap(),
-                },
-            }),
+            binding_called(&capability, "status", "/backend/status", json!({})),
         )
         .await;
 
@@ -6115,7 +6251,7 @@ async fn superseded_bridge_session_closes_socket_without_incoming_messages() {
         let mut stale = accept_async(stale_stream)
             .await
             .expect("stale websocket should upgrade");
-        acknowledge_bridge_install(&mut stale).await;
+        let _stale_capability = acknowledge_bridge_install(&mut stale).await;
 
         let (fresh_stream, _) = listener
             .accept()
@@ -6124,7 +6260,7 @@ async fn superseded_bridge_session_closes_socket_without_incoming_messages() {
         let mut fresh = accept_async(fresh_stream)
             .await
             .expect("fresh websocket should upgrade");
-        acknowledge_bridge_install(&mut fresh).await;
+        let fresh_capability = acknowledge_bridge_install(&mut fresh).await;
 
         // 旧会话会先移除自己注册的 new-document 脚本，再由 generation 轮询关闭 socket。
         let stale_cleanup = tokio::time::timeout(
@@ -6152,16 +6288,7 @@ async fn superseded_bridge_session_closes_socket_without_incoming_messages() {
         // 新会话不受影响，仍应正常应答 binding 调用。
         send_json(
             &mut fresh,
-            json!({
-                "method": "Runtime.bindingCalled",
-                "params": {
-                    "payload": serde_json::to_string(&json!({
-                        "id": "fresh",
-                        "path": "/backend/status",
-                        "payload": {},
-                    })).unwrap(),
-                },
-            }),
+            binding_called(&fresh_capability, "fresh", "/backend/status", json!({})),
         )
         .await;
         let fresh_resolved =
@@ -6236,7 +6363,7 @@ async fn spawn_two_session_cdp_server() -> (String, oneshot::Receiver<bool>, one
         let mut stale = accept_async(stale_stream)
             .await
             .expect("stale websocket should upgrade");
-        acknowledge_bridge_install(&mut stale).await;
+        let stale_capability = acknowledge_bridge_install(&mut stale).await;
 
         let (fresh_stream, _) = listener
             .accept()
@@ -6245,20 +6372,11 @@ async fn spawn_two_session_cdp_server() -> (String, oneshot::Receiver<bool>, one
         let mut fresh = accept_async(fresh_stream)
             .await
             .expect("fresh websocket should upgrade");
-        acknowledge_bridge_install(&mut fresh).await;
+        let _fresh_capability = acknowledge_bridge_install(&mut fresh).await;
 
         send_json(
             &mut stale,
-            json!({
-                "method": "Runtime.bindingCalled",
-                "params": {
-                    "payload": serde_json::to_string(&json!({
-                        "id": "stale",
-                        "path": "/backend/status",
-                        "payload": {},
-                    })).unwrap(),
-                },
-            }),
+            binding_called(&stale_capability, "stale", "/backend/status", json!({})),
         )
         .await;
 
@@ -6274,8 +6392,8 @@ async fn spawn_two_session_cdp_server() -> (String, oneshot::Receiver<bool>, one
     (websocket_url(address), stale_rx, fresh_rx)
 }
 
-async fn spawn_failed_reinstall_cdp_server(
-) -> (String, oneshot::Receiver<bool>, oneshot::Receiver<()>) {
+async fn spawn_failed_reinstall_cdp_server()
+-> (String, oneshot::Receiver<bool>, oneshot::Receiver<()>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("test listener should bind");
@@ -6291,7 +6409,7 @@ async fn spawn_failed_reinstall_cdp_server(
         let mut active = accept_async(active_stream)
             .await
             .expect("active websocket should upgrade");
-        acknowledge_bridge_install(&mut active).await;
+        let active_capability = acknowledge_bridge_install(&mut active).await;
 
         let (failed_stream, _) = listener
             .accept()
@@ -6322,16 +6440,7 @@ async fn spawn_failed_reinstall_cdp_server(
 
         send_json(
             &mut active,
-            json!({
-                "method": "Runtime.bindingCalled",
-                "params": {
-                    "payload": serde_json::to_string(&json!({
-                        "id": "active",
-                        "path": "/backend/status",
-                        "payload": {},
-                    })).unwrap(),
-                },
-            }),
+            binding_called(&active_capability, "active", "/backend/status", json!({})),
         )
         .await;
         let active_resolved =
@@ -6353,15 +6462,22 @@ async fn spawn_failed_reinstall_cdp_server(
 /// 安装桥接的第一条命令：本连接先启用 Page 域，后面登记的新文档脚本在页面刷新后才会执行。
 async fn acknowledge_page_enable(socket: &mut TestSocket) {
     let command = recv_json(socket).await;
-    assert_eq!(command["method"], "Page.enable", "桥接安装必须先发 Page.enable：{command}");
+    assert_eq!(
+        command["method"], "Page.enable",
+        "桥接安装必须先发 Page.enable：{command}"
+    );
     send_json(socket, json!({ "id": command["id"], "result": {} })).await;
 }
 
-async fn acknowledge_bridge_install(socket: &mut TestSocket) {
+async fn acknowledge_bridge_install(socket: &mut TestSocket) -> String {
     acknowledge_page_enable(socket).await;
+    let mut capability = None;
     for expected_id in 1..=5 {
         let command = recv_json(socket).await;
         assert_eq!(command["id"], expected_id);
+        if expected_id == 4 {
+            capability = Some(bridge_capability_from_install_command(&command));
+        }
         let result = if expected_id == 4 {
             json!({ "identifier": "bridge-script-test" })
         } else {
@@ -6369,6 +6485,7 @@ async fn acknowledge_bridge_install(socket: &mut TestSocket) {
         };
         send_json(socket, json!({ "id": expected_id, "result": result })).await;
     }
+    capability.expect("bridge capability should be captured")
 }
 
 async fn recv_text_message(socket: &mut TestSocket) -> Option<String> {
@@ -6502,6 +6619,46 @@ async fn send_json(socket: &mut TestSocket, value: serde_json::Value) {
         .send(Message::Text(value.to_string().into()))
         .await
         .expect("message should send");
+}
+
+fn bridge_capability_from_install_command(command: &serde_json::Value) -> String {
+    let source = command["params"]["source"]
+        .as_str()
+        .expect("bridge install command should contain source");
+    let marker = "const bridgeCapability = ";
+    let start = source.find(marker).expect("bridge capability marker") + marker.len();
+    let value = source[start..]
+        .split(';')
+        .next()
+        .expect("bridge capability literal");
+    serde_json::from_str(value).expect("bridge capability should be JSON string")
+}
+
+fn binding_called(
+    capability: &str,
+    id: &str,
+    path: &str,
+    payload: serde_json::Value,
+) -> serde_json::Value {
+    let mut payload = payload.as_object().cloned().unwrap_or_default();
+    payload.insert(
+        BRIDGE_CAPABILITY_FIELD.to_string(),
+        serde_json::Value::String(capability.to_string()),
+    );
+    payload.insert(
+        "__codexPlusBridgeKind".to_string(),
+        serde_json::Value::String("host".to_string()),
+    );
+    json!({
+        "method": "Runtime.bindingCalled",
+        "params": {
+            "payload": serde_json::to_string(&json!({
+                "id": id,
+                "path": path,
+                "payload": payload,
+            })).unwrap(),
+        },
+    })
 }
 
 fn assert_expression_contains_request(command: &serde_json::Value, request_id: &str) {

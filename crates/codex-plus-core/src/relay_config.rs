@@ -2106,12 +2106,14 @@ pub async fn test_relay_profile(
     // （App.tsx 里 `relayMode === "official"` 分支写空串），于是 `relay_profile_base_url`
     // 返回空串、被下面的空值校验直接拒绝 —— 而官方模式下界面根本没有 base_url 输入框，
     // 用户无处可填（issue #1488）。这里给官方模式兜一个内置地址。
-    let mut base_url = relay_profile_base_url(profile);
-    if base_url.trim().is_empty()
-        && profile.relay_mode == crate::settings::RelayMode::Official
-    {
-        base_url = crate::official_login::official_base_url();
-    }
+    let official_login = crate::official_login::is_official_login_profile(profile);
+    // 官方 OAuth 凭据只能发往官方登录端点。不要让 RelayProfile 中的自定义
+    // base_url 改变测试请求目标，否则保存的 access token 会被带到任意上游。
+    let base_url = if official_login {
+        crate::official_login::official_base_url()
+    } else {
+        relay_profile_base_url(profile)
+    };
     let base_url = base_url.trim().trim_end_matches('/');
     if base_url.is_empty() {
         anyhow::bail!("Base URL 不能为空");

@@ -43,6 +43,45 @@ async fn proxy_status_bridge_uses_the_injected_helper_port() {
 }
 
 #[tokio::test]
+async fn extension_bridge_rechecks_public_route_and_manifest_permission() {
+    let denied = BridgeContext::new(
+        Arc::new(FakeSettings::default().with_extension_route_permission(false)),
+        Arc::new(FakeRuntime::default()),
+        Arc::new(FakeData::default()),
+    );
+    let denied_result = handle_bridge_request(
+        denied,
+        "/settings/public",
+        json!({
+            "__codexPlusBridgeKind": "extension",
+            "__codexPlusExtensionId": "example",
+            "__codexPlusExtensionManifest": true,
+        }),
+    )
+    .await;
+    assert_eq!(denied_result["status"], "failed");
+    assert!(denied_result["message"].as_str().unwrap().contains("permissions.routes"));
+
+    let non_public = BridgeContext::new(
+        Arc::new(FakeSettings::default().with_extension_route_permission(true)),
+        Arc::new(FakeRuntime::default()),
+        Arc::new(FakeData::default()),
+    );
+    let non_public_result = handle_bridge_request(
+        non_public,
+        "/settings/get",
+        json!({
+            "__codexPlusBridgeKind": "extension",
+            "__codexPlusExtensionId": "example",
+            "__codexPlusExtensionManifest": true,
+        }),
+    )
+    .await;
+    assert_eq!(non_public_result["status"], "failed");
+    assert!(non_public_result["message"].as_str().unwrap().contains("未开放"));
+}
+
+#[tokio::test]
 async fn proxy_status_bridge_reuses_http_client_across_polls() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2078,6 +2117,7 @@ struct FakeSettings {
     agent_pet_cache: tempfile::TempDir,
     /// 当作有启用中的拓展（Agent 桌宠）声明了桌宠 / 大肥鱼的数据路由。
     pet_routes_declared: bool,
+    extension_route_permission: Option<bool>,
 }
 
 impl Default for FakeSettings {
@@ -2087,6 +2127,7 @@ impl Default for FakeSettings {
             codex_app_version: Mutex::new(String::new()),
             agent_pet_cache: tempfile::TempDir::new().unwrap(),
             pet_routes_declared: false,
+            extension_route_permission: None,
         }
     }
 }
@@ -2110,6 +2151,11 @@ impl FakeSettings {
         self.pet_routes_declared = true;
         self
     }
+
+    fn with_extension_route_permission(mut self, allowed: bool) -> Self {
+        self.extension_route_permission = Some(allowed);
+        self
+    }
 }
 
 #[async_trait]
@@ -2131,6 +2177,9 @@ impl BridgeSettingsService for FakeSettings {
     }
     fn extension_route_declared(&self, _route: &str) -> bool {
         self.pet_routes_declared
+    }
+    fn extension_route_permission(&self, _extension_id: &str, _route: &str) -> Option<bool> {
+        self.extension_route_permission
     }
     async fn get_settings(&self) -> anyhow::Result<BackendSettings> {
         Ok(self.settings.lock().unwrap().clone())

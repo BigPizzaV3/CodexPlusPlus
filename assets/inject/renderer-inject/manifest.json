@@ -3,7 +3,7 @@
     {
       "name": "00-prelude.js",
       "description": "IIFE 开头、环境守卫、平台探测与常量",
-      "lines": 964
+      "lines": 970
     },
     {
       "name": "01-i18n-en.generated.js",
@@ -18,7 +18,7 @@
     {
       "name": "01-registry.js",
       "description": "拓展注册中心、扩展选择器登记与失败上报",
-      "lines": 251
+      "lines": 255
     },
     {
       "name": "02-read-scheduler.js",
@@ -213,12 +213,12 @@
     {
       "name": "91-extension-api.js",
       "description": "对外接口层 window.codexPlus：路由白名单、UI 注册、toast",
-      "lines": 640
+      "lines": 673
     },
     {
       "name": "91-extension-runtime.js",
       "description": "拓展运行时内核 codexPlus.extension：实例寿命、自动撤销、事件总线与 waterfall 中间件",
-      "lines": 2089
+      "lines": 2097
     },
     {
       "name": "91-remote-events.js",
@@ -338,7 +338,7 @@
     {
       "name": "99-startup.js",
       "description": "启动序列：resize 处理、MutationObserver 与事件绑定",
-      "lines": 82
+      "lines": 90
     },
     {
       "name": "99-tail.js",

@@ -14,8 +14,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
 use base64::Engine;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
@@ -26,6 +28,8 @@ pub const DEFAULT_TUNNEL_PORT: u16 = 57362;
 const STABLE_ONLINE_SECS: u64 = 60;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(45);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+const CLOUDFLARED_RELEASE: &str = "2026.12.2";
+const CLOUDFLARED_MAX_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 fn default_mode() -> String {
     "quick".to_string()
@@ -114,19 +118,29 @@ impl State {
     }
 
     pub fn allowed_host(&self) -> Option<String> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).public_host.clone()
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .public_host
+            .clone()
     }
 
     pub fn public_url(&self) -> Option<String> {
         let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        (guard.phase == "online").then(|| guard.public_url.clone()).flatten()
+        (guard.phase == "online")
+            .then(|| guard.public_url.clone())
+            .flatten()
     }
 
     pub fn snapshot(&self, config: &TunnelConfig, local_port: Option<u16>) -> Value {
         let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let active = config.enabled && guard.mode == config.mode_name();
         let phase = if active { guard.phase } else { "off" };
-        let public_url = if active { guard.public_url.clone() } else { None };
+        let public_url = if active {
+            guard.public_url.clone()
+        } else {
+            None
+        };
         let error = if active { guard.error.clone() } else { None };
         json!({
             "enabled": config.enabled,
@@ -179,7 +193,10 @@ impl State {
     }
 
     fn set_keep_awake_active(&self, active: bool) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).keep_awake_active = active;
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keep_awake_active = active;
     }
 
     pub async fn monitor(&self, mut changes: watch::Receiver<TunnelConfig>, local_port: u16) {
@@ -194,7 +211,11 @@ impl State {
             }
             {
                 let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = RuntimeState { mode: config.mode_name(), phase: "starting", ..RuntimeState::default() };
+                *guard = RuntimeState {
+                    mode: config.mode_name(),
+                    phase: "starting",
+                    ..RuntimeState::default()
+                };
             }
             let _awake = if config.keep_awake {
                 let guard = KeepAwakeGuard::start();
@@ -244,7 +265,10 @@ impl State {
                     );
                     self.set_phase("error", Some(message));
                     // 配置错误（缺 Token / 域名无效）不死循环重试，等用户修改配置。
-                    if config.is_named() && (config.token.is_empty() || normalize_public_url(&config.public_url).is_err()) {
+                    if config.is_named()
+                        && (config.token.is_empty()
+                            || normalize_public_url(&config.public_url).is_err())
+                    {
                         return;
                     }
                 }
@@ -260,7 +284,10 @@ impl State {
 
     async fn run_once(&self, config: &TunnelConfig, local_port: u16) -> anyhow::Result<()> {
         let named_url = if config.is_named() {
-            ensure!(!config.token.trim().is_empty(), "固定域名模式缺少 Cloudflare Tunnel Token");
+            ensure!(
+                !config.token.trim().is_empty(),
+                "固定域名模式缺少 Cloudflare Tunnel Token"
+            );
             Some(normalize_public_url(&config.public_url)?)
         } else {
             None
@@ -279,7 +306,12 @@ impl State {
             .kill_on_drop(true)
             .env("NO_AUTOUPDATE", "true");
         // 清理可能干扰 cloudflared 的外部隧道环境变量，避免继承到错误的 token。
-        for key in ["TUNNEL_TOKEN", "TUNNEL_URL", "TUNNEL_ORIGIN_CERT", "TUNNEL_CRED_FILE"] {
+        for key in [
+            "TUNNEL_TOKEN",
+            "TUNNEL_URL",
+            "TUNNEL_ORIGIN_CERT",
+            "TUNNEL_CRED_FILE",
+        ] {
             cmd.env_remove(key);
         }
         if let Some(proxy_url) = &proxy {
@@ -300,10 +332,13 @@ impl State {
             cmd.arg("run");
             cmd.env("TUNNEL_TOKEN", config.token.trim());
         } else {
-            cmd.arg("--url").arg(format!("http://127.0.0.1:{local_port}"));
+            cmd.arg("--url")
+                .arg(format!("http://127.0.0.1:{local_port}"));
         }
 
-        let mut child = cmd.spawn().with_context(|| format!("无法启动 cloudflared（{}）", binary.display()))?;
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("无法启动 cloudflared（{}）", binary.display()))?;
         let stderr = child.stderr.take().context("无法读取 cloudflared 日志")?;
         let mut lines = BufReader::new(stderr).lines();
         let mut ready = false;
@@ -376,7 +411,9 @@ impl State {
             }
             bail!(
                 "Cloudflare 隧道意外退出（退出码：{}）",
-                status.and_then(|s| s.code()).map_or_else(|| "未知".to_string(), |c| c.to_string())
+                status
+                    .and_then(|s| s.code())
+                    .map_or_else(|| "未知".to_string(), |c| c.to_string())
             );
         }
         Ok(())
@@ -451,7 +488,10 @@ fn is_valid_cloudflare_token(candidate: &str) -> bool {
     if candidate.len() < 32 || candidate.len() > 2048 {
         return false;
     }
-    if !candidate.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+' | b'/' | b'=')) {
+    if !candidate
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+' | b'/' | b'='))
+    {
         return false;
     }
     let decoded = base64::engine::general_purpose::STANDARD
@@ -465,14 +505,23 @@ fn is_valid_cloudflare_token(candidate: &str) -> bool {
     let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
         return false;
     };
-    value.get("t").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
-        && value.get("s").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+    value
+        .get("t")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+        && value
+            .get("s")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
 }
 
 /// 规范化固定域名模式的公网 HTTPS 地址（例如 `codex.example.com` → `https://codex.example.com`）。
 pub fn normalize_public_url(raw: &str) -> anyhow::Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
-    ensure!(!trimmed.is_empty(), "请填写固定域名地址（例如 https://codex.example.com）");
+    ensure!(
+        !trimmed.is_empty(),
+        "请填写固定域名地址（例如 https://codex.example.com）"
+    );
     let with_scheme = if trimmed.contains("://") {
         trimmed.to_string()
     } else {
@@ -480,9 +529,18 @@ pub fn normalize_public_url(raw: &str) -> anyhow::Result<String> {
     };
     let url = reqwest::Url::parse(&with_scheme).context("公网域名格式无效")?;
     ensure!(url.scheme() == "https", "公网域名必须使用 https://");
-    ensure!(url.username().is_empty() && url.password().is_none(), "公网域名不能包含账号密码");
-    ensure!(url.query().is_none() && url.fragment().is_none(), "公网域名不能包含查询参数或锚点");
-    ensure!(url.path().is_empty() || url.path() == "/", "请只填写域名根地址，不要带路径");
+    ensure!(
+        url.username().is_empty() && url.password().is_none(),
+        "公网域名不能包含账号密码"
+    );
+    ensure!(
+        url.query().is_none() && url.fragment().is_none(),
+        "公网域名不能包含查询参数或锚点"
+    );
+    ensure!(
+        url.path().is_empty() || url.path() == "/",
+        "请只填写域名根地址，不要带路径"
+    );
     let host = url.host_str().context("缺少主机名")?.to_ascii_lowercase();
     ensure!(
         host.contains('.') && host != "localhost" && host.parse::<std::net::IpAddr>().is_err(),
@@ -515,9 +573,17 @@ pub fn extract_quick_url(line: &str) -> Option<String> {
         if let Ok(parsed) = reqwest::Url::parse(candidate) {
             if let Some(host) = parsed.host_str() {
                 let lower = host.to_ascii_lowercase();
-                if lower.ends_with(".trycloudflare.com") && lower != "api.trycloudflare.com" && lower.len() > ".trycloudflare.com".len() {
+                if lower.ends_with(".trycloudflare.com")
+                    && lower != "api.trycloudflare.com"
+                    && lower.len() > ".trycloudflare.com".len()
+                {
                     let sub = &lower[..lower.len() - ".trycloudflare.com".len()];
-                    if !sub.is_empty() && !sub.contains('.') && sub.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+                    if !sub.is_empty()
+                        && !sub.contains('.')
+                        && sub
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    {
                         return Some(format!("https://{lower}"));
                     }
                 }
@@ -539,7 +605,9 @@ fn classify_log_error(line: &str) -> Option<&'static str> {
         Some("Cloudflare 服务端拒绝注册隧道")
     } else if line.contains("failed to request quick Tunnel") {
         Some("申请临时隧道地址失败，请检查网络或代理设置")
-    } else if line.contains("Unable to establish connection") || line.contains("context deadline exceeded") {
+    } else if line.contains("Unable to establish connection")
+        || line.contains("context deadline exceeded")
+    {
         Some("无法连接到 Cloudflare 边缘节点，请检查网络或代理")
     } else {
         None
@@ -549,15 +617,39 @@ fn classify_log_error(line: &str) -> Option<&'static str> {
 /// 检查本机是否配置了到 Cloudflare 的系统代理或环境变量代理。
 fn detect_tunnel_proxy() -> Option<String> {
     crate::proxy::detect_system_proxy_for_url("https://api.trycloudflare.com")
-        .or_else(|| std::env::var("HTTPS_PROXY").ok().filter(|v| !v.trim().is_empty()))
-        .or_else(|| std::env::var("https_proxy").ok().filter(|v| !v.trim().is_empty()))
-        .or_else(|| std::env::var("HTTP_PROXY").ok().filter(|v| !v.trim().is_empty()))
-        .or_else(|| std::env::var("http_proxy").ok().filter(|v| !v.trim().is_empty()))
-        .or_else(|| std::env::var("ALL_PROXY").ok().filter(|v| !v.trim().is_empty()))
+        .or_else(|| {
+            std::env::var("HTTPS_PROXY")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .or_else(|| {
+            std::env::var("https_proxy")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .or_else(|| {
+            std::env::var("HTTP_PROXY")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .or_else(|| {
+            std::env::var("http_proxy")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .or_else(|| {
+            std::env::var("ALL_PROXY")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
 }
 
 pub fn managed_binary_path() -> PathBuf {
-    let name = if cfg!(windows) { "cloudflared.exe" } else { "cloudflared" };
+    let name = if cfg!(windows) {
+        "cloudflared.exe"
+    } else {
+        "cloudflared"
+    };
     super::state_path().with_file_name("bin").join(name)
 }
 
@@ -584,7 +676,11 @@ fn find_existing_binary() -> Option<PathBuf> {
     if is_executable_file(&managed) {
         return Some(managed);
     }
-    let binary_name = if cfg!(windows) { "cloudflared.exe" } else { "cloudflared" };
+    let binary_name = if cfg!(windows) {
+        "cloudflared.exe"
+    } else {
+        "cloudflared"
+    };
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
             let candidate = dir.join(binary_name);
@@ -594,7 +690,10 @@ fn find_existing_binary() -> Option<PathBuf> {
         }
     }
     #[cfg(target_os = "macos")]
-    for candidate in ["/opt/homebrew/bin/cloudflared", "/usr/local/bin/cloudflared"] {
+    for candidate in [
+        "/opt/homebrew/bin/cloudflared",
+        "/usr/local/bin/cloudflared",
+    ] {
         let path = PathBuf::from(candidate);
         if is_executable_file(&path) {
             return Some(path);
@@ -603,15 +702,39 @@ fn find_existing_binary() -> Option<PathBuf> {
     None
 }
 
-fn download_asset_info() -> anyhow::Result<(&'static str, bool)> {
+fn download_asset_info() -> anyhow::Result<(&'static str, bool, &'static str)> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => Ok(("cloudflared-darwin-arm64.tgz", true)),
-        ("macos", "x86_64") => Ok(("cloudflared-darwin-amd64.tgz", true)),
-        ("linux", "x86_64") => Ok(("cloudflared-linux-amd64", false)),
-        ("linux", "aarch64") => Ok(("cloudflared-linux-arm64", false)),
-        ("windows", "x86_64") => Ok(("cloudflared-windows-amd64.exe", false)),
-        ("windows", "aarch64") => Ok(("cloudflared-windows-arm64.exe", false)),
-        (os, arch) => bail!("当前平台（{os}/{arch}）暂不支持自动下载 cloudflared，请手动安装到 PATH"),
+        ("macos", "aarch64") => Ok((
+            "cloudflared-darwin-arm64.tgz",
+            true,
+            "9a01239dc2fbdb1af4b7ea7230db612069ae2e6a2ca4466ee70e18b04b7156e3",
+        )),
+        ("macos", "x86_64") => Ok((
+            "cloudflared-darwin-amd64.tgz",
+            true,
+            "f64432dc7b116f78f70853900cc2bb2fd8bc2d9b38acd704b23dcdce2cacfa97",
+        )),
+        ("linux", "x86_64") => Ok((
+            "cloudflared-linux-amd64",
+            false,
+            "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2",
+        )),
+        ("linux", "aarch64") => Ok((
+            "cloudflared-linux-arm64",
+            false,
+            "4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947",
+        )),
+        ("windows", "x86_64") => Ok((
+            "cloudflared-windows-amd64.exe",
+            false,
+            "6957105acaf646bd45a85f651057bde93738a7124dc41d6324f8abfe530a7264",
+        )),
+        ("windows", "aarch64") => {
+            bail!("Windows ARM64 暂无经过固定校验的 cloudflared 发布资产，请手动安装到 PATH")
+        }
+        (os, arch) => {
+            bail!("当前平台（{os}/{arch}）暂不支持自动下载 cloudflared，请手动安装到 PATH")
+        }
     }
 }
 
@@ -620,8 +743,10 @@ async fn ensure_binary(state: &State) -> anyhow::Result<PathBuf> {
         return Ok(path);
     }
     state.set_phase("downloading", None);
-    let (asset, is_tgz) = download_asset_info()?;
-    let url = format!("https://github.com/cloudflare/cloudflared/releases/latest/download/{asset}");
+    let (asset, is_tgz, expected_sha256) = download_asset_info()?;
+    let url = format!(
+        "https://github.com/cloudflare/cloudflared/releases/download/{CLOUDFLARED_RELEASE}/{asset}"
+    );
     let client = crate::http_client::proxied_client_for_url_with_timeouts(
         "CodexPlusPlus-Tunnel",
         &url,
@@ -638,8 +763,30 @@ async fn ensure_binary(state: &State) -> anyhow::Result<PathBuf> {
         "下载 cloudflared 失败：HTTP {}",
         response.status().as_u16()
     );
-    let bytes = response.bytes().await.context("读取 cloudflared 下载内容失败")?;
+    if let Some(length) = response.content_length() {
+        ensure!(
+            length <= CLOUDFLARED_MAX_DOWNLOAD_BYTES as u64,
+            "cloudflared 下载内容超过大小上限"
+        );
+    }
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    let mut hasher = Sha256::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("读取 cloudflared 下载内容失败")?;
+        ensure!(
+            bytes.len().saturating_add(chunk.len()) <= CLOUDFLARED_MAX_DOWNLOAD_BYTES,
+            "cloudflared 下载内容超过大小上限"
+        );
+        hasher.update(&chunk);
+        bytes.extend_from_slice(&chunk);
+    }
     ensure!(bytes.len() > 1024 * 1024, "下载到的 cloudflared 文件不完整");
+    let actual_sha256 = format!("{:x}", hasher.finalize());
+    ensure!(
+        actual_sha256.eq_ignore_ascii_case(expected_sha256),
+        "cloudflared 校验失败，拒绝执行下载内容"
+    );
 
     let target = managed_binary_path();
     let bin_dir = target.parent().context("无效的二进制缓存目录")?;
@@ -666,7 +813,11 @@ async fn ensure_binary(state: &State) -> anyhow::Result<PathBuf> {
         );
         staging.join("cloudflared")
     } else {
-        let bin = staging.join(if cfg!(windows) { "cloudflared.exe" } else { "cloudflared" });
+        let bin = staging.join(if cfg!(windows) {
+            "cloudflared.exe"
+        } else {
+            "cloudflared"
+        });
         std::fs::write(&bin, &bytes)?;
         bin
     };
@@ -789,19 +940,29 @@ mod tests {
         let (action_lit, rest) = after_call.split_once(", JSON.parse(").expect("JSON.parse(");
         let action: String = serde_json::from_str(action_lit.trim()).expect("action literal");
         let payload_lit = rest.split_once(")));").expect(")));").0;
-        let payload_json: String = serde_json::from_str(payload_lit.trim()).expect("payload literal");
+        let payload_json: String =
+            serde_json::from_str(payload_lit.trim()).expect("payload literal");
         let params: Value = serde_json::from_str(&payload_json).expect("params json");
         (action, params)
     }
 
-    async fn serve_mock_cdp(listener: TcpListener, cdp_port: u16, state: Arc<Mutex<MockDesktopState>>, notify: Arc<Notify>) {
+    async fn serve_mock_cdp(
+        listener: TcpListener,
+        cdp_port: u16,
+        state: Arc<Mutex<MockDesktopState>>,
+        notify: Arc<Notify>,
+    ) {
         loop {
-            let Ok((mut stream, _)) = listener.accept().await else { break };
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
             let state = state.clone();
             let notify = notify.clone();
             tokio::spawn(async move {
                 let mut peek = [0u8; 64];
-                let Ok(n) = stream.peek(&mut peek).await else { return };
+                let Ok(n) = stream.peek(&mut peek).await else {
+                    return;
+                };
                 if n == 0 {
                     return;
                 }
@@ -824,11 +985,18 @@ mod tests {
                     let _ = stream.write_all(reply.as_bytes()).await;
                     return;
                 }
-                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { return };
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
                 while let Some(Ok(Message::Text(text))) = ws.next().await {
-                    let Ok(cmd) = serde_json::from_str::<Value>(&text) else { break };
+                    let Ok(cmd) = serde_json::from_str::<Value>(&text) else {
+                        break;
+                    };
                     let id = cmd["id"].as_u64().unwrap_or(1);
-                    let expr = cmd.pointer("/params/expression").and_then(Value::as_str).unwrap_or_default();
+                    let expr = cmd
+                        .pointer("/params/expression")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
                     let (action, params) = parse_native_call(expr);
                     let value = match action.as_str() {
                         "list" => {
@@ -852,7 +1020,8 @@ mod tests {
                                 let guard = state.lock().unwrap();
                                 assert_eq!(params["before"], "turn-1");
                                 let cursor_str = params["cursor"].as_str().expect("earlier cursor");
-                                let bound: Value = serde_json::from_str(cursor_str).expect("cursor json");
+                                let bound: Value =
+                                    serde_json::from_str(cursor_str).expect("cursor json");
                                 assert_eq!(bound["threadId"], guard.thread_id);
                                 assert_eq!(bound["before"], "turn-1");
                                 json!({
@@ -869,7 +1038,10 @@ mod tests {
                                     }],
                                 })
                             } else if params.get("wait").and_then(Value::as_bool) == Some(true) {
-                                let last_stamp = params.get("idleStamp").and_then(Value::as_str).map(str::to_string);
+                                let last_stamp = params
+                                    .get("idleStamp")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string);
                                 loop {
                                     let notified = notify.notified();
                                     {
@@ -879,7 +1051,10 @@ mod tests {
                                             break guard.current_view();
                                         }
                                     }
-                                    if tokio::time::timeout(Duration::from_millis(200), notified).await.is_err() {
+                                    if tokio::time::timeout(Duration::from_millis(200), notified)
+                                        .await
+                                        .is_err()
+                                    {
                                         break json!({ "unchanged": true });
                                     }
                                 }
@@ -933,7 +1108,9 @@ mod tests {
         body: Option<&Value>,
     ) -> (u16, Value) {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let bytes = body.map(|v| serde_json::to_vec(v).unwrap()).unwrap_or_default();
+        let bytes = body
+            .map(|v| serde_json::to_vec(v).unwrap())
+            .unwrap_or_default();
         let mut raw = format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\n");
         if let Some(origin) = origin {
             raw.push_str(&format!("Origin: {origin}\r\n"));
@@ -964,7 +1141,10 @@ mod tests {
             .lines()
             .find_map(|line| {
                 let (k, v) = line.split_once(':')?;
-                k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse().ok())
+                    .flatten()
             })
             .expect("response Content-Length");
         let body_start = header_end + 4;
@@ -973,7 +1153,8 @@ mod tests {
             assert!(n > 0, "unexpected EOF before Content-Length");
             response.extend_from_slice(&chunk[..n]);
         }
-        let payload = String::from_utf8(response[body_start..body_start + content_length].to_vec()).unwrap();
+        let payload =
+            String::from_utf8(response[body_start..body_start + content_length].to_vec()).unwrap();
         let status: u16 = head
             .lines()
             .next()
@@ -983,7 +1164,8 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        let json: Value = serde_json::from_str(&payload).unwrap_or_else(|_| json!({ "raw": payload }));
+        let json: Value =
+            serde_json::from_str(&payload).unwrap_or_else(|_| json!({ "raw": payload }));
         (status, json)
     }
 
@@ -994,13 +1176,17 @@ mod tests {
         bearer: &str,
     ) -> tokio_tungstenite::WebSocketStream<TcpStream> {
         let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let mut request = format!("ws://{host}{path_and_query}").into_client_request().unwrap();
+        let mut request = format!("ws://{host}{path_and_query}")
+            .into_client_request()
+            .unwrap();
         // 原生客户端不带 Origin，仅携带 Host 与 Authorization: Bearer。
         request.headers_mut().remove("Origin");
         request
             .headers_mut()
             .insert("Authorization", format!("Bearer {bearer}").parse().unwrap());
-        let (ws, response) = tokio_tungstenite::client_async(request, stream).await.unwrap();
+        let (ws, response) = tokio_tungstenite::client_async(request, stream)
+            .await
+            .unwrap();
         assert_eq!(response.status().as_u16(), 101);
         ws
     }
@@ -1022,7 +1208,9 @@ mod tests {
     /// 同时验证 Host 不符、跨域 Origin、本机主令牌均被拒绝。
     #[test]
     fn native_client_contract_over_tunnel_scope() {
-        let _serial = super::super::tests::HOSTS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = super::super::tests::HOSTS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         remote::set_state_path_for_tests(Some(tmp.path().join("remote-control.json")));
         struct Restore;
@@ -1081,7 +1269,16 @@ mod tests {
             let server_task = tokio::spawn(server::serve(tunnel_listener, context));
 
             // 3. 安全边界负向验证：Host 不符 / 跨域 Origin / 本机主令牌均被拒绝。
-            let (status, _) = http_exchange(tunnel_port, "GET", "/api/me", "evil.example.com", None, None, None).await;
+            let (status, _) = http_exchange(
+                tunnel_port,
+                "GET",
+                "/api/me",
+                "evil.example.com",
+                None,
+                None,
+                None,
+            )
+            .await;
             assert_eq!(status, 421, "Host 不符必须返回 421");
 
             let (status, _) = http_exchange(
@@ -1128,7 +1325,16 @@ mod tests {
             assert_eq!(paired["data"]["device"]["role"], "message");
 
             // 核对 /api/me 与角色越权拦截（message 设备不能改设置）。
-            let (status, me) = http_exchange(tunnel_port, "GET", "/api/me", TUNNEL_HOST, None, Some(&device_token), None).await;
+            let (status, me) = http_exchange(
+                tunnel_port,
+                "GET",
+                "/api/me",
+                TUNNEL_HOST,
+                None,
+                Some(&device_token),
+                None,
+            )
+            .await;
             assert_eq!(status, 200);
             assert_eq!(me["data"]["kind"], "device");
             assert_eq!(me["data"]["role"], "message");
@@ -1147,8 +1353,16 @@ mod tests {
             assert_eq!(status, 403, "message 角色不能调用需要 full 权限的设置接口");
 
             // 5. 列会话（不带 Origin）。
-            let (status, threads) =
-                http_exchange(tunnel_port, "GET", "/api/threads", TUNNEL_HOST, None, Some(&device_token), None).await;
+            let (status, threads) = http_exchange(
+                tunnel_port,
+                "GET",
+                "/api/threads",
+                TUNNEL_HOST,
+                None,
+                Some(&device_token),
+                None,
+            )
+            .await;
             assert_eq!(status, 200, "列会话失败：{threads}");
             assert_eq!(threads["data"]["threads"][0]["id"], thread_id);
             assert_eq!(threads["data"]["threads"][0]["status"], "active");
@@ -1206,11 +1420,17 @@ mod tests {
                 .into_text()
                 .unwrap();
             let frame1: Value = serde_json::from_str(&frame1_text).unwrap();
-            assert_eq!(frame1["type"], "delta", "携带匹配 prefix 应直接收到增量帧：{frame1}");
+            assert_eq!(
+                frame1["type"], "delta",
+                "携带匹配 prefix 应直接收到增量帧：{frame1}"
+            );
             assert_eq!(frame1["base"], 0);
             assert_eq!(frame1["seq"], 1);
             assert_eq!(frame1["keep"], 1);
-            let resume_cursor = frame1["cursor"].as_str().expect("resumable cursor").to_string();
+            let resume_cursor = frame1["cursor"]
+                .as_str()
+                .expect("resumable cursor")
+                .to_string();
 
             ws1.send(Message::text(r#"{"ack":1}"#)).await.unwrap();
             ws1.send(Message::text("ping")).await.unwrap();
@@ -1221,7 +1441,10 @@ mod tests {
                 .unwrap()
                 .into_text()
                 .unwrap();
-            assert_eq!(serde_json::from_str::<Value>(&pong_text).unwrap()["type"], "pong");
+            assert_eq!(
+                serde_json::from_str::<Value>(&pong_text).unwrap()["type"],
+                "pong"
+            );
             let _ = ws1.close(None).await;
 
             // 断网期间桌面端流式追加文本，随后原生客户端带 have + resume + lastSeq 重连。
@@ -1254,7 +1477,10 @@ mod tests {
             assert_eq!(frame2["base"], 1);
             assert_eq!(frame2["seq"], 2);
             assert_eq!(frame2["keep"], 1);
-            assert_eq!(frame2["append"], json!({ "index": 1, "text": " + 断线续传增量" }));
+            assert_eq!(
+                frame2["append"],
+                json!({ "index": 1, "text": " + 断线续传增量" })
+            );
             assert_eq!(frame2["turns"], json!([]));
             ws2.send(Message::text(r#"{"ack":2}"#)).await.unwrap();
 
@@ -1271,7 +1497,10 @@ mod tests {
             .await;
             assert_eq!(status, 200, "发送消息失败：{send_resp}");
             assert_eq!(send_resp["data"]["kind"], "start");
-            assert_eq!(desktop_state.lock().unwrap().sent_texts, vec!["外出测试消息"]);
+            assert_eq!(
+                desktop_state.lock().unwrap().sent_texts,
+                vec!["外出测试消息"]
+            );
 
             let frame3_text = tokio::time::timeout(Duration::from_secs(5), ws2.next())
                 .await
@@ -1299,10 +1528,27 @@ mod tests {
             let revoked: Value = serde_json::from_str(&revoked_text).unwrap();
             assert_eq!(revoked["type"], "revoked");
 
-            let (status, _) = http_exchange(tunnel_port, "GET", "/api/me", TUNNEL_HOST, None, Some(&device_token), None).await;
+            let (status, _) = http_exchange(
+                tunnel_port,
+                "GET",
+                "/api/me",
+                TUNNEL_HOST,
+                None,
+                Some(&device_token),
+                None,
+            )
+            .await;
             assert_eq!(status, 401, "撤销后 /api/me 必须返回 401");
-            let (status, _) =
-                http_exchange(tunnel_port, "GET", "/api/threads", TUNNEL_HOST, None, Some(&device_token), None).await;
+            let (status, _) = http_exchange(
+                tunnel_port,
+                "GET",
+                "/api/threads",
+                TUNNEL_HOST,
+                None,
+                Some(&device_token),
+                None,
+            )
+            .await;
             assert_eq!(status, 401, "撤销后 /api/threads 必须返回 401");
 
             server_task.abort();

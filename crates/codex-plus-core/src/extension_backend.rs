@@ -172,7 +172,10 @@ struct PendingRequest {
 
 impl Drop for PendingRequest {
     fn drop(&mut self) {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
     }
 }
 
@@ -196,7 +199,11 @@ impl BackendUsers {
         } else {
             self.anonymous_calls += 1;
         }
-        BackendCall { slot: slot.to_owned(), generation: self.generation.clone(), anonymous: instance.is_none() }
+        BackendCall {
+            slot: slot.to_owned(),
+            generation: self.generation.clone(),
+            anonymous: instance.is_none(),
+        }
     }
 }
 
@@ -283,15 +290,18 @@ impl Backends {
 
     fn stop_where(&mut self, matches: impl Fn(&str, tokio::runtime::Id) -> bool) -> bool {
         let before = self.running.len() + self.starting.len();
-        self.running.retain(|key, backend| !matches(key, backend.runtime_id));
-        self.starting.retain(|key, backend| !matches(key, backend.runtime_id));
+        self.running
+            .retain(|key, backend| !matches(key, backend.runtime_id));
+        self.starting
+            .retain(|key, backend| !matches(key, backend.runtime_id));
         before != self.running.len() + self.starting.len()
     }
 }
 
 /// 同一把锁覆盖启动登记、转入运行和停止。只在锁内操作表，不持锁扫描扩展、启动 Node 或等待 IO。
 fn backends() -> std::sync::MutexGuard<'static, Backends> {
-    static BACKENDS: std::sync::LazyLock<std::sync::Mutex<Backends>> = std::sync::LazyLock::new(Default::default);
+    static BACKENDS: std::sync::LazyLock<std::sync::Mutex<Backends>> =
+        std::sync::LazyLock::new(Default::default);
     BACKENDS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -392,7 +402,8 @@ async fn spawn(
     let fingerprint = fingerprint(&script, &config);
     let node = crate::extension_node::require_node()?;
     let data = data_override.unwrap_or_else(|| data_dir(manager, &extension, host));
-    std::fs::create_dir_all(&data).with_context(|| format!("无法创建拓展数据目录 {}", data.display()))?;
+    std::fs::create_dir_all(&data)
+        .with_context(|| format!("无法创建拓展数据目录 {}", data.display()))?;
     let mut command = tokio::process::Command::new(node);
     // Claude Desktop 的后台用 claude-local 里那份运行器：单独的 ClaudeMom 托管后台时用的也是它，
     // 后台脚本拿到的 ctx 两边才一样。
@@ -417,9 +428,12 @@ async fn spawn(
     #[cfg(windows)]
     command.creation_flags(crate::windows_create_no_window());
     let mut child = command.spawn().context("无法启动拓展后台")?;
-    let stdin = Arc::new(Mutex::new(child.stdin.take().context("拓展后台没有 stdin")?));
+    let stdin = Arc::new(Mutex::new(
+        child.stdin.take().context("拓展后台没有 stdin")?,
+    ));
     let stdout = child.stdout.take().context("拓展后台没有 stdout")?;
-    let mut init = json!({ "script": script, "extension": extension, "config": config, "dataDir": data });
+    let mut init =
+        json!({ "script": script, "extension": extension, "config": config, "dataDir": data });
     if host == BackendHost::ClaudeDesktop {
         init["host"] = json!("claudeDesktop");
     }
@@ -460,14 +474,19 @@ async fn spawn(
                         };
                         let reply = match result {
                             Ok(result) => json!({ "hostReply": host_id, "result": result }),
-                            Err(error) => json!({ "hostReply": host_id, "error": format!("{error:#}") }),
+                            Err(error) => {
+                                json!({ "hostReply": host_id, "error": format!("{error:#}") })
+                            }
                         };
                         let mut writer = host_stdin.lock().await;
                         let _ = writer.write_all(format!("{reply}\n").as_bytes()).await;
                         let _ = writer.flush().await;
                     });
                 } else if let Some(id) = message.get("id").and_then(Value::as_u64) {
-                    let sender = pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                    let sender = pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&id);
                     if let Some(sender) = sender {
                         let outcome = match message.get("error").and_then(Value::as_str) {
                             Some(error) => Err(error.to_string()),
@@ -533,31 +552,53 @@ pub(crate) fn host_call<'a>(
 }
 
 async fn host_call_inner(message: &Value, manager: &UserScriptManager) -> anyhow::Result<Value> {
-    let service = message.get("service").and_then(Value::as_str).unwrap_or_default().to_string();
-    let method = message.get("method").and_then(Value::as_str).unwrap_or_default().to_string();
+    let service = message
+        .get("service")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let method = message
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     let params = message.get("params").cloned().unwrap_or(Value::Null);
     match (service.as_str(), method.as_str()) {
         ("sessionQuery", _) => {
             let home = crate::codex_sqlite::default_codex_home_dir();
-            tokio::task::spawn_blocking(move || crate::extension_history::call(&home, &method, &params)).await?
+            tokio::task::spawn_blocking(move || {
+                crate::extension_history::call(&home, &method, &params)
+            })
+            .await?
         }
         ("services", "call") => {
             // 后台都托管在处理桥接的那个进程里。本进程不是它（拓展 MCP、钩子进程）时经 Codex 页面的桥接转过去，
             // 否则同一个后台会在两个进程里各起一份，状态对不上。
             if let Some(ports) = REMOTE_BRIDGE_PORTS.get() {
-                let result = remote_bridge_call(ports, "/extensions/services/call", &params).await?;
+                let result =
+                    remote_bridge_call(ports, "/extensions/services/call", &params).await?;
                 return Ok(result.get("result").cloned().unwrap_or(Value::Null));
             }
             call_service(manager, &params).await
         }
-        ("sessions", "list" | "create" | "fork" | "rename" | "append" | "startTurn" | "steer" | "interrupt" | "compact") => {
+        (
+            "sessions",
+            "list" | "create" | "fork" | "rename" | "append" | "startTurn" | "steer" | "interrupt"
+            | "compact",
+        ) => {
             // 会话写入经 Codex 页面里的 app-server 连接完成：在页面里调 __codexPlusSessionsCall。
-            let ports = REMOTE_BRIDGE_PORTS.get().cloned().unwrap_or_else(default_debug_ports);
+            let ports = REMOTE_BRIDGE_PORTS
+                .get()
+                .cloned()
+                .unwrap_or_else(default_debug_ports);
             page_call(&ports, "__codexPlusSessionsCall", &json!(method), &params).await
         }
         ("ui", "ask" | "toast") => {
             // 问用户 / 提示：在 Codex 页面里弹，等用户回答（提问最长等 10 分钟）。
-            let ports = REMOTE_BRIDGE_PORTS.get().cloned().unwrap_or_else(default_debug_ports);
+            let ports = REMOTE_BRIDGE_PORTS
+                .get()
+                .cloned()
+                .unwrap_or_else(default_debug_ports);
             page_call(&ports, "__codexPlusUiCall", &json!(method), &params).await
         }
         // stream 只有命令行入口（[`run_host_call_cli`]）能边收边吐；别的通道一次性返回同样的结果。
@@ -576,7 +617,10 @@ fn default_debug_ports() -> Vec<u16> {
     }
     for path in records {
         if let Ok(Some(status)) = crate::status::StatusStore::new(path).load_latest() {
-            if let Some(port) = status.debug_port.filter(|port| *port > 0 && !ports.contains(port)) {
+            if let Some(port) = status
+                .debug_port
+                .filter(|port| *port > 0 && !ports.contains(port))
+            {
                 ports.push(port);
             }
         }
@@ -588,13 +632,21 @@ fn default_debug_ports() -> Vec<u16> {
 }
 
 /// 在 Codex 页面里调用一个全局函数 `window[function](name, params)`，返回它的结果。
-async fn page_call(ports: &[u16], function: &str, name: &Value, params: &Value) -> anyhow::Result<Value> {
+async fn page_call(
+    ports: &[u16],
+    function: &str,
+    name: &Value,
+    params: &Value,
+) -> anyhow::Result<Value> {
     let mut websocket = None;
     for port in ports {
         let Ok(targets) = crate::cdp::list_targets(*port).await else {
             continue;
         };
-        if let Some(url) = crate::cdp::pick_injectable_codex_page_target(&targets).ok().and_then(|target| target.web_socket_debugger_url) {
+        if let Some(url) = crate::cdp::pick_injectable_codex_page_target(&targets)
+            .ok()
+            .and_then(|target| target.web_socket_debugger_url)
+        {
             websocket = Some(url);
             break;
         }
@@ -605,11 +657,19 @@ async fn page_call(ports: &[u16], function: &str, name: &Value, params: &Value) 
     );
     // 提问要等用户回答：按它的 timeoutMs 多给 5 秒；其余页面调用（会话写入）给 30 秒。
     let timeout = if function == "__codexPlusUiCall" && name == "ask" {
-        Duration::from_millis(params.get("timeoutMs").and_then(Value::as_u64).unwrap_or(600_000).min(600_000) + 5_000)
+        Duration::from_millis(
+            params
+                .get("timeoutMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(600_000)
+                .min(600_000)
+                + 5_000,
+        )
     } else {
         Duration::from_secs(30)
     };
-    let response = crate::bridge::evaluate_script_with_timeout(&websocket, &expression, timeout).await?;
+    let response =
+        crate::bridge::evaluate_script_with_timeout(&websocket, &expression, timeout).await?;
     if let Some(exception) = response.pointer("/result/exceptionDetails") {
         let message = exception
             .pointer("/exception/description")
@@ -618,7 +678,10 @@ async fn page_call(ports: &[u16], function: &str, name: &Value, params: &Value) 
             .unwrap_or("未知错误");
         anyhow::bail!("{}", message.lines().next().unwrap_or(message));
     }
-    let text = response.pointer("/result/result/value").and_then(Value::as_str).unwrap_or("null");
+    let text = response
+        .pointer("/result/result/value")
+        .and_then(Value::as_str)
+        .unwrap_or("null");
     Ok(serde_json::from_str(text).unwrap_or(Value::Null))
 }
 
@@ -648,23 +711,34 @@ pub fn set_host_exe_env(command: &mut tokio::process::Command) {
 pub async fn run_host_call_cli(manager: &UserScriptManager) -> i32 {
     use std::io::Read;
     let mut raw = Vec::new();
-    let read = std::io::stdin().take(MAX_HOST_CALL_BYTES + 1).read_to_end(&mut raw);
+    let read = std::io::stdin()
+        .take(MAX_HOST_CALL_BYTES + 1)
+        .read_to_end(&mut raw);
     let reply = match read {
-        Ok(_) if raw.len() as u64 <= MAX_HOST_CALL_BYTES => match serde_json::from_slice::<Value>(&raw) {
-            Ok(message) if message.get("service").and_then(Value::as_str) == Some("llm") && message.get("method").and_then(Value::as_str) == Some("stream") => {
-                let params = message.get("params").cloned().unwrap_or(Value::Null);
-                // Rust 的 stdout 按行刷新：每个增量写完就到了 Node 那边。
-                match crate::extension_llm::stream(&params, |delta| println!("{}", json!({ "delta": delta }))).await {
+        Ok(_) if raw.len() as u64 <= MAX_HOST_CALL_BYTES => {
+            match serde_json::from_slice::<Value>(&raw) {
+                Ok(message)
+                    if message.get("service").and_then(Value::as_str) == Some("llm")
+                        && message.get("method").and_then(Value::as_str) == Some("stream") =>
+                {
+                    let params = message.get("params").cloned().unwrap_or(Value::Null);
+                    // Rust 的 stdout 按行刷新：每个增量写完就到了 Node 那边。
+                    match crate::extension_llm::stream(&params, |delta| {
+                        println!("{}", json!({ "delta": delta }))
+                    })
+                    .await
+                    {
+                        Ok(result) => json!({ "result": result }),
+                        Err(error) => json!({ "error": format!("{error:#}") }),
+                    }
+                }
+                Ok(message) => match host_call(&message, manager).await {
                     Ok(result) => json!({ "result": result }),
                     Err(error) => json!({ "error": format!("{error:#}") }),
-                }
+                },
+                Err(error) => json!({ "error": format!("宿主调用的输入不是 JSON：{error}") }),
             }
-            Ok(message) => match host_call(&message, manager).await {
-                Ok(result) => json!({ "result": result }),
-                Err(error) => json!({ "error": format!("{error:#}") }),
-            },
-            Err(error) => json!({ "error": format!("宿主调用的输入不是 JSON：{error}") }),
-        },
+        }
         _ => json!({ "error": "宿主调用的输入过大或读取失败" }),
     };
     println!("{reply}");
@@ -678,25 +752,62 @@ async fn remote_bridge_call(ports: &[u16], path: &str, payload: &Value) -> anyho
         let Ok(targets) = crate::cdp::list_targets(*port).await else {
             continue;
         };
-        if let Some(url) = crate::cdp::pick_injectable_codex_page_target(&targets).ok().and_then(|target| target.web_socket_debugger_url) {
+        if let Some(url) = crate::cdp::pick_injectable_codex_page_target(&targets)
+            .ok()
+            .and_then(|target| target.web_socket_debugger_url)
+        {
             websocket = Some(url);
             break;
         }
     }
     let websocket = websocket.context("没有找到已连接的 Codex 页面，无法调用拓展服务")?;
-    let expression = format!(
-        "(async () => JSON.stringify(await window.__codexSessionDeleteBridge({}, {})))()",
-        json!(path),
-        payload
-    );
-    let response = crate::bridge::evaluate_script_with_await_promise(&websocket, &expression, true).await?;
-    if let Some(exception) = response.pointer("/result/exceptionDetails") {
-        anyhow::bail!("页面桥接出错：{}", exception.get("text").and_then(Value::as_str).unwrap_or("未知错误"));
+    let capability = crate::bridge::bridge_capability_for_target(&websocket)
+        .context("当前 Codex 页面没有可用的桥接授权")?;
+    let mut bridge_payload = payload.clone();
+    if let Some(object) = bridge_payload.as_object_mut() {
+        object.insert(
+            "__codexPlusBridgeKind".to_string(),
+            Value::String("host".to_string()),
+        );
+    } else {
+        bridge_payload = json!({
+            "__codexPlusBridgeKind": "host",
+            "value": bridge_payload,
+        });
     }
-    let text = response.pointer("/result/result/value").and_then(Value::as_str).context("页面桥接没有返回结果")?;
+    let expression = format!(
+        "(async () => JSON.stringify(await window.__codexSessionDeleteBridge({}, {}, {})))()",
+        json!(path),
+        bridge_payload,
+        json!(capability),
+    );
+    let response =
+        crate::bridge::evaluate_script_with_await_promise(&websocket, &expression, true).await?;
+    if let Some(exception) = response.pointer("/result/exceptionDetails") {
+        anyhow::bail!(
+            "页面桥接出错：{}",
+            exception
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("未知错误")
+        );
+    }
+    let text = response
+        .pointer("/result/result/value")
+        .and_then(Value::as_str)
+        .context("页面桥接没有返回结果")?;
     let result: Value = serde_json::from_str(text)?;
-    if result.get("status").and_then(Value::as_str) == Some("failed") || result.get("error").is_some() {
-        anyhow::bail!("{}", result.get("message").or_else(|| result.get("error")).and_then(Value::as_str).unwrap_or("服务调用失败"));
+    if result.get("status").and_then(Value::as_str) == Some("failed")
+        || result.get("error").is_some()
+    {
+        anyhow::bail!(
+            "{}",
+            result
+                .get("message")
+                .or_else(|| result.get("error"))
+                .and_then(Value::as_str)
+                .unwrap_or("服务调用失败")
+        );
     }
     Ok(result)
 }
@@ -705,15 +816,12 @@ async fn remote_bridge_call(ports: &[u16], path: &str, payload: &Value) -> anyho
 /// 一轮对话里可能连续几十次，没必要每次都整轮扫描。改动最多 2 秒后生效。
 const SCAN_CACHE_TTL: Duration = Duration::from_secs(2);
 type ScanCache<T> = std::sync::LazyLock<std::sync::Mutex<HashMap<String, (std::time::Instant, T)>>>;
-static BACKEND_SCAN: ScanCache<Result<(String, PathBuf, Value), String>> = std::sync::LazyLock::new(Default::default);
+static BACKEND_SCAN: ScanCache<Result<(String, PathBuf, Value), String>> =
+    std::sync::LazyLock::new(Default::default);
 static SERVICE_SCAN: ScanCache<Vec<(String, String)>> = std::sync::LazyLock::new(Default::default);
 
 fn cached<T: Clone>(cache: &ScanCache<T>, key: &str, load: impl FnOnce() -> T) -> T {
-    if let Some((at, value)) = cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(key)
-    {
+    if let Some((at, value)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(key) {
         if at.elapsed() < SCAN_CACHE_TTL {
             return value.clone();
         }
@@ -726,12 +834,20 @@ fn cached<T: Clone>(cache: &ScanCache<T>, key: &str, load: impl FnOnce() -> T) -
     value
 }
 
-fn declared_backend(manager: &UserScriptManager, key: &str) -> anyhow::Result<(String, PathBuf, Value)> {
+fn declared_backend(
+    manager: &UserScriptManager,
+    key: &str,
+) -> anyhow::Result<(String, PathBuf, Value)> {
     if !backends().running.contains_key(&slot(manager, key)) {
         return manager.enabled_extension_backend(key);
     }
     let cache_key = format!("{}\u{0}{key}", manager.config_path().display());
-    cached(&BACKEND_SCAN, &cache_key, || manager.enabled_extension_backend(key).map_err(|error| error.to_string())).map_err(anyhow::Error::msg)
+    cached(&BACKEND_SCAN, &cache_key, || {
+        manager
+            .enabled_extension_backend(key)
+            .map_err(|error| error.to_string())
+    })
+    .map_err(anyhow::Error::msg)
 }
 
 fn backend_services(manager: &UserScriptManager) -> anyhow::Result<Vec<(String, String)>> {
@@ -768,20 +884,41 @@ pub fn invalidate_scan_cache() {
 
 /// 按服务名调用提供它的后台：`{ name, method, args, timeoutMs? }`。后台没起就先起。
 pub async fn call_service(manager: &UserScriptManager, params: &Value) -> anyhow::Result<Value> {
-    let name = params.get("name").and_then(Value::as_str).context("缺少服务名")?;
-    let method = params.get("method").and_then(Value::as_str).filter(|method| !method.is_empty()).context("缺少服务方法名")?;
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .context("缺少服务名")?;
+    let method = params
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|method| !method.is_empty())
+        .context("缺少服务方法名")?;
     let (_, key) = backend_services(manager)?
         .into_iter()
         .find(|(service, _)| service == name)
-        .with_context(|| format!("没有拓展提供服务 {name}（需要在 codexpp.json 的 backend.provides 里声明）"))?;
+        .with_context(|| {
+            format!("没有拓展提供服务 {name}（需要在 codexpp.json 的 backend.provides 里声明）")
+        })?;
     let timeout = params
         .get("timeoutMs")
         .and_then(Value::as_u64)
         .map(Duration::from_millis)
         .unwrap_or(DEFAULT_CALL_TIMEOUT)
         .min(Duration::from_secs(24));
-    let args = params.get("args").cloned().filter(Value::is_array).unwrap_or_else(|| json!([]));
-    call(manager, &key, "__service", json!({ "name": name, "method": method, "args": args }), timeout, None).await
+    let args = params
+        .get("args")
+        .cloned()
+        .filter(Value::is_array)
+        .unwrap_or_else(|| json!([]));
+    call(
+        manager,
+        &key,
+        "__service",
+        json!({ "name": name, "method": method, "args": args }),
+        timeout,
+        None,
+    )
+    .await
 }
 
 /// 桥接路由 `/extensions/services/call`：`{ name, method, args, timeoutMs? }`。
@@ -799,7 +936,10 @@ struct StartingGuard<'a> {
 
 impl StartingGuard<'_> {
     fn is_current(&self, table: &Backends) -> bool {
-        table.starting.get(self.key).is_some_and(|entry| self.ready.same_channel(&entry.ready.subscribe()))
+        table
+            .starting
+            .get(self.key)
+            .is_some_and(|entry| self.ready.same_channel(&entry.ready.subscribe()))
     }
 }
 
@@ -827,15 +967,28 @@ impl BackendSource {
     }
 
     /// 启动期间管理器可能在另一个进程里停用、删除或更新了拓展，入表前必须绕过扫描缓存。
-    fn current(&self, manager: &UserScriptManager, key: &str, method: &str) -> anyhow::Result<(String, PathBuf, Value)> {
+    fn current(
+        &self,
+        manager: &UserScriptManager,
+        key: &str,
+        method: &str,
+    ) -> anyhow::Result<(String, PathBuf, Value)> {
         match self {
             Self::Codex => manager.enabled_extension_backend(key),
             Self::Claude { page } => manager.enabled_claude_extension_backend(key, method, *page),
             Self::ClaudeLocal(data_dir) => {
                 let package = claude_local::extensions::page_package(key)
-                    .filter(|package| !package.hosted && package.data_dir == *data_dir && package.methods.iter().any(|name| name == method))
+                    .filter(|package| {
+                        !package.hosted
+                            && package.data_dir == *data_dir
+                            && package.methods.iter().any(|name| name == method)
+                    })
                     .context("Claude Desktop 拓展已关闭或声明已变更")?;
-                Ok((package.id, package.backend.context("Claude Desktop 拓展没有声明后台")?, package.config))
+                Ok((
+                    package.id,
+                    package.backend.context("Claude Desktop 拓展没有声明后台")?,
+                    package.config,
+                ))
             }
         }
     }
@@ -873,17 +1026,22 @@ async fn ensure_started(
             let (sender, receiver) = watch::channel(None);
             let mut users = BackendUsers::default();
             let lease = users.acquire(&slot, instance);
-            table.starting.insert(slot.clone(), StartingBackend {
-                runtime_id,
-                users,
-                ready: sender,
-            });
+            table.starting.insert(
+                slot.clone(),
+                StartingBackend {
+                    runtime_id,
+                    users,
+                    ready: sender,
+                },
+            );
             (receiver, true, lease)
         }
     };
     if !starter {
         tokio::time::timeout(Duration::from_secs(15), ready.changed())
-            .await.context("拓展后台启动超时")?.context("拓展后台启动已取消")?;
+            .await
+            .context("拓展后台启动超时")?
+            .context("拓展后台启动已取消")?;
         let stdin = ready.borrow().clone().context("拓展后台启动已取消")?;
         return Ok((stdin, lease));
     }
@@ -901,7 +1059,9 @@ async fn ensure_started(
     };
     let (current_id, script, config) = source.current(manager, key, method)?;
     anyhow::ensure!(
-        current_id == extension && backend.fingerprint == wanted && fingerprint(&script, &config) == wanted,
+        current_id == extension
+            && backend.fingerprint == wanted
+            && fingerprint(&script, &config) == wanted,
         "拓展后台在启动期间已变更，请重试"
     );
     let mut table = backends();
@@ -930,7 +1090,17 @@ pub async fn call(
         return call_schedules(manager, key, params, timeout).await;
     }
     let declared = declared_backend(manager, key);
-    call_declared(manager, key, method, params, timeout, instance, BackendSource::Codex, declared).await
+    call_declared(
+        manager,
+        key,
+        method,
+        params,
+        timeout,
+        instance,
+        BackendSource::Codex,
+        declared,
+    )
+    .await
 }
 
 /// 同一个拓展的日程共用一份进度。调用方等到超时也要让锁跟随实际调用，直到收到回复或后台退出。
@@ -946,7 +1116,8 @@ async fn call_schedules(
     let declared = manager.enabled_extension_backend(key)?;
     let data = data_dir(manager, &declared.0, BackendHost::Codex);
     std::fs::create_dir_all(&data)?;
-    let Some(lock) = crate::settings::try_lock_exclusive_file(&data.join(".schedules.lock"))? else {
+    let Some(lock) = crate::settings::try_lock_exclusive_file(&data.join(".schedules.lock"))?
+    else {
         return Ok(json!({ "ran": [] }));
     };
     let manager = manager.clone();
@@ -981,7 +1152,10 @@ pub(crate) async fn call_claude(
 ) -> anyhow::Result<Value> {
     let source = BackendSource::Claude { page: false };
     let declared = source.current(manager, key, method);
-    call_declared(manager, key, method, params, timeout, instance, source, declared).await
+    call_declared(
+        manager, key, method, params, timeout, instance, source, declared,
+    )
+    .await
 }
 
 /// Claude 页面里的拓展脚本调后台：只能调 `claudeDesktop.methods` 里列的方法。
@@ -996,7 +1170,10 @@ pub async fn call_claude_page(
 ) -> anyhow::Result<Value> {
     let source = BackendSource::Claude { page: true };
     let declared = source.current(manager, key, method);
-    call_declared(manager, key, method, params, timeout, instance, source, declared).await
+    call_declared(
+        manager, key, method, params, timeout, instance, source, declared,
+    )
+    .await
 }
 
 /// claude-local 目录里的拓展包（不在 Codex++ 的拓展目录里）的后台：声明和数据目录由调用方按注入计划给出，
@@ -1010,7 +1187,17 @@ pub(crate) async fn call_claude_local(
     params: Value,
     timeout: Duration,
 ) -> anyhow::Result<Value> {
-    call_declared(manager, key, method, params, timeout, None, BackendSource::ClaudeLocal(data_dir), Ok(declared)).await
+    call_declared(
+        manager,
+        key,
+        method,
+        params,
+        timeout,
+        None,
+        BackendSource::ClaudeLocal(data_dir),
+        Ok(declared),
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1039,18 +1226,28 @@ async fn call_declared(
         }
     };
     let wanted = fingerprint(&declared.1, &declared.2);
-    let (stdin, _lease) = ensure_started(manager, key, declared, &wanted, &source, method, instance).await?;
+    let (stdin, _lease) =
+        ensure_started(manager, key, declared, &wanted, &source, method, instance).await?;
     let key = &host_slot(manager, key, host);
     let (_pending, request, receiver) = {
         let mut table = backends();
-        let backend = table.running.get_mut(key)
+        let backend = table
+            .running
+            .get_mut(key)
             .filter(|backend| Arc::ptr_eq(&backend.stdin, &stdin) && backend.fingerprint == wanted)
             .context("拓展后台已退出，请重试")?;
         let id = backend.next_id;
         backend.next_id += 1;
         let (sender, receiver) = oneshot::channel();
-        backend.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, sender);
-        let pending = PendingRequest { id, pending: backend.pending.clone() };
+        backend
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, sender);
+        let pending = PendingRequest {
+            id,
+            pending: backend.pending.clone(),
+        };
         let request = json!({ "id": id, "method": method, "params": params });
         (pending, request, receiver)
     };
@@ -1089,7 +1286,11 @@ async fn call_declared(
 
 fn remove_current_backend(key: &str, stdin: &BackendInput) {
     let mut table = backends();
-    if table.running.get(key).is_some_and(|backend| Arc::ptr_eq(&backend.stdin, stdin)) {
+    if table
+        .running
+        .get(key)
+        .is_some_and(|backend| Arc::ptr_eq(&backend.stdin, stdin))
+    {
         table.running.remove(key);
     }
 }
@@ -1100,7 +1301,12 @@ pub async fn events(manager: &UserScriptManager, key: &str, since: u64, wait: Du
 }
 
 /// Claude Desktop 下一个拓展后台的事件。`since` 为 `None` 表示从队尾开始：只回当前最新的序号，不回放旧事件。
-pub(crate) async fn claude_events(manager: &UserScriptManager, key: &str, since: Option<u64>, wait: Duration) -> Value {
+pub(crate) async fn claude_events(
+    manager: &UserScriptManager,
+    key: &str,
+    since: Option<u64>,
+    wait: Duration,
+) -> Value {
     let slot = host_slot(manager, key, BackendHost::ClaudeDesktop);
     let Some(since) = since else {
         let queue = match backends().running.get(&slot) {
@@ -1114,9 +1320,15 @@ pub(crate) async fn claude_events(manager: &UserScriptManager, key: &str, since:
 }
 
 /// 只留 `keep` 里的 Claude Desktop 后台（拓展被停用、删除之后调）。
-pub(crate) async fn retain_claude(manager: &UserScriptManager, keep: &std::collections::BTreeSet<String>) {
+pub(crate) async fn retain_claude(
+    manager: &UserScriptManager,
+    keep: &std::collections::BTreeSet<String>,
+) {
     let prefix = format!("claudeDesktop\u{0}{}", slot_prefix(manager));
-    backends().stop_where(|slot, _| slot.strip_prefix(&prefix).is_some_and(|key| !keep.contains(key)));
+    backends().stop_where(|slot, _| {
+        slot.strip_prefix(&prefix)
+            .is_some_and(|key| !keep.contains(key))
+    });
 }
 
 async fn events_in(key: &str, since: u64, wait: Duration) -> Value {
@@ -1132,7 +1344,10 @@ async fn events_in(key: &str, since: u64, wait: Duration) -> Value {
                 table.running.remove(key);
                 return json!({ "events": [], "next": since, "running": false });
             }
-            (backend.events.clone(), backend.notify.clone().notified_owned())
+            (
+                backend.events.clone(),
+                backend.notify.clone().notified_owned(),
+            )
         };
         let ready = queue
             .lock()
@@ -1142,7 +1357,10 @@ async fn events_in(key: &str, since: u64, wait: Duration) -> Value {
             .map(|(_, event)| event.clone())
             .collect::<Vec<_>>();
         if !ready.is_empty() {
-            let next = ready.last().and_then(|event| event["seq"].as_u64()).unwrap_or(since);
+            let next = ready
+                .last()
+                .and_then(|event| event["seq"].as_u64())
+                .unwrap_or(since);
             return json!({ "events": ready, "next": next, "running": true });
         }
         if tokio::time::timeout_at(deadline, notified).await.is_err() {
@@ -1190,20 +1408,27 @@ pub async fn stop(manager: &UserScriptManager, key: &str, instance: Option<&str>
 }
 
 /// 本进程保存开关时可立即撤销启动中的后台。跨进程的变更还会由启动方在就绪后复核。
-pub(crate) fn stop_disabled(manager: &UserScriptManager, config: &crate::user_scripts::UserScriptConfig) {
+pub(crate) fn stop_disabled(
+    manager: &UserScriptManager,
+    config: &crate::user_scripts::UserScriptConfig,
+) {
     let codex = slot_prefix(manager);
     let claude = format!("claudeDesktop\u{0}{codex}");
     backends().stop_where(|slot, _| {
         if let Some(key) = slot.strip_prefix(&codex) {
             return !config.enabled || config.scripts.get(key) == Some(&false);
         }
-        slot.strip_prefix(&claude).is_some_and(|key| config.claude_scripts.get(key) == Some(&false))
+        slot.strip_prefix(&claude)
+            .is_some_and(|key| config.claude_scripts.get(key) == Some(&false))
     });
 }
 
 /// 卸载会同时清掉两个宿主的单项开关。先撤销该包的启动登记，在全局锁外等待子进程退出。
 pub(crate) fn stop_uninstalled(manager: &UserScriptManager, key: &str) -> anyhow::Result<()> {
-    stop_slots([slot(manager, key), host_slot(manager, key, BackendHost::ClaudeDesktop)])
+    stop_slots([
+        slot(manager, key),
+        host_slot(manager, key, BackendHost::ClaudeDesktop),
+    ])
 }
 
 /// 共享目录的更改也可能来自另一个进程；清掉扫描缓存后核对本进程仍在运行或启动的后台。
@@ -1213,9 +1438,13 @@ pub(crate) fn reconcile(manager: &UserScriptManager) -> anyhow::Result<()> {
     let claude = format!("claudeDesktop\u{0}{codex}");
     let slots = {
         let table = backends();
-        table.running.keys().chain(table.starting.keys())
+        table
+            .running
+            .keys()
+            .chain(table.starting.keys())
             .filter(|slot| slot.starts_with(&codex) || slot.starts_with(&claude))
-            .cloned().collect::<Vec<_>>()
+            .cloned()
+            .collect::<Vec<_>>()
     };
     if slots.is_empty() {
         return Ok(());
@@ -1226,17 +1455,21 @@ pub(crate) fn reconcile(manager: &UserScriptManager) -> anyhow::Result<()> {
             return !enabled.contains(key);
         }
         // Claude Local 自己管理的包与 Codex++ 扩展目录独立。
-        slot.strip_prefix(&claude).is_some_and(|key| key.starts_with("user:") && !claude_enabled.contains(key))
+        slot.strip_prefix(&claude)
+            .is_some_and(|key| key.starts_with("user:") && !claude_enabled.contains(key))
     }))
 }
 
 fn stop_slots(targets: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
     let removed = {
         let mut table = backends();
-        targets.into_iter().filter_map(|target| {
-            table.starting.remove(&target);
-            table.running.remove(&target)
-        }).collect::<Vec<_>>()
+        targets
+            .into_iter()
+            .filter_map(|target| {
+                table.starting.remove(&target);
+                table.running.remove(&target)
+            })
+            .collect::<Vec<_>>()
     };
     for mut backend in removed {
         if backend.child.try_wait()?.is_none() {
@@ -1256,13 +1489,44 @@ fn stop_slots(targets: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
 ///
 /// request：`{ method, path, query, headers, body }`（body 是文本；JSON 请求另给 `json`）。
 /// 后台返回字符串当纯文本；返回 `{ status?, headers?: { "content-type" }, body?, json? }` 按字段组装；其余当 JSON。
-pub async fn route_http(method: &str, raw_path: &str, raw_headers: &str, body: &[u8]) -> (u16, String, Vec<u8>) {
-    route_http_with(&crate::user_scripts::default_user_script_manager(), method, raw_path, raw_headers, body).await
+pub async fn route_http(
+    method: &str,
+    raw_path: &str,
+    raw_headers: &str,
+    body: &[u8],
+) -> (u16, String, Vec<u8>) {
+    route_http_with(
+        &crate::user_scripts::default_user_script_manager(),
+        method,
+        raw_path,
+        raw_headers,
+        body,
+    )
+    .await
 }
 
-pub async fn route_http_with(manager: &UserScriptManager, method: &str, raw_path: &str, raw_headers: &str, body: &[u8]) -> (u16, String, Vec<u8>) {
-    let fail = |status: u16, message: String| (status, "application/json; charset=utf-8".to_string(), json!({ "error": message }).to_string().into_bytes());
-    let header = |name: &str| raw_headers.lines().skip(1).filter_map(|line| line.split_once(':')).find(|(key, _)| key.trim().eq_ignore_ascii_case(name)).map(|(_, value)| value.trim());
+pub async fn route_http_with(
+    manager: &UserScriptManager,
+    method: &str,
+    raw_path: &str,
+    raw_headers: &str,
+    body: &[u8],
+) -> (u16, String, Vec<u8>) {
+    let fail = |status: u16, message: String| {
+        (
+            status,
+            "application/json; charset=utf-8".to_string(),
+            json!({ "error": message }).to_string().into_bytes(),
+        )
+    };
+    let header = |name: &str| {
+        raw_headers
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .find(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim())
+    };
     // 普通 GET 不一定带 Origin：同时挡住 DNS 重绑定与跨站资源请求，保留本机客户端和同源页面。
     if !host_is_loopback(header("host").unwrap_or_default()) {
         return fail(403, "extension routes only accept loopback hosts".into());
@@ -1270,53 +1534,100 @@ pub async fn route_http_with(manager: &UserScriptManager, method: &str, raw_path
     if header("origin").is_some_and(|origin| !origin.is_empty())
         || header("sec-fetch-site").is_some_and(|site| site.eq_ignore_ascii_case("cross-site"))
     {
-        return fail(403, "extension routes do not accept browser requests".into());
+        return fail(
+            403,
+            "extension routes do not accept browser requests".into(),
+        );
     }
     let (path, query) = raw_path.split_once('?').unwrap_or((raw_path, ""));
     let Some(rest) = path.strip_prefix("/ext/") else {
         return fail(404, "not found".into());
     };
-    let (id, sub) = rest.split_once('/').map(|(id, sub)| (id, format!("/{sub}"))).unwrap_or((rest, "/".to_string()));
-    if id.is_empty() || !id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
+    let (id, sub) = rest
+        .split_once('/')
+        .map(|(id, sub)| (id, format!("/{sub}")))
+        .unwrap_or((rest, "/".to_string()));
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
         return fail(404, "not found".into());
     }
     let key = match manager.extension_http_target(id) {
         Ok(ExtensionHttpTarget::Key(key)) => key,
-        Ok(ExtensionHttpTarget::Missing) => return fail(404, format!("extension {id} does not serve HTTP")),
-        Ok(ExtensionHttpTarget::Conflict) => return fail(409, format!("多个已启用的拓展使用清单 id {id}，请停用重复的拓展")),
+        Ok(ExtensionHttpTarget::Missing) => {
+            return fail(404, format!("extension {id} does not serve HTTP"));
+        }
+        Ok(ExtensionHttpTarget::Conflict) => {
+            return fail(
+                409,
+                format!("多个已启用的拓展使用清单 id {id}，请停用重复的拓展"),
+            );
+        }
         Err(error) => return fail(500, error.to_string()),
     };
     let headers = raw_headers
         .lines()
         .skip(1)
         .filter_map(|line| line.split_once(':'))
-        .map(|(name, value)| (name.trim().to_ascii_lowercase(), Value::String(value.trim().to_string())))
+        .map(|(name, value)| {
+            (
+                name.trim().to_ascii_lowercase(),
+                Value::String(value.trim().to_string()),
+            )
+        })
         .collect::<serde_json::Map<_, _>>();
     let text = String::from_utf8_lossy(body).to_string();
-    let mut request = json!({ "method": method, "path": sub, "query": query, "headers": headers, "body": text });
+    let mut request =
+        json!({ "method": method, "path": sub, "query": query, "headers": headers, "body": text });
     if let Ok(parsed) = serde_json::from_slice::<Value>(body) {
         request["json"] = parsed;
     }
     match call(manager, &key, "http", request, DEFAULT_CALL_TIMEOUT, None).await {
         Ok(Value::String(text)) => (200, "text/plain; charset=utf-8".into(), text.into_bytes()),
-        Ok(Value::Object(response)) if response.contains_key("status") || response.contains_key("body") || response.contains_key("json") => {
-            let status = response.get("status").and_then(Value::as_u64).filter(|code| (100..600).contains(code)).unwrap_or(200) as u16;
+        Ok(Value::Object(response))
+            if response.contains_key("status")
+                || response.contains_key("body")
+                || response.contains_key("json") =>
+        {
+            let status = response
+                .get("status")
+                .and_then(Value::as_u64)
+                .filter(|code| (100..600).contains(code))
+                .unwrap_or(200) as u16;
             let content_type = response
                 .get("headers")
-                .and_then(|headers| headers.get("content-type").or_else(|| headers.get("Content-Type")))
+                .and_then(|headers| {
+                    headers
+                        .get("content-type")
+                        .or_else(|| headers.get("Content-Type"))
+                })
                 .and_then(Value::as_str)
                 .map(str::to_string);
             if let Some(value) = response.get("json") {
-                return (status, content_type.unwrap_or_else(|| "application/json; charset=utf-8".into()), value.to_string().into_bytes());
+                return (
+                    status,
+                    content_type.unwrap_or_else(|| "application/json; charset=utf-8".into()),
+                    value.to_string().into_bytes(),
+                );
             }
             let body = match response.get("body") {
                 Some(Value::String(text)) => text.clone().into_bytes(),
                 Some(Value::Null) | None => Vec::new(),
                 Some(other) => other.to_string().into_bytes(),
             };
-            (status, content_type.unwrap_or_else(|| "text/plain; charset=utf-8".into()), body)
+            (
+                status,
+                content_type.unwrap_or_else(|| "text/plain; charset=utf-8".into()),
+                body,
+            )
         }
-        Ok(value) => (200, "application/json; charset=utf-8".into(), value.to_string().into_bytes()),
+        Ok(value) => (
+            200,
+            "application/json; charset=utf-8".into(),
+            value.to_string().into_bytes(),
+        ),
         Err(error) => fail(502, format!("{error:#}")),
     }
 }
@@ -1324,10 +1635,16 @@ pub async fn route_http_with(manager: &UserScriptManager, method: &str, raw_path
 /// 请求是不是 WebSocket 升级（`Connection: Upgrade` + `Upgrade: websocket`）。
 pub fn is_websocket_upgrade(raw_headers: &str) -> bool {
     let header = |name: &str| {
-        raw_headers.lines().skip(1).filter_map(|line| line.split_once(':')).find(|(key, _)| key.trim().eq_ignore_ascii_case(name)).map(|(_, value)| value.trim().to_ascii_lowercase())
+        raw_headers
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .find(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim().to_ascii_lowercase())
     };
     header("upgrade").is_some_and(|value| value == "websocket")
-        && header("connection").is_some_and(|value| value.split(',').any(|item| item.trim() == "upgrade"))
+        && header("connection")
+            .is_some_and(|value| value.split(',').any(|item| item.trim() == "upgrade"))
 }
 
 /// `Host` 头是不是本机回环地址（127.0.0.1 / localhost / [::1]，可带端口）。
@@ -1336,7 +1653,10 @@ pub fn host_is_loopback(host: &str) -> bool {
     let name = if let Some(rest) = host.strip_prefix('[') {
         rest.split_once(']').map(|(name, _)| name).unwrap_or("")
     } else {
-        host.rsplit_once(':').filter(|(_, port)| port.chars().all(|ch| ch.is_ascii_digit())).map(|(name, _)| name).unwrap_or(&host)
+        host.rsplit_once(':')
+            .filter(|(_, port)| port.chars().all(|ch| ch.is_ascii_digit()))
+            .map(|(name, _)| name)
+            .unwrap_or(&host)
     };
     matches!(name, "127.0.0.1" | "localhost" | "::1")
 }
@@ -1344,8 +1664,20 @@ pub fn host_is_loopback(host: &str) -> bool {
 /// 拓展 HTTP 路由上的协议升级（dsh 的 `webServer.registerUpgrade`）：后台的 `upgrade(request)` 给出一个本机 socket
 /// （常驻进程里的 Node http 服务）后，把原始升级请求原样转过去，之后两边字节对拷，协议协商与帧都由插件自己的处理器负责。
 /// 网页发来的升级只接受同源（Origin 与 Host 一致，即页面本身由这条拓展路由提供）。连接结束才返回。
-pub async fn route_upgrade(stream: &mut tokio::net::TcpStream, raw_path: &str, raw_headers: &str, raw_head: &[u8]) -> anyhow::Result<()> {
-    route_upgrade_with(&crate::user_scripts::default_user_script_manager(), stream, raw_path, raw_headers, raw_head).await
+pub async fn route_upgrade(
+    stream: &mut tokio::net::TcpStream,
+    raw_path: &str,
+    raw_headers: &str,
+    raw_head: &[u8],
+) -> anyhow::Result<()> {
+    route_upgrade_with(
+        &crate::user_scripts::default_user_script_manager(),
+        stream,
+        raw_path,
+        raw_headers,
+        raw_head,
+    )
+    .await
 }
 
 pub async fn route_upgrade_with(
@@ -1356,60 +1688,139 @@ pub async fn route_upgrade_with(
     raw_head: &[u8],
 ) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt;
-    async fn refuse(stream: &mut tokio::net::TcpStream, status: &str, message: &str) -> anyhow::Result<()> {
+    async fn refuse(
+        stream: &mut tokio::net::TcpStream,
+        status: &str,
+        message: &str,
+    ) -> anyhow::Result<()> {
         let body = json!({ "error": message }).to_string();
-        let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
         stream.write_all(response.as_bytes()).await?;
         stream.shutdown().await?;
         Ok(())
     }
-    let header = |name: &str| raw_headers.lines().skip(1).filter_map(|line| line.split_once(':')).find(|(key, _)| key.trim().eq_ignore_ascii_case(name)).map(|(_, value)| value.trim().to_string());
+    let header = |name: &str| {
+        raw_headers
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .find(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim().to_string())
+    };
     // Host 必须是本机回环地址：挡住 DNS 重绑定（恶意域名解析到 127.0.0.1 时 Origin 与 Host 都是那个域名，同源检查拦不住）。
     if !host_is_loopback(&header("host").unwrap_or_default()) {
-        return refuse(stream, "403 Forbidden", "extension upgrades only accept loopback hosts").await;
+        return refuse(
+            stream,
+            "403 Forbidden",
+            "extension upgrades only accept loopback hosts",
+        )
+        .await;
     }
     // 同源才放行：页面本身由拓展路由提供时 Origin 就是 http://<Host>。
     if let Some(origin) = header("origin").filter(|origin| !origin.is_empty()) {
         let host = header("host").unwrap_or_default();
-        let same = reqwest::Url::parse(&origin).ok().is_some_and(|url| url.host_str().is_some_and(|name| format!("{name}{}", url.port().map(|port| format!(":{port}")).unwrap_or_default()) == host));
+        let same = reqwest::Url::parse(&origin).ok().is_some_and(|url| {
+            url.host_str().is_some_and(|name| {
+                format!(
+                    "{name}{}",
+                    url.port()
+                        .map(|port| format!(":{port}"))
+                        .unwrap_or_default()
+                ) == host
+            })
+        });
         if !same {
-            return refuse(stream, "403 Forbidden", "extension upgrades only accept same-origin pages").await;
+            return refuse(
+                stream,
+                "403 Forbidden",
+                "extension upgrades only accept same-origin pages",
+            )
+            .await;
         }
     }
     let (path, query) = raw_path.split_once('?').unwrap_or((raw_path, ""));
     let Some(rest) = path.strip_prefix("/ext/") else {
         return refuse(stream, "404 Not Found", "not found").await;
     };
-    let (id, sub) = rest.split_once('/').map(|(id, sub)| (id, format!("/{sub}"))).unwrap_or((rest, "/".to_string()));
-    if id.is_empty() || !id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
+    let (id, sub) = rest
+        .split_once('/')
+        .map(|(id, sub)| (id, format!("/{sub}")))
+        .unwrap_or((rest, "/".to_string()));
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
         return refuse(stream, "404 Not Found", "not found").await;
     }
     let key = match manager.extension_http_target(id) {
         Ok(ExtensionHttpTarget::Key(key)) => key,
-        Ok(ExtensionHttpTarget::Missing) => return refuse(stream, "404 Not Found", &format!("extension {id} does not serve HTTP")).await,
-        Ok(ExtensionHttpTarget::Conflict) => return refuse(stream, "409 Conflict", &format!("多个已启用的拓展使用清单 id {id}，请停用重复的拓展")).await,
+        Ok(ExtensionHttpTarget::Missing) => {
+            return refuse(
+                stream,
+                "404 Not Found",
+                &format!("extension {id} does not serve HTTP"),
+            )
+            .await;
+        }
+        Ok(ExtensionHttpTarget::Conflict) => {
+            return refuse(
+                stream,
+                "409 Conflict",
+                &format!("多个已启用的拓展使用清单 id {id}，请停用重复的拓展"),
+            )
+            .await;
+        }
         Err(error) => return refuse(stream, "500 Internal Server Error", &error.to_string()).await,
     };
     let headers = raw_headers
         .lines()
         .skip(1)
         .filter_map(|line| line.split_once(':'))
-        .map(|(name, value)| (name.trim().to_ascii_lowercase(), Value::String(value.trim().to_string())))
+        .map(|(name, value)| {
+            (
+                name.trim().to_ascii_lowercase(),
+                Value::String(value.trim().to_string()),
+            )
+        })
         .collect::<serde_json::Map<_, _>>();
-    let reply = match call(manager, &key, "upgrade", json!({ "path": sub, "query": query, "headers": headers }), DEFAULT_CALL_TIMEOUT, None).await {
+    let reply = match call(
+        manager,
+        &key,
+        "upgrade",
+        json!({ "path": sub, "query": query, "headers": headers }),
+        DEFAULT_CALL_TIMEOUT,
+        None,
+    )
+    .await
+    {
         Ok(reply) => reply,
         Err(error) => return refuse(stream, "502 Bad Gateway", &format!("{error:#}")).await,
     };
-    let Some(socket) = reply.get("socket").and_then(Value::as_str).filter(|path| !path.is_empty()) else {
-        let message = reply.get("error").and_then(Value::as_str).unwrap_or("no upgrade handler for this path");
+    let Some(socket) = reply
+        .get("socket")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+    else {
+        let message = reply
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("no upgrade handler for this path");
         return refuse(stream, "404 Not Found", message).await;
     };
     let mut head = raw_head.to_vec();
     head.extend_from_slice(b"\r\n\r\n");
     #[cfg(unix)]
-    let mut upstream = tokio::net::UnixStream::connect(socket).await.with_context(|| format!("连不上拓展的升级服务 {socket}"))?;
+    let mut upstream = tokio::net::UnixStream::connect(socket)
+        .await
+        .with_context(|| format!("连不上拓展的升级服务 {socket}"))?;
     #[cfg(windows)]
-    let mut upstream = tokio::net::windows::named_pipe::ClientOptions::new().open(socket).with_context(|| format!("连不上拓展的升级服务 {socket}"))?;
+    let mut upstream = tokio::net::windows::named_pipe::ClientOptions::new()
+        .open(socket)
+        .with_context(|| format!("连不上拓展的升级服务 {socket}"))?;
     upstream.write_all(&head).await?;
     #[cfg(unix)]
     let _ = tokio::io::copy_bidirectional(stream, &mut upstream).await;
@@ -1486,7 +1897,8 @@ where
             copied += count as u64;
         }
         Ok(copied)
-    }.await;
+    }
+    .await;
     stop.send_replace(true);
     result
 }
@@ -1504,8 +1916,15 @@ pub fn start_scheduler() {
         return;
     }
     // 跳过拓展时只保留休眠计时器，热重载恢复后从恢复时起算，不补跑跳过期间的日程。
-    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-    let skipped = crate::user_scripts::default_user_script_manager().load_config().extensions_skipped();
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64
+    };
+    let skipped = crate::user_scripts::default_user_script_manager()
+        .load_config()
+        .extensions_skipped();
     let mut active_since = (!skipped).then(now);
     *scheduler = Some(handle.spawn(async move {
         tokio::time::sleep(Duration::from_secs(20)).await;
@@ -1553,8 +1972,14 @@ pub fn start_scheduler() {
 
 /// 桥接路由 `/extensions/backend/call`：`{ key, method, params, timeoutMs? }`。
 pub async fn route_call(payload: &Value) -> anyhow::Result<Value> {
-    let key = payload.get("key").and_then(Value::as_str).context("缺少拓展 key")?;
-    let method = payload.get("method").and_then(Value::as_str).context("缺少方法名")?;
+    let key = payload
+        .get("key")
+        .and_then(Value::as_str)
+        .context("缺少拓展 key")?;
+    let method = payload
+        .get("method")
+        .and_then(Value::as_str)
+        .context("缺少方法名")?;
     let timeout = payload
         .get("timeoutMs")
         .and_then(Value::as_u64)
@@ -1563,22 +1988,41 @@ pub async fn route_call(payload: &Value) -> anyhow::Result<Value> {
         .min(Duration::from_secs(24));
     let instance = payload.get("instance").and_then(Value::as_str);
     let manager = crate::user_scripts::default_user_script_manager();
-    let result = call(&manager, key, method, payload.get("params").cloned().unwrap_or(Value::Null), timeout, instance).await?;
+    let result = call(
+        &manager,
+        key,
+        method,
+        payload.get("params").cloned().unwrap_or(Value::Null),
+        timeout,
+        instance,
+    )
+    .await?;
     Ok(json!({ "status": "ok", "result": result }))
 }
 
 /// 桥接路由 `/extensions/backend/stop`：`{ key, instance? }`，页面上的拓展实例卸载时发。
 pub async fn route_stop(payload: &Value) -> anyhow::Result<Value> {
-    let key = payload.get("key").and_then(Value::as_str).context("缺少拓展 key")?;
+    let key = payload
+        .get("key")
+        .and_then(Value::as_str)
+        .context("缺少拓展 key")?;
     let manager = crate::user_scripts::default_user_script_manager();
-    let stopped = stop(&manager, key, payload.get("instance").and_then(Value::as_str)).await;
+    let stopped = stop(
+        &manager,
+        key,
+        payload.get("instance").and_then(Value::as_str),
+    )
+    .await;
     Ok(json!({ "status": "ok", "stopped": stopped }))
 }
 
 /// 桥接路由 `/extensions/backend/events`：`{ key, since, waitMs? }`。
 /// `since: "latest"` 用于刚开始订阅：后台已在跑时从队尾开始，不把订阅前的旧事件重放给新页面实例。
 pub async fn route_events(payload: &Value) -> anyhow::Result<Value> {
-    let key = payload.get("key").and_then(Value::as_str).context("缺少拓展 key")?;
+    let key = payload
+        .get("key")
+        .and_then(Value::as_str)
+        .context("缺少拓展 key")?;
     let manager = crate::user_scripts::default_user_script_manager();
     if payload.get("since").and_then(Value::as_str) == Some("latest") {
         return Ok(match latest_seq(&manager, key).await {
@@ -1610,21 +2054,45 @@ mod runtime_backend_tests {
         let fixture = tempfile::tempdir().unwrap();
         let dir = fixture.path().join("extensions/pending");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("backend.mjs"), r#"
+        std::fs::write(
+            dir.join("backend.mjs"),
+            r#"
             export default () => ({ ping: () => process.pid, hang: () => new Promise(() => {}) });
-        "#).unwrap();
-        std::fs::write(dir.join("codexpp.json"), r#"{"id":"pending","name":"pending","backend":{"script":"backend.mjs"}}"#).unwrap();
+        "#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("codexpp.json"),
+            r#"{"id":"pending","name":"pending","backend":{"script":"backend.mjs"}}"#,
+        )
+        .unwrap();
         let manager = UserScriptManager::new(
             fixture.path().join("builtin"),
             fixture.path().join("extensions"),
             fixture.path().join("extensions.json"),
         );
         let key = "user:pending";
-        let ping = || call(&manager, key, "ping", Value::Null, Duration::from_secs(3), None);
+        let ping = || {
+            call(
+                &manager,
+                key,
+                "ping",
+                Value::Null,
+                Duration::from_secs(3),
+                None,
+            )
+        };
         let pid = ping().await.unwrap();
         let pending = backends().running[&slot(&manager, key)].pending.clone();
         let count = || pending.lock().unwrap().len();
-        let mut hanging = Box::pin(call(&manager, key, "hang", Value::Null, Duration::from_secs(30), None));
+        let mut hanging = Box::pin(call(
+            &manager,
+            key,
+            "hang",
+            Value::Null,
+            Duration::from_secs(30),
+            None,
+        ));
         assert!(futures_util::poll!(&mut hanging).is_pending());
         for _ in 0..4 {
             // Windows 管道写入可能在首次 poll 后仍持有写锁，继续驱动长请求直到取消。
@@ -1651,10 +2119,19 @@ mod runtime_backend_tests {
         for key in ["retiring", "other"] {
             let dir = fixture.path().join("extensions").join(key);
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("backend.mjs"), "export default () => ({ ping: () => 'pong' });").unwrap();
-            std::fs::write(dir.join("codexpp.json"), json!({
-                "id": key, "name": key, "backend": {"script": "backend.mjs"}
-            }).to_string()).unwrap();
+            std::fs::write(
+                dir.join("backend.mjs"),
+                "export default () => ({ ping: () => 'pong' });",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("codexpp.json"),
+                json!({
+                    "id": key, "name": key, "backend": {"script": "backend.mjs"}
+                })
+                .to_string(),
+            )
+            .unwrap();
         }
         let manager = UserScriptManager::new(
             fixture.path().join("builtin"),
@@ -1670,7 +2147,14 @@ mod runtime_backend_tests {
         let retiring = new_runtime();
         let other = new_runtime();
         let start = |runtime: &tokio::runtime::Runtime, key: &str| {
-            runtime.block_on(call(&manager, &format!("user:{key}"), "ping", Value::Null, Duration::from_secs(5), None))
+            runtime.block_on(call(
+                &manager,
+                &format!("user:{key}"),
+                "ping",
+                Value::Null,
+                Duration::from_secs(5),
+                None,
+            ))
         };
         start(&retiring, "retiring").unwrap();
         let other_started = start(&other, "other");
@@ -1772,7 +2256,11 @@ mod upgrade_tests {
     }
 
     impl AsyncRead for PipeLikeStream {
-        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buffer: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
             let previous = buffer.filled().len();
             let result = Pin::new(&mut self.inner).poll_read(cx, buffer);
             if matches!(result, Poll::Ready(Ok(()))) && buffer.filled().len() > previous {
@@ -1785,9 +2273,16 @@ mod upgrade_tests {
     }
 
     impl AsyncWrite for PipeLikeStream {
-        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buffer: &[u8]) -> Poll<io::Result<usize>> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buffer: &[u8],
+        ) -> Poll<io::Result<usize>> {
             if self.fail_writes {
-                return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "测试写入失败")));
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "测试写入失败",
+                )));
             }
             Pin::new(&mut self.inner).poll_write(cx, buffer)
         }
@@ -1807,7 +2302,11 @@ mod upgrade_tests {
             let (mut client, mut relay_client) = tokio::io::duplex(64);
             let (mut peer, pipe) = tokio::io::duplex(64);
             let relay = async move {
-                let mut pipe = PipeLikeStream { inner: pipe, read_signal: None, fail_writes: false };
+                let mut pipe = PipeLikeStream {
+                    inner: pipe,
+                    read_signal: None,
+                    fail_writes: false,
+                };
                 copy_upgrade_until_eof(&mut relay_client, &mut pipe, Duration::from_secs(1)).await
             };
             let exchange = async {
@@ -1825,7 +2324,9 @@ mod upgrade_tests {
             };
             let (copied, ()) = tokio::time::timeout(Duration::from_secs(2), async {
                 tokio::join!(relay, exchange)
-            }).await.expect("任一端 EOF 后都应释放管道");
+            })
+            .await
+            .expect("任一端 EOF 后都应释放管道");
             assert_eq!(copied.unwrap(), (7, 0));
         }
     }
@@ -1837,14 +2338,19 @@ mod upgrade_tests {
         let (mut client, mut relay_client) = tokio::io::duplex(31);
         let (mut peer, pipe) = tokio::io::duplex(47);
         let relay = async move {
-            let mut pipe = PipeLikeStream { inner: pipe, read_signal: None, fail_writes: false };
+            let mut pipe = PipeLikeStream {
+                inner: pipe,
+                read_signal: None,
+                fail_writes: false,
+            };
             copy_upgrade_until_eof(&mut relay_client, &mut pipe, Duration::from_secs(1)).await
         };
         let client_exchange = async {
             {
                 let (mut reader, mut writer) = tokio::io::split(&mut client);
                 let mut received = vec![0; reverse.len()];
-                let (written, read) = tokio::join!(writer.write_all(&forward), reader.read_exact(&mut received));
+                let (written, read) =
+                    tokio::join!(writer.write_all(&forward), reader.read_exact(&mut received));
                 written.unwrap();
                 read.unwrap();
                 assert_eq!(received, reverse);
@@ -1854,15 +2360,21 @@ mod upgrade_tests {
         let peer_exchange = async {
             let (mut reader, mut writer) = tokio::io::split(&mut peer);
             let mut received = vec![0; forward.len()];
-            let (written, read) = tokio::join!(writer.write_all(&reverse), reader.read_exact(&mut received));
+            let (written, read) =
+                tokio::join!(writer.write_all(&reverse), reader.read_exact(&mut received));
             written.unwrap();
             read.unwrap();
             assert_eq!(received, forward);
         };
         let (copied, (), ()) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(relay, client_exchange, peer_exchange)
-        }).await.expect("双向背压不能互相卡住");
-        assert_eq!(copied.unwrap(), (forward.len() as u64, reverse.len() as u64));
+        })
+        .await
+        .expect("双向背压不能互相卡住");
+        assert_eq!(
+            copied.unwrap(),
+            (forward.len() as u64, reverse.len() as u64)
+        );
     }
 
     #[tokio::test]
@@ -1873,7 +2385,11 @@ mod upgrade_tests {
         let (mut peer, pipe) = tokio::io::duplex(8192);
         let signal = read_signal.clone();
         let relay = async move {
-            let mut pipe = PipeLikeStream { inner: pipe, read_signal: Some(signal), fail_writes: false };
+            let mut pipe = PipeLikeStream {
+                inner: pipe,
+                read_signal: Some(signal),
+                fail_writes: false,
+            };
             copy_upgrade_until_eof(&mut relay_client, &mut pipe, Duration::from_secs(1)).await
         };
         let exchange = async {
@@ -1887,7 +2403,9 @@ mod upgrade_tests {
         };
         let (copied, ()) = tokio::time::timeout(Duration::from_secs(2), async {
             tokio::join!(relay, exchange)
-        }).await.expect("接收端恢复读取后应排空缓冲");
+        })
+        .await
+        .expect("接收端恢复读取后应排空缓冲");
         assert_eq!(copied.unwrap(), (0, payload.len() as u64));
     }
 
@@ -1899,7 +2417,11 @@ mod upgrade_tests {
         let (mut peer, pipe) = tokio::io::duplex(8192);
         let signal = read_signal.clone();
         let relay = async move {
-            let mut pipe = PipeLikeStream { inner: pipe, read_signal: Some(signal), fail_writes: false };
+            let mut pipe = PipeLikeStream {
+                inner: pipe,
+                read_signal: Some(signal),
+                fail_writes: false,
+            };
             copy_upgrade_until_eof(&mut relay_client, &mut pipe, drain_timeout).await
         };
         let exchange = async {
@@ -1912,7 +2434,9 @@ mod upgrade_tests {
         };
         let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
             tokio::join!(relay, exchange)
-        }).await.expect("无法排空时必须有界结束");
+        })
+        .await
+        .expect("无法排空时必须有界结束");
         let error = result.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(error.to_string().contains("缓冲未能全部写出"));
@@ -1922,14 +2446,20 @@ mod upgrade_tests {
     async fn upgrade_relay_write_failure_stops_the_other_reader() {
         let (mut client, mut relay_client) = tokio::io::duplex(64);
         let (_peer, pipe) = tokio::io::duplex(64);
-        let mut pipe = PipeLikeStream { inner: pipe, read_signal: None, fail_writes: true };
+        let mut pipe = PipeLikeStream {
+            inner: pipe,
+            read_signal: None,
+            fail_writes: true,
+        };
         let relay = copy_upgrade_until_eof(&mut relay_client, &mut pipe, Duration::from_secs(1));
         let exchange = async {
             client.write_all(b"request").await.unwrap();
         };
         let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
             tokio::join!(relay, exchange)
-        }).await.expect("写入失败后不能留下另一个方向的读取");
+        })
+        .await
+        .expect("写入失败后不能留下另一个方向的读取");
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     }
 

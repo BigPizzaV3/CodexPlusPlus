@@ -76,7 +76,7 @@
     state.diagnostics.push(entry);
     if (state.diagnostics.length > 50) state.diagnostics.splice(0, state.diagnostics.length - 50);
     try {
-      const bridge = root.__codexSessionDeleteBridge;
+      const bridge = typeof codexPlusHostBridge === "function" ? codexPlusHostBridge : null;
       if (typeof bridge === "function") {
         Promise.resolve(bridge("/diagnostics/log", { event: `native_predictions.${event}`, detail })).catch(() => {});
       }

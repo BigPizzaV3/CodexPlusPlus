@@ -539,6 +539,12 @@
   let codexPlusVersion = window.__CODEX_PLUS_VERSION__ || "unknown";
   const codexPlusBuild = window.__CODEX_PLUS_BUILD__ || "unknown";
   const codexPlusSettingsKey = "codexPlusSettings";
+  // 该对象只存在于这一份注入闭包。桥接函数把它登记到自己的闭包后，第三方脚本
+  // 即使能直接拿到 window.__codexSessionDeleteBridge，也没有 renderer 调用所需的授权值。
+  // 放在最前面的分片，避免早期启动的设置读取在 extension-api 分片执行前遇到 TDZ。
+  const codexPlusHostToken = Object.freeze({});
+  // 请求捕获可能在拓展运行时分片完成前由早期异步任务触发，先初始化最近的 app scope。
+  let codexPlusLastAppScope = null;
   const codexThreadScrollKey = "codexThreadScroll";
   const codexServiceTierRequestOverrideVersion = "10";
   const codexAppServerModelRequestPatchVersion = "53";

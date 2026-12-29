@@ -58,6 +58,10 @@ function harness(options: { manifest?: unknown; bridge?: (path: string, payload:
   const styles = new Map<string, any>();
   const scope: Record<string, unknown> = {
     window,
+    // 91-extension-api.js 与 91-extension-runtime.js 在这里单独执行，不经过 00-prelude。
+    // 注入主产物中这两个值由 prelude 提前初始化，夹具也提供同一闭包级状态。
+    codexPlusHostToken: Object.freeze({}),
+    codexPlusLastAppScope: null,
     document: {
       hidden: false,
       documentElement: { lang: "zh-CN", setAttribute() {}, removeAttribute() {} },

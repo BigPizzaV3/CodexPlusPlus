@@ -175,7 +175,7 @@
   /** 内置的只读会话查询服务：方法名与参数对齐会话查询接口，经桥接转到 Codex++。 */
   function codexPlusSessionQueryService(scriptKey = "builtin:sessionQuery") {
     const invoke = (method, params) => {
-      const bridge = window.__codexSessionDeleteBridge;
+      const bridge = typeof codexPlusHostBridge === "function" ? codexPlusHostBridge : null;
       if (typeof bridge !== "function") return Promise.reject(new Error("Codex 页面尚未连接，请稍后重试"));
       const normalized = params ?? null;
       const send = () =>
@@ -312,7 +312,6 @@
   let codexPlusManagerAtom = null;
   // issue #3480：切换会话时 React 会重建界面 fiber，现取 scope 可能瞬间失败；
   // 记住上一次成功的 scope 作回退（app 本身没重建时它仍然有效）。
-  let codexPlusLastAppScope = null;
 
   function codexPlusFindAppScope() {
     const isAppScope = (value) => value && typeof value === "object" && typeof value.get === "function"
@@ -754,7 +753,7 @@
   function codexPlusBackendServiceProxy(name) {
     return new Proxy({}, {
       get: (_, method) => (typeof method !== "string" || method === "then") ? undefined : (...args) => {
-        const bridge = window.__codexSessionDeleteBridge;
+        const bridge = typeof codexPlusHostBridge === "function" ? codexPlusHostBridge : null;
         if (typeof bridge !== "function") return Promise.reject(new Error("Codex 页面尚未连接，请稍后重试"));
         return Promise.resolve(bridge("/extensions/services/call", { name, method, args })).then((result) => {
           if (result?.status === "failed" || result?.error) throw new Error(result.message || result.error || `${name}.${method} 调用失败`);
@@ -1605,7 +1604,7 @@
       stopBackendIfUnused();
     };
     const backendBridge = async (path, payload) => {
-      const bridge = window.__codexSessionDeleteBridge;
+      const bridge = typeof codexPlusHostBridge === "function" ? codexPlusHostBridge : null;
       if (typeof bridge !== "function") throw new Error("Codex 页面尚未连接，请稍后重试");
       const result = await bridge(path, { key: scriptKey, instance: lease.instance, ...payload });
       if (result?.status === "failed" || result?.error) throw new Error(result.message || result.error || `${path} 调用失败`);
@@ -1945,7 +1944,7 @@
 
       /**
        * 调后端路由。拓展包只能调清单 permissions.routes 声明过的路由；单文件脚本
-       * 没有清单，沿用全局白名单。这是声明约束而非安全边界：拓展与页面同权。
+       * 没有清单，沿用全局白名单，Rust 宿主会再次核对公开路由和清单状态。
        */
       call(route, payload, callOptions) {
         if (manifest) {
@@ -1954,7 +1953,16 @@
             return Promise.reject(new Error(`拓展 ${extensionId} 未在 codexpp.json 声明路由权限：${route}`));
           }
         }
-        return codexPlusExtensionCall(route, payload, callOptions);
+        const options = {
+          ...(callOptions && typeof callOptions === "object" ? callOptions : {}),
+          __codexPlusExtensionContext: {
+            scriptKey,
+            extensionId: packageManifest?.id || extensionId,
+            manifest,
+            hasManifest: Boolean(packageManifest),
+          },
+        };
+        return codexPlusExtensionCall(route, payload, options);
       },
       toast(message, toastOptions) {
         return runCodexPlusExtensionCallback(scriptKey, `${extensionId}.toast`, () => showToast(String(message ?? ""), toastOptions || {}));
@@ -2073,7 +2081,7 @@
       new Promise((resolve) => setTimeout(resolve, delayMs)).then(() => {
         // 等的这段时间里又注入了一次：交给更新的那一代去搬。
         if (window.__codexPlusRuntimeGeneration !== codexPlusInjectionGeneration) return null;
-        const bridge = window.__codexSessionDeleteBridge;
+        const bridge = typeof codexPlusHostBridge === "function" ? codexPlusHostBridge : null;
         if (typeof bridge !== "function") throw new Error("Codex 页面尚未连接");
         return bridge("/user-scripts/reload", {});
       }).then((result) => {
