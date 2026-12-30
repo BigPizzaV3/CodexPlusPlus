@@ -79,7 +79,7 @@ export function modelMapKeyFromRowName(rowName: string): string {
   return modelSlugFromRowName(rowName.trim());
 }
 
-/// 按模型查 map：先按归一化 key 查，再依次回退到原始行名、去后缀后的大小写不敏感匹配。
+/// 按模型查 map：先按原始行名查，再按去后缀后的规范 key 查，最后做大小写不敏感匹配。
 ///
 /// 回退分支专门吃历史数据——旧版本保存过的 key 可能是带后缀的行名原样，直接
 /// 丢掉会让用户已配好的值看起来「被重置」。兼容回退与 Rust lookup_model_map 一致：
