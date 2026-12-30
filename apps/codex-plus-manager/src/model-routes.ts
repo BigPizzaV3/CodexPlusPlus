@@ -24,6 +24,7 @@ export type RelayModelRouteProfile = {
   pureApiImageGeneration?: boolean;
   modelMetadata?: string;
   modelVlm?: string;
+  autoReviewModel?: string;
   modelRoutes?: RelayModelRoute[];
 };
 
@@ -208,9 +209,14 @@ export function settingsRequireLocalHelper(settings: RelayModelRouteSettings): b
     ?? settings.relayProfiles[0];
   if (!active) return false;
   return active.relayMode === "aggregate"
+    // 与后端 requires_protocol_proxy_conversion 一致：Chat、Anthropic、Gemini 都要经本地代理转换。
     || active.protocol === "chatCompletions"
+    || active.protocol === "anthropicMessages"
+    || active.protocol === "gemini"
     || (active.relayMode === "pureApi" && active.noAuth === true)
     || (active.relayMode === "official" && active.officialMixApiKey)
+    // 与后端 rewrites_auto_review_model 一致：自动审批模型要经本地代理改写。
+    || (active.relayMode !== "official" && Boolean(active.autoReviewModel?.trim()))
     || requiresLocalForwarding(active)
     || normalizeRelayModelRoutes(active.modelRoutes).some(
       (route) => Boolean(route.model.trim() && route.targetRelayId.trim()),

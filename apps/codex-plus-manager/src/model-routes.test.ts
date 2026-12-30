@@ -146,6 +146,23 @@ test("enabling no-auth upstream restarts into the local helper", () => {
   assert.equal(modelRouteSaveRequiresRestart(before, after, source.baseUrl), true);
 });
 
+test("Anthropic、Gemini 协议和自动审批模型同样需要本地代理", () => {
+  const source = profile("source");
+  const before = settings([source]);
+  for (const patch of [
+    { protocol: "anthropicMessages" as const },
+    { protocol: "gemini" as const },
+    { autoReviewModel: "gpt-6.1" },
+  ]) {
+    const after = settings([profile("source", patch)]);
+    assert.equal(settingsRequireLocalHelper(after), true);
+    assert.equal(modelRouteSaveRequiresRestart(before, after, source.baseUrl), true);
+    assert.equal(modelRouteSaveRequiresRestart(after, after, PROTOCOL_PROXY_BASE_URL), false);
+  }
+  assert.equal(settingsRequireLocalHelper(settings([profile("source", { autoReviewModel: "  " })])), false);
+  assert.equal(settingsRequireLocalHelper(settings([profile("source", { relayMode: "official", autoReviewModel: "gpt-6.1" })])), false);
+});
+
 test("an interrupted first-route restart remains retryable until live config uses the proxy", () => {
   const target = profile("target");
   const routed = profile("source", {
