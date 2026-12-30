@@ -5841,8 +5841,15 @@ pub async fn weixin_connect_catalog() -> Value {
     codex_plus_core::model_catalog::read_codex_model_catalog().await
 }
 
-#[tauri::command]
 pub async fn weixin_connect_projects(
+    codex_path: Option<String>,
+    work_dir: Option<String>,
+) -> Result<Value, String> {
+    weixin_connect_projects_impl(codex_path, work_dir).await
+}
+
+#[tauri::command(rename = "weixin_connect_projects")]
+pub async fn weixin_connect_projects_command(
     window: tauri::WebviewWindow,
     codex_path: Option<String>,
     work_dir: Option<String>,
@@ -5850,7 +5857,7 @@ pub async fn weixin_connect_projects(
     if window.label() != crate::MAIN_WINDOW_LABEL {
         return Err("请从管理器主窗口操作。".to_string());
     }
-    weixin_connect_projects_impl(codex_path, work_dir).await
+    weixin_connect_projects(codex_path, work_dir).await
 }
 
 pub(crate) async fn weixin_connect_projects_impl(
@@ -6369,8 +6376,16 @@ fn save_imported_settings_impl(
     save_settings_inner(settings, Some(expected_revision), true)
 }
 
-#[tauri::command]
 pub fn save_settings(
+    settings: BackendSettings,
+    expected_revision: Option<String>,
+    validate_app_path: Option<bool>,
+) -> CommandResult<SettingsPayload> {
+    save_settings_impl(settings, expected_revision, validate_app_path)
+}
+
+#[tauri::command(rename = "save_settings")]
+pub fn save_settings_command(
     window: tauri::WebviewWindow,
     settings: BackendSettings,
     expected_revision: Option<String>,
@@ -6379,7 +6394,7 @@ pub fn save_settings(
     if window.label() != crate::MAIN_WINDOW_LABEL {
         return failed("请从管理器主窗口操作。", fallback_settings_payload());
     }
-    save_settings_impl(settings, expected_revision, validate_app_path)
+    save_settings(settings, expected_revision, validate_app_path)
 }
 
 pub(crate) fn save_settings_impl(

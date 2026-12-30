@@ -8180,11 +8180,16 @@
         Promise.resolve(sendCodexPlusDiagnostic("extension.kernel_failure", detail)).catch(() => {});
         return;
       }
-      if (typeof codexPlusHostBridge === "function") {
-        codexPlusHostBridge("/diagnostics/log", {
+      const bridge = typeof codexPlusHostBridge === "function"
+        ? codexPlusHostBridge
+        : typeof window.__codexSessionDeleteBridge === "function"
+          ? (path, payload) => window.__codexSessionDeleteBridge(path, payload)
+          : null;
+      if (bridge) {
+        Promise.resolve(bridge("/diagnostics/log", {
           event: "extension.kernel_failure",
           detail,
-        })?.catch?.(() => {});
+        })).catch(() => {});
       }
     } catch {}
   }
@@ -49185,6 +49190,9 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
 
   /** 单次调用的默认超时，略短于桥接自身的 26s，让拓展先拿到可读的错误。 */
   const codexPlusExtensionCallTimeoutMs = 26000;
+  function codexPlusBridgeToken() {
+    return typeof codexPlusHostToken === "undefined" ? undefined : codexPlusHostToken;
+  }
 
   /**
    * 只读轮询路由的合并窗口（毫秒）。
@@ -49231,7 +49239,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
   function codexPlusAuthorizeHostBridge() {
     const bridge = window.__codexSessionDeleteBridge;
     const register = bridge?.__codexPlusRegisterHostToken;
-    if (typeof register !== "function" || register(codexPlusHostToken) !== true) return false;
+    if (typeof register !== "function" || register(codexPlusBridgeToken()) !== true) return false;
     try { delete bridge.__codexPlusRegisterHostToken; } catch {}
     return true;
   }
@@ -49240,7 +49248,8 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
   function codexPlusHostBridge(route, payload = {}) {
     const bridge = window.__codexSessionDeleteBridge;
     if (typeof bridge !== "function") return Promise.reject(new Error("Codex 页面尚未连接，请稍后重试"));
-    return Promise.resolve(bridge(route, codexPlusBridgePayload(payload, "host"), codexPlusHostToken, "host"));
+    const body = codexPlusBridgePayload(payload, "host");
+    return Promise.resolve(bridge(route, body, codexPlusBridgeToken(), "host"));
   }
 
   function codexPlusExtensionCallCacheKey(route, payload) {
@@ -49297,14 +49306,17 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
     const bridge = window.__codexSessionDeleteBridge;
     if (typeof bridge !== "function") return Promise.reject(new Error("Codex 页面尚未连接，请稍后重试"));
     const caller = options?.__codexPlusExtensionContext;
-    const scriptKey = caller?.scriptKey || codexPlusCurrentExtensionScriptKey(options);
-    const manifest = caller?.manifest || (scriptKey ? codexPlusExtensionManifest(scriptKey) : null);
+    const scriptKey = caller?.scriptKey || (typeof codexPlusCurrentExtensionScriptKey === "function"
+      ? codexPlusCurrentExtensionScriptKey(options) : "");
+    const manifest = caller?.manifest || (scriptKey && typeof codexPlusExtensionManifest === "function"
+      ? codexPlusExtensionManifest(scriptKey) : null);
     const extensionPayload = codexPlusBridgePayload(payload, "extension", {
       id: caller?.extensionId || manifest?.id || "",
       hasManifest: caller ? caller.hasManifest : Boolean(manifest),
     });
     const windowMs = codexPlusExtensionCoalesceWindowMs.get(route);
-    const privilegedBridge = (bridgeRoute, bridgePayload) => bridge(bridgeRoute, bridgePayload, codexPlusHostToken, "extension");
+    const privilegedBridge = (bridgeRoute, bridgePayload) => bridge(
+      bridgeRoute, bridgePayload, codexPlusBridgeToken(), "extension");
     const cacheKey = windowMs ? codexPlusExtensionCallCacheKey(route, extensionPayload) : "";
     if (!windowMs || !cacheKey) return codexPlusExtensionCallOnce(route, extensionPayload, options, privilegedBridge);
     const now = Date.now();
@@ -51379,7 +51391,11 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       stopBackendIfUnused();
     };
     const backendBridge = async (path, payload) => {
-      const bridge = typeof codexPlusHostBridge === "function" ? codexPlusHostBridge : null;
+      const bridge = typeof codexPlusHostBridge === "function" && typeof codexPlusHostToken !== "undefined"
+        ? codexPlusHostBridge
+        : typeof window.__codexSessionDeleteBridge === "function"
+          ? (bridgePath, bridgePayload) => window.__codexSessionDeleteBridge(bridgePath, bridgePayload)
+          : null;
       if (typeof bridge !== "function") throw new Error("Codex 页面尚未连接，请稍后重试");
       const result = await bridge(path, { key: scriptKey, instance: lease.instance, ...payload });
       if (result?.status === "failed" || result?.error) throw new Error(result.message || result.error || `${path} 调用失败`);
@@ -66471,12 +66487,16 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
          * signal 取消或迭代提前结束时关掉流。
          */
         open(channel, endpoint, payload, signal, uplink, finishUplink) {
-          return (async function* () {
+          let opening;
+          const ensureOpening = () => {
+            return opening ||= Promise.resolve(ctx.backend.call("rpcOpen", { channel, endpoint, payload }, { timeout: 120000 }));
+          };
+          const stream = (async function* () {
             if (signal?.aborted || !stillActive()) {
               finishUplink?.();
               return;
             }
-            const opening = Promise.resolve(ctx.backend.call("rpcOpen", { channel, endpoint, payload }, { timeout: 120000 }));
+            ensureOpening();
             let opened;
             let closed = false;
             let closing;
@@ -66495,7 +66515,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
               wakePull?.();
               finishUplink?.();
               // 取消时可能还没有流 id；销毁实例也要等迟到的 id 关闭后再释放后台。
-              closing = (opened ? closeOpened(opened) : opening.then(closeOpened)).catch(() => {});
+              closing = (opened ? closeOpened(opened) : opening ? opening.then(closeOpened) : Promise.resolve()).catch(() => {});
               // 取消后消费者未必再调用 next()，立即解绑销毁回调。
               revoke?.();
               return closing;
@@ -66568,6 +66588,26 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
             }
             if (uplinkError) throw uplinkError;
           })();
+          let started = false;
+          const start = () => {
+            if (!started && !signal?.aborted && stillActive()) {
+              started = true;
+              ensureOpening();
+            }
+          };
+          return {
+            next(...args) {
+              start();
+              return stream.next(...args);
+            },
+            return(...args) {
+              return stream.return(...args);
+            },
+            throw(...args) {
+              return stream.throw(...args);
+            },
+            [Symbol.asyncIterator]() { return this; },
+          };
         },
       },
       reconnect() {},

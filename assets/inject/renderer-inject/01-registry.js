@@ -245,11 +245,16 @@
         Promise.resolve(sendCodexPlusDiagnostic("extension.kernel_failure", detail)).catch(() => {});
         return;
       }
-      if (typeof codexPlusHostBridge === "function") {
-        codexPlusHostBridge("/diagnostics/log", {
+      const bridge = typeof codexPlusHostBridge === "function"
+        ? codexPlusHostBridge
+        : typeof window.__codexSessionDeleteBridge === "function"
+          ? (path, payload) => window.__codexSessionDeleteBridge(path, payload)
+          : null;
+      if (bridge) {
+        Promise.resolve(bridge("/diagnostics/log", {
           event: "extension.kernel_failure",
           detail,
-        })?.catch?.(() => {});
+        })).catch(() => {});
       }
     } catch {}
   }
