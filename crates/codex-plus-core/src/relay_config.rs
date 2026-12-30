@@ -564,8 +564,9 @@ fn set_codex_goals_feature_text_fallback(existing: &str, enabled: bool) -> Strin
 fn table_mut_or_insert<'a>(doc: &'a mut DocumentMut, key: &str) -> anyhow::Result<&'a mut Table> {
     if !doc.as_table().contains_key(key) {
         doc[key] = toml_edit::table();
-    }
-    if doc.get(key).and_then(Item::as_table).is_none() {
+    } else if let Some(inline) = doc.get(key).and_then(Item::as_inline_table).cloned() {
+        doc[key] = Item::Table(inline.into_table());
+    } else if doc.get(key).and_then(Item::as_table).is_none() {
         doc[key] = toml_edit::table();
     }
     doc.get_mut(key)
@@ -573,8 +574,8 @@ fn table_mut_or_insert<'a>(doc: &'a mut DocumentMut, key: &str) -> anyhow::Resul
         .ok_or_else(|| anyhow::anyhow!("{key} 必须是 TOML table"))
 }
 
-fn table_mut_if_exists<'a>(doc: &'a mut DocumentMut, key: &str) -> Option<&'a mut Table> {
-    doc.get_mut(key).and_then(Item::as_table_mut)
+fn table_mut_if_exists<'a>(doc: &'a mut DocumentMut, key: &str) -> Option<&'a mut dyn TableLike> {
+    doc.get_mut(key).and_then(Item::as_table_like_mut)
 }
 
 pub fn relay_status_from_home(home: &Path) -> RelayStatus {
@@ -9278,7 +9279,13 @@ fn ensure_provider_table<'a>(
     provider_id: &str,
 ) -> anyhow::Result<&'a mut Table> {
     let providers = table_mut_or_insert(doc, "model_providers")?;
-    if !providers.contains_key(provider_id)
+    if let Some(inline) = providers
+        .get(provider_id)
+        .and_then(Item::as_inline_table)
+        .cloned()
+    {
+        providers.insert(provider_id, Item::Table(inline.into_table()));
+    } else if !providers.contains_key(provider_id)
         || providers
             .get(provider_id)
             .and_then(Item::as_table)
@@ -9293,7 +9300,10 @@ fn ensure_provider_table<'a>(
 }
 
 fn remove_provider_table(doc: &mut DocumentMut, provider_id: &str) {
-    if let Some(providers) = doc.get_mut("model_providers").and_then(Item::as_table_mut) {
+    if let Some(providers) = doc
+        .get_mut("model_providers")
+        .and_then(Item::as_table_like_mut)
+    {
         providers.remove(provider_id);
         if providers.is_empty() {
             doc.as_table_mut().remove("model_providers");
@@ -9302,6 +9312,13 @@ fn remove_provider_table(doc: &mut DocumentMut, provider_id: &str) {
 }
 
 fn retain_only_provider_table(doc: &mut DocumentMut, provider_id: &str) {
+    if let Some(inline) = doc
+        .get("model_providers")
+        .and_then(Item::as_inline_table)
+        .cloned()
+    {
+        doc["model_providers"] = Item::Table(inline.into_table());
+    }
     if let Some(providers) = doc.get_mut("model_providers").and_then(Item::as_table_mut) {
         let provider = providers
             .remove(provider_id)
@@ -9314,6 +9331,13 @@ fn retain_only_provider_table(doc: &mut DocumentMut, provider_id: &str) {
 fn rename_provider_table(doc: &mut DocumentMut, from: &str, to: &str) {
     if from == to {
         return;
+    }
+    if let Some(inline) = doc
+        .get("model_providers")
+        .and_then(Item::as_inline_table)
+        .cloned()
+    {
+        doc["model_providers"] = Item::Table(inline.into_table());
     }
     if let Some(providers) = doc.get_mut("model_providers").and_then(Item::as_table_mut) {
         let moved = providers.remove(from).unwrap_or_else(toml_edit::table);
