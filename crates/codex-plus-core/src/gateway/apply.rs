@@ -2429,7 +2429,7 @@ pub(crate) fn preview_codex_disconnect_apply(
     ctx: &ApplyContext,
     binding: &AgentBinding,
 ) -> anyhow::Result<Vec<(PathBuf, Option<String>)>> {
-    restore_codex(ctx, binding)?;
+    restore_codex(ctx, binding, false)?;
     CODEX_LIVE_FILES
         .iter()
         .map(|name| {
@@ -2997,7 +2997,7 @@ pub fn disable_binding(
         Ok(gateway) => gateway,
         // gateway.json 读不出来（例如损坏），但 Agent 还指向网关：照样还原，不碰 gateway.json。
         Err(error) if agent_points_at_gateway(ctx, agent) => {
-            restore_agent(ctx, settings, agent, &AgentBinding::default())
+            restore_agent(ctx, settings, agent, &AgentBinding::default(), false)
                 .with_context(|| format!("本地服务状态读取失败（{error:#}），按直连还原也失败"))?;
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "gateway.disable_without_store",
@@ -3014,7 +3014,7 @@ pub fn disable_binding(
         None if agent_points_at_gateway(ctx, agent) => AgentBinding::default(),
         None => return Ok(gateway),
     };
-    restore_agent(ctx, settings, agent, &binding)?;
+    restore_agent(ctx, settings, agent, &binding, false)?;
     // 恢复时可能改过 gateway.json（收回借出的账号等），以最新的为准。
     let (gateway, ()) = ctx.gateway.update(|gateway| {
         if let Some(binding) = gateway.bindings.get_mut(agent.as_str()) {
@@ -3044,6 +3044,7 @@ fn restore_agent(
     settings: &BackendSettings,
     agent: &ToolId,
     binding: &AgentBinding,
+    update_recovery: bool,
 ) -> anyhow::Result<RestoreOutcome> {
     if let Some(found) = taken_over(ctx, agent) {
         forget_gateway(ctx, agent, binding)?;
@@ -3053,7 +3054,7 @@ fn restore_agent(
     match agent {
         ToolId::Claude => restore_claude(ctx, binding),
         ToolId::Grok => restore_grok(ctx, settings),
-        ToolId::Codex => restore_codex(ctx, binding),
+        ToolId::Codex => restore_codex(ctx, binding, update_recovery),
         other => match agents::spec(other.as_str()) {
             Some(spec) => agents::connect::restore(ctx, spec),
             None => Ok(()),
@@ -3268,7 +3269,11 @@ fn codex_active_relay_id(ctx: &ApplyContext) -> anyhow::Result<String> {
 
 /// 切回开启前的供应商（不在了就用列表里第一个），再删掉托管供应商。
 /// 用户已经在直连模式里切走了的，只删托管供应商。
-fn restore_codex(ctx: &ApplyContext, binding: &AgentBinding) -> anyhow::Result<()> {
+fn restore_codex(
+    ctx: &ApplyContext,
+    binding: &AgentBinding,
+    update_recovery: bool,
+) -> anyhow::Result<()> {
     // 先收回借给 Codex 的账号，切回去时上一个供应商写的是它自己的 auth.json。
     // gateway.json 读不出来时没法知道借没借，跳过。
     if ctx.gateway.load().is_ok() {
@@ -3312,14 +3317,20 @@ fn restore_codex(ctx: &ApplyContext, binding: &AgentBinding) -> anyhow::Result<(
         let live = capture_codex_live(ctx);
         let saved = stash::load_stash::<CodexLiveStash>(&codex_stash_path(ctx));
         let common_keys = codex_common_root_keys(&settings);
-        settings.active_relay_id = target;
+        settings.active_relay_id = target.clone();
         // 托管供应商还在列表里时按直连模式的正常流程切（会回填公共配置，接入期间加的 MCP 等不丢）；
         // 不在了（被删、或旧版留下的状态），或实时配置被别的工具改过，就不回填、实时文件先备份再切。
         let discard_live = if has_managed {
+            let switch_settings = if update_recovery {
+                settings_for_update_restore(ctx, &settings, &target)?
+            } else {
+                None
+            };
+            let selected = switch_settings.as_ref().unwrap_or(&settings);
             match crate::relay_switch::switch_relay_profile_in_home(
                 &ctx.settings,
                 &ctx.codex_home,
-                settings.clone(),
+                selected.clone(),
                 CODEX_GATEWAY_RELAY_ID,
             ) {
                 Ok(_) => false,
@@ -3372,6 +3383,53 @@ fn restore_codex(ctx: &ApplyContext, binding: &AgentBinding) -> anyhow::Result<(
         .retain(|profile| !is_managed(profile));
     ctx.settings.save(&settings)?;
     Ok(())
+}
+
+/// 安装前恢复时，旧版本可能保存了已经从网关账号池删除的官方账号引用。
+/// 普通切换必须继续报错，更新恢复则优先保留实时登录，清除失效引用后完成直连切换。
+fn settings_for_update_restore(
+    ctx: &ApplyContext,
+    settings: &BackendSettings,
+    target: &str,
+) -> anyhow::Result<Option<BackendSettings>> {
+    let Some(profile) = settings
+        .relay_profiles
+        .iter()
+        .find(|profile| profile.id == target)
+    else {
+        return Ok(None);
+    };
+    if !crate::official_login::is_official_login_profile(profile)
+        || profile.official_account_ref.trim().is_empty()
+        || crate::native_auth::gateway_auth_optional(profile.official_account_ref.trim())?
+            .is_some()
+    {
+        return Ok(None);
+    }
+    let live_auth = std::fs::read_to_string(ctx.codex_home.join(CODEX_LIVE_FILES[1])).ok();
+    let mut fallback = settings.clone();
+    let target_profile = fallback
+        .relay_profiles
+        .iter_mut()
+        .find(|candidate| candidate.id == target)
+        .expect("target profile was found above");
+    if let Some(live_auth) = live_auth.filter(|auth| {
+        crate::official_login::official_login_from_auth_contents(auth).is_some()
+    }) {
+        target_profile.auth_contents = live_auth;
+    } else if crate::official_login::official_login_from_auth_contents(
+        &target_profile.auth_contents,
+    )
+    .is_none()
+    {
+        return Ok(None);
+    }
+    target_profile.official_account_ref.clear();
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "gateway.update_restore_cleared_missing_account_ref",
+        serde_json::json!({ "relayId": target }),
+    );
+    Ok(Some(fallback))
 }
 
 /// 还原 Grok 的 config.toml：接入时存过原文的，把网关改过的键（地址、api_backend、Key、默认模型、
@@ -3833,7 +3891,7 @@ fn restore_enabled_agents(
         }
         let tool = ToolId::parse(agent);
         let was_connected = changed.is_some() && agent_points_at_gateway(ctx, &tool);
-        match restore_agent(ctx, settings, &tool, binding) {
+        match restore_agent(ctx, settings, &tool, binding, changed.is_some()) {
             Ok(outcome) => {
                 if outcome == RestoreOutcome::Restored
                     && let Some(agents) = &mut changed

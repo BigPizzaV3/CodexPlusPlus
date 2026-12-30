@@ -72,11 +72,14 @@ export function CodexMultiLaunchScreen({
   // 每个实例的「关闭 Windows 沙箱」（#3259）。按供应商启动的实例 id 就是供应商 id。
   const windows = enhancementPlatform === "windows";
   const [sandboxOff, setSandboxOff] = useState<Set<string>>(() => new Set());
+  const [localLoginOn, setLocalLoginOn] = useState<Set<string>>(() => new Set());
   const loadInstanceOptions = useCallback(async () => {
     try {
-      const result = await invoke<{ status: string; options?: Array<{ instanceId: string; disableWindowsSandbox?: boolean }> }>("list_codex_multi_instance_options");
+      const result = await invoke<{ status: string; options?: Array<{ instanceId: string; disableWindowsSandbox?: boolean; chatgptCompatEnabled?: boolean }> }>("list_codex_multi_instance_options");
       if (result.status !== "ok") return;
-      setSandboxOff(new Set((result.options ?? []).filter((item) => item.disableWindowsSandbox).map((item) => item.instanceId)));
+      const options = result.options ?? [];
+      setSandboxOff(new Set(options.filter((item) => item.disableWindowsSandbox).map((item) => item.instanceId)));
+      setLocalLoginOn(new Set(options.filter((item) => item.chatgptCompatEnabled).map((item) => item.instanceId)));
     } catch {
       // 读不到就当都没关，不挡页面。
     }
@@ -91,6 +94,16 @@ export function CodexMultiLaunchScreen({
       await actions.showMessage(t("Windows 沙箱"), t(result.message), result.status === "ok" ? "ok" : "failed");
     } catch (error) {
       await actions.showMessage(t("Windows 沙箱"), String(error), "failed");
+    }
+    await loadInstanceOptions();
+  };
+  const toggleLocalLogin = async (instanceId: string) => {
+    const enabled = !localLoginOn.has(instanceId);
+    try {
+      const result = await invoke<{ status: string; message: string }>("set_codex_multi_instance_local_login", { request: { instanceId, enabled } });
+      await actions.showMessage(t("Local 登录"), t(result.message), result.status === "ok" ? "ok" : "failed");
+    } catch (error) {
+      await actions.showMessage(t("Local 登录"), String(error), "failed");
     }
     await loadInstanceOptions();
   };
@@ -291,6 +304,7 @@ export function CodexMultiLaunchScreen({
                           {t("关闭 Windows 沙箱")}
                         </MenuItem>
                       ) : null}
+                      <MenuItem checked={localLoginOn.has(profile.id)} onClick={() => void toggleLocalLogin(profile.id)} title={t("按这个多开实例独立启用纯 API 下的 Local 登录入口，重启实例后生效。")}>{t("Local 登录")}</MenuItem>
                       <MenuItem onClick={() => setDetailProfileId(profile.id)}>{t("编辑")}</MenuItem>
                       <MenuItem danger disabled={normalized.relayProfiles.length <= 1} onClick={() => void deleteProfile(profile)}>{t("删除供应商")}</MenuItem>
                     </Menu>

@@ -5067,7 +5067,7 @@ fn gateway_catalog_includes_declared_models_with_provider_metadata() {
 }
 
 #[test]
-fn gateway_declared_fallback_keeps_member_search_tool_restrictions() {
+fn gateway_declared_fallback_preserves_available_search_tool_support() {
     let _state = crate::common::IsolatedTestState::new();
     let fixture = fixture(57386);
     let ctx = &fixture.ctx;
@@ -5120,7 +5120,7 @@ fn gateway_declared_fallback_keeps_member_search_tool_restrictions() {
     let metadata: Value = serde_json::from_str(&profile.model_metadata).unwrap();
     assert!(metadata["unlisted-chat"]["codex_plus_group_id"].is_null());
     assert!(metadata["unlisted-chat"]["codex_plus_group"].is_null());
-    assert_eq!(metadata["unlisted-chat"]["supports_search_tool"], false);
+    assert_eq!(metadata["unlisted-chat"]["supports_search_tool"], true);
 }
 
 #[test]
@@ -5204,7 +5204,7 @@ fn gateway_declared_fallback_keeps_model_capability_restrictions() {
             .iter()
             .find(|entry| entry["slug"] == slug)
             .unwrap();
-        assert_eq!(entry["supports_search_tool"], false, "{entry}");
+        assert_eq!(entry["supports_search_tool"], true, "{entry}");
         assert_eq!(entry["input_modalities"], json!(["text"]), "{entry}");
         assert!(entry["codex_plus_group_id"].is_null(), "{entry}");
         assert!(entry["codex_plus_group"].is_null(), "{entry}");

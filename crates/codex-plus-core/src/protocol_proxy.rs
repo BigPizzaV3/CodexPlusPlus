@@ -4067,6 +4067,28 @@ fn is_closed_before_response(error: &reqwest::Error) -> bool {
     false
 }
 
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    fn abort(&self) {
+        if let Some(handle) = &self.0 {
+            handle.abort();
+        }
+    }
+
+    async fn join(mut self) -> Result<T, tokio::task::JoinError> {
+        self.0.take().expect("upstream request task missing").await
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = &self.0 {
+            handle.abort();
+        }
+    }
+}
+
 pub async fn send_upstream_request_with_header_timeout(
     request: reqwest::RequestBuilder,
     timeout: impl Into<Option<Duration>>,
@@ -4104,10 +4126,20 @@ pub async fn send_upstream_request_with_header_timeout(
             }
         };
         crate::gateway::pipeline::before_upstream_send()?;
+        let mut execution = AbortOnDrop(Some(tokio::spawn(async move {
+            client.execute(request).await
+        })));
         let execute_result = match attempt_timeout {
-            Some(limit) => match tokio::time::timeout(limit, client.execute(request)).await {
-                Ok(result) => result,
+            Some(limit) => match tokio::time::timeout(
+                limit,
+                execution.0.as_mut().expect("upstream request task missing"),
+            )
+            .await
+            {
+                Ok(Ok(result)) => result,
+                Ok(Err(error)) => return Err(anyhow::anyhow!("上游请求任务失败：{error}")),
                 Err(_) => {
+                    execution.abort();
                     record_attempt(None);
                     return Err(anyhow::anyhow!(
                         "上游请求超过 {} 秒未返回响应头",
@@ -4115,7 +4147,10 @@ pub async fn send_upstream_request_with_header_timeout(
                     ));
                 }
             },
-            None => client.execute(request).await,
+            None => match execution.join().await {
+                Ok(result) => result,
+                Err(error) => return Err(anyhow::anyhow!("上游请求任务失败：{error}")),
+            },
         };
         record_attempt(execute_result.as_ref().ok().map(|response| response.status().as_u16()));
         match execute_result {
@@ -6184,15 +6219,15 @@ pub async fn open_responses_proxy_request_with_settings_for_path_and_session_hea
 ///
 /// 协议转换（Responses → Chat / Anthropic）、官方登录、exec 兼容等与普通代理路径
 /// 完全相同；不读当前供应商，也不推进 Codex 的全局轮转状态。
-pub async fn open_responses_proxy_request_for_relay(
-    body: &str,
+pub fn open_responses_proxy_request_for_relay<'a>(
+    body: &'a str,
     settings: crate::settings::BackendSettings,
     forced: ForcedRelay,
-    original_user_agent: Option<&str>,
-    request_path: &str,
-    session_headers: ProxySessionHeaders<'_>,
-    live_request_id: Option<&str>,
-) -> anyhow::Result<UpstreamProxyResponse> {
+    original_user_agent: Option<&'a str>,
+    request_path: &'a str,
+    session_headers: ProxySessionHeaders<'a>,
+    live_request_id: Option<&'a str>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<UpstreamProxyResponse>> + Send + 'a>> {
     open_responses_proxy_request_with_settings_and_user_agent(
         body,
         settings,
@@ -6203,14 +6238,36 @@ pub async fn open_responses_proxy_request_for_relay(
         live_request_id,
         Some(forced),
     )
-    .await
 }
 
 /// 拓展的失败重试（gateway.error）最多让同一个请求重发几次。
 const EXTENSION_RETRY_LIMIT: usize = 3;
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn open_responses_proxy_request_with_settings_and_user_agent(
+pub(crate) fn open_responses_proxy_request_with_settings_and_user_agent<'a>(
+    body: &'a str,
+    settings: crate::settings::BackendSettings,
+    original_user_agent: Option<&'a str>,
+    request_path: &'a str,
+    beta_features: Option<&'a str>,
+    session_headers: ProxySessionHeaders<'a>,
+    live_request_id: Option<&'a str>,
+    forced: Option<ForcedRelay>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<UpstreamProxyResponse>> + Send + 'a>> {
+    Box::pin(open_responses_proxy_request_with_settings_and_user_agent_inner(
+        body,
+        settings,
+        original_user_agent,
+        request_path,
+        beta_features,
+        session_headers,
+        live_request_id,
+        forced,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn open_responses_proxy_request_with_settings_and_user_agent_inner(
     body: &str,
     settings: crate::settings::BackendSettings,
     original_user_agent: Option<&str>,
@@ -19429,9 +19486,9 @@ pub(crate) mod response_compatibility_tests {
         });
         let log = crate::launcher::ProxyRequestLog::begin("POST", "/responses", Some(&request), None);
         let body = request.to_string();
-        let open = Box::pin(open_responses_proxy_request_with_settings_and_user_agent(
+        let open = open_responses_proxy_request_with_settings_and_user_agent(
             &body, settings, None, "/responses", None, ProxySessionHeaders::default(), Some(&log.entry.id), None,
-        ));
+        );
         let cancel = async {
             let (mut socket, _) = listener.accept().await.unwrap();
             socket.read_exact(&mut [0; 1]).await.unwrap();

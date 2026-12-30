@@ -559,6 +559,8 @@
     return (typeof codexManagedSessionConnection === "function" && !!codexManagedSessionConnection())
       || (typeof codexRemoteSessionActiveProfile === "function"
         && codexRemoteSessionActiveProfile()?.relayMode === "aggregate")
+      || (typeof codexRemoteSessionProviderOverrideEnabled === "function"
+        && codexRemoteSessionProviderOverrideEnabled())
       || (typeof codexGatewayRecoveryEnabled === "function" && codexGatewayRecoveryEnabled());
   }
 
@@ -569,8 +571,12 @@
         && codexRemoteSessionActiveProfile()?.relayMode === "aggregate") {
       await loadBackendSettingsState(codexAppServerPreparationTimeoutMs);
     }
-    return typeof applyCodexManagedSessionConnection === "function"
+    let nextParams = typeof applyCodexManagedSessionConnection === "function"
       ? applyCodexManagedSessionConnection("thread/start", params, hostId) : params;
+    if (typeof applyCodexRemoteSessionProviderOverride === "function") {
+      nextParams = applyCodexRemoteSessionProviderOverride("thread/start", nextParams);
+    }
+    return nextParams;
   }
 
   function codexPlusRpcNoteSendRequestContext(frame, result) {

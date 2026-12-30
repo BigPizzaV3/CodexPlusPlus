@@ -453,7 +453,7 @@
         return [next];
       });
       if (!efforts.length) {
-        return ["low", "medium", "high", "xhigh", "max", "ultra"].map((reasoningEffort) => ({ reasoningEffort, description: `${reasoningEffort} effort` }));
+        return ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"].map((reasoningEffort) => ({ reasoningEffort, description: `${reasoningEffort} effort` }));
       }
       const hasMax = efforts.some((e) => e.reasoningEffort === "max");
       const hasUltra = efforts.some((e) => e.reasoningEffort === "ultra");
@@ -466,7 +466,7 @@
       }
       return efforts;
     }
-    return ["low", "medium", "high", "xhigh", "max", "ultra"].map((reasoningEffort) => ({ reasoningEffort, description: `${reasoningEffort} effort` }));
+    return ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"].map((reasoningEffort) => ({ reasoningEffort, description: `${reasoningEffort} effort` }));
   }
 
   function applyCodexPlusModelMetadata(descriptor, modelName) {

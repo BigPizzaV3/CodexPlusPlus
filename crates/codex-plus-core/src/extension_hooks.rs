@@ -434,6 +434,7 @@ fn sync_hook_entries(contents: &str, executable: &Path, events: &[&str]) -> anyh
     let mut document = contents
         .parse::<DocumentMut>()
         .map_err(|_| anyhow::anyhow!("Codex 配置不是有效 TOML，未修改"))?;
+    crate::relay_config::repair_flattened_hook_array_tables(&mut document);
     if document.get("hooks").is_none() {
         if events.is_empty() {
             return Ok((contents.to_string(), Vec::new()));
@@ -781,6 +782,20 @@ command = "another"
         assert_eq!(array_len(&group["hooks"]), 2);
         assert_eq!(group["hooks"][0]["command"].as_str(), Some("echo --codex-plus-hook Stop"));
         assert_eq!(group["hooks"][1]["command"].as_str(), Some("another"));
+    }
+
+    #[test]
+    fn sync_repairs_flattened_hook_parent_before_writing() {
+        let contents = r#"[hooks]
+[[hooks.Stop.hooks]]
+type = "command"
+command = "old"
+"#;
+        let updated = sync_config_text(contents, Path::new("/opt/Codex++"), &["Stop"]).unwrap();
+        let document: DocumentMut = updated.parse().unwrap();
+        assert!(document["hooks"]["Stop"].as_array_of_tables().is_some());
+        assert!(updated.contains("[[hooks.Stop]]"));
+        assert!(updated.contains("/opt/Codex++"));
     }
 
     #[test]

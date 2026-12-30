@@ -484,6 +484,7 @@ pub fn run() {
             commands::restart_codex_multi_instance,
             commands::list_codex_multi_instance_options,
             commands::set_codex_multi_instance_windows_sandbox,
+            commands::set_codex_multi_instance_local_login,
             commands::get_full_access_lock_status,
             commands::set_full_access_lock,
             commands::restart_codex_plus,

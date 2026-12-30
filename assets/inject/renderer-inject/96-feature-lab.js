@@ -338,6 +338,15 @@
     },
     {
       group: "模型与推理",
+      key: "show-persistent-in-model-picker-slider",
+      title: "模型滑块显示 Persistent 档位",
+      description: "在输入框模型推理滑块里露出 Persistent 档位选项。",
+      kind: "boolean",
+      defaultValue: false,
+      hint: "开启后与 Ultra 使用同一模型选择器闸门，并在可用推理强度列表中保留 Persistent；模型目录仍需声明支持该档位。",
+    },
+    {
+      group: "模型与推理",
       key: "enabled-reasoning-efforts",
       title: "可用推理强度档位",
       description: "控制模型选择器里开放的推理强度列表（26.1201 新增 ultra 与 persistent 两档）。",
@@ -729,6 +738,12 @@
     if (persistentIndex >= 0) next.splice(persistentIndex, 0, "ultra");
     else next.push("ultra");
     return next;
+  }
+
+  /** 打开 Persistent 滑块开关时，把它补进用户已保存的可用档位列表。 */
+  function codexPlusFeatureLabEnsurePersistentInReasoningEfforts(current) {
+    if (!Array.isArray(current) || current.includes("persistent")) return null;
+    return [...current, "persistent"];
   }
 
   /** 从 plugin/list 与 plugin/installed 汇总 openai-bundled 市场里的插件状态。 */
@@ -2200,8 +2215,13 @@
         });
         if (deleted) delete state.atoms[spec.key];
         else state.atoms[spec.key] = nextValue;
-        if (spec.key === "show-ultra-in-model-picker-slider") {
-          const ultraEnabled = deleted ? spec.defaultValue === true : nextValue === true;
+        if (spec.key === "show-ultra-in-model-picker-slider" || spec.key === "show-persistent-in-model-picker-slider") {
+          const ultraEnabled = spec.key === "show-ultra-in-model-picker-slider"
+            ? (deleted ? spec.defaultValue === true : nextValue === true)
+            : state.atoms["show-ultra-in-model-picker-slider"] === true;
+          const persistentEnabled = spec.key === "show-persistent-in-model-picker-slider"
+            ? (deleted ? spec.defaultValue === true : nextValue === true)
+            : state.atoms["show-persistent-in-model-picker-slider"] === true;
           if (ultraEnabled) {
             // 若用户此前存过不含 ultra 的推理档位列表，自动补入 ultra；未存过或关闭时不动它。
             const nextEfforts = codexPlusFeatureLabEnsureUltraInReasoningEfforts(state.atoms["enabled-reasoning-efforts"]);
@@ -2212,8 +2232,20 @@
               } catch {}
             }
           }
+          if (persistentEnabled) {
+            const nextEfforts = codexPlusFeatureLabEnsurePersistentInReasoningEfforts(state.atoms["enabled-reasoning-efforts"]);
+            if (nextEfforts) {
+              try {
+                await codexPlusFeatureLabWritePersistedAtom("enabled-reasoning-efforts", nextEfforts);
+                state.atoms["enabled-reasoning-efforts"] = nextEfforts;
+              } catch {}
+            }
+          }
           if (typeof codexPlusStatsigSetUltraSliderEnabled === "function") {
             codexPlusStatsigSetUltraSliderEnabled(ultraEnabled);
+          }
+          if (typeof codexPlusStatsigSetPersistentSliderEnabled === "function") {
+            codexPlusStatsigSetPersistentSliderEnabled(persistentEnabled);
           }
         }
         setStatus(
@@ -2407,6 +2439,9 @@
         state.atoms = atoms || {};
         if (codexPlusFeatureLabLastPersistedAtomsReadOk && typeof codexPlusStatsigSetUltraSliderEnabled === "function") {
           codexPlusStatsigSetUltraSliderEnabled(state.atoms["show-ultra-in-model-picker-slider"] === true);
+        }
+        if (codexPlusFeatureLabLastPersistedAtomsReadOk && typeof codexPlusStatsigSetPersistentSliderEnabled === "function") {
+          codexPlusStatsigSetPersistentSliderEnabled(state.atoms["show-persistent-in-model-picker-slider"] === true);
         }
         state.miniOpen = miniOpen;
         state.accountVisibility = accountVisibility;

@@ -419,7 +419,8 @@ async fn all_keys_cooling_waits_for_the_soonest_key_then_retries() {
     }))
     .await;
     let gateway = gateway(vec![provider("rl-wait", &base, &["a"])]);
-    let first = send(&BackendSettings::default(), &plan(&gateway)).await;
+    let first_plan = plan(&gateway);
+    let first = send(&BackendSettings::default(), &first_plan).await;
     assert_eq!(status(&first), Some(429));
 
     let plan = plan(&gateway);
@@ -434,6 +435,39 @@ async fn all_keys_cooling_waits_for_the_soonest_key_then_retries() {
         started.elapsed()
     );
     assert_eq!(seen.lock().unwrap().len(), 2, "冷却期间不打上游");
+}
+
+/// 路由计划生成后才进入冷却时，候选循环也必须等待恢复，不能落到空错误 502。
+#[tokio::test]
+async fn candidates_cooled_after_plan_resolution_wait_instead_of_returning_empty_502() {
+    let (base, seen) = mock_upstream(Arc::new(|_, _| ok())).await;
+    let id = "rl-cooled-after-plan";
+    let gateway = gateway(vec![provider(id, &base, &["a"])]);
+    let route = plan(&gateway);
+    let candidate = route.candidates[0].clone();
+    key_pool::record_failure(
+        &candidate.key,
+        &candidate.upstream_model,
+        &key_pool::FailureClass::RateLimited {
+            retry_after: Some(Duration::from_millis(100)),
+        },
+        Instant::now(),
+    );
+    assert_eq!(
+        key_pool::retry_blocked(
+            &candidate.key,
+            &candidate.upstream_model,
+            Instant::now(),
+        ),
+        Some("cooling")
+    );
+
+    let started = Instant::now();
+    let outcome = send(&BackendSettings::default(), &route).await;
+    assert_eq!(status(&outcome), Some(200));
+    assert!(started.elapsed() >= Duration::from_millis(70));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    key_pool::reset(id);
 }
 
 #[tokio::test]

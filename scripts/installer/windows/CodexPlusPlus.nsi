@@ -344,6 +344,10 @@ Section "Install"
   IfFileExists "$SMSTARTUP\CodexPlusPlusWatcher.lnk" 0 watcher_shortcut_done
   CreateShortcut "$SMSTARTUP\CodexPlusPlusWatcher.lnk" "$INSTDIR\codex-plus-plus.exe" "--autostart" "$INSTDIR\codex-plus-plus.exe"
   watcher_shortcut_done:
+
+  ; 更新器在主进程退出后等待本安装器完成。只有走到安装段末尾才启动新版本，
+  ; 取消、写入失败和回滚路径都会在这里之前 Abort，不会误启动旧版或半成品。
+  Exec '"$INSTDIR\codex-plus-plus.exe" --autostart'
 SectionEnd
 
 Section "Uninstall"

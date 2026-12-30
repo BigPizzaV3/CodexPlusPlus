@@ -24,6 +24,7 @@ export type MultiLaunchInstance = {
   startedAtMs?: number;
   startedAt?: string;
   appPath?: string;
+  chatgptCompatEnabled?: boolean;
   /** worker 落盘的启动结果；status 为 failed 时 message 就是失败原因。 */
   launchResult?: MultiLaunchLaunchResult | null;
 };

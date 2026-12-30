@@ -15189,6 +15189,8 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
   const codexPlusStatsigUltraSliderGateId = "1186680773";
   const codexPlusStatsigUltraSliderSettingKey = "show-ultra-in-model-picker-slider";
   const codexPlusStatsigUltraSliderStorageKey = "codex-plus-ultra-slider-gate";
+  const codexPlusStatsigPersistentSliderSettingKey = "show-persistent-in-model-picker-slider";
+  const codexPlusStatsigPersistentSliderStorageKey = "codex-plus-persistent-slider-gate";
   const codexPlusStatsigUltraSliderSyncRetryDelays = [800, 2000, 5000];
   /**
    * 虚拟账号（acc-local）下固定关闭的两个云端 Work 开关（#3904）：
@@ -15245,12 +15247,42 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     return enabled;
   }
 
+  function codexPlusStatsigPersistentSliderEnabled() {
+    if (typeof window.__codexPlusStatsigPersistentSliderEnabled === "boolean") {
+      return window.__codexPlusStatsigPersistentSliderEnabled;
+    }
+    let cached = false;
+    try {
+      cached = window.localStorage?.getItem?.(codexPlusStatsigPersistentSliderStorageKey) === "1";
+    } catch {}
+    window.__codexPlusStatsigPersistentSliderEnabled = cached;
+    return cached;
+  }
+
+  function codexPlusStatsigSetPersistentSliderEnabled(next, { notify = true } = {}) {
+    const enabled = next === true;
+    window.__codexPlusStatsigPersistentSliderEnabled = enabled;
+    try {
+      if (enabled) window.localStorage?.setItem?.(codexPlusStatsigPersistentSliderStorageKey, "1");
+      else window.localStorage?.removeItem?.(codexPlusStatsigPersistentSliderStorageKey);
+    } catch {}
+    if (notify) codexPlusStatsigOverridesTick();
+    return enabled;
+  }
+
   /** Ultra 滑块自动联动是否生效（不依赖 statsigOverrides 总开关，但受全局增强总开关约束）。 */
   function codexPlusStatsigUltraSliderActive() {
     if (typeof codexPlusBackendSettings === "object" && codexPlusBackendSettings && codexPlusBackendSettings.enhancementsEnabled === false) {
       return false;
     }
     return codexPlusStatsigUltraSliderEnabled() === true;
+  }
+
+  function codexPlusStatsigPersistentSliderActive() {
+    if (typeof codexPlusBackendSettings === "object" && codexPlusBackendSettings && codexPlusBackendSettings.enhancementsEnabled === false) {
+      return false;
+    }
+    return codexPlusStatsigPersistentSliderEnabled() === true;
   }
 
   function codexPlusStatsigOverrideClients() {
@@ -15348,7 +15380,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     let active;
     if (codexPlusStatsigOverridesEnabled()) {
       active = { ...codexPlusStatsigGateOverrides() };
-    } else if (codexPlusStatsigUltraSliderActive()) {
+    } else if (codexPlusStatsigUltraSliderActive() || codexPlusStatsigPersistentSliderEnabled()) {
       active = { [codexPlusStatsigUltraSliderGateId]: true };
     } else {
       active = {};
@@ -15640,7 +15672,8 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
         if (!readOk || !atoms || typeof atoms !== "object") return false;
         // 若异步读取期间用户已手动拨动过开关，以较新的用户操作为准。
         if (epoch !== codexPlusStatsigUltraSliderEpoch) return true;
-        codexPlusStatsigSetUltraSliderEnabled(atoms[codexPlusStatsigUltraSliderSettingKey] === true);
+        codexPlusStatsigSetUltraSliderEnabled(atoms[codexPlusStatsigUltraSliderSettingKey] === true, { notify: false });
+        codexPlusStatsigSetPersistentSliderEnabled(atoms[codexPlusStatsigPersistentSliderSettingKey] === true);
         return true;
       },
       () => false,
@@ -37617,7 +37650,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
         return [next];
       });
       if (!efforts.length) {
-        return ["low", "medium", "high", "xhigh", "max", "ultra"].map((reasoningEffort) => ({ reasoningEffort, description: `${reasoningEffort} effort` }));
+        return ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"].map((reasoningEffort) => ({ reasoningEffort, description: `${reasoningEffort} effort` }));
       }
       const hasMax = efforts.some((e) => e.reasoningEffort === "max");
       const hasUltra = efforts.some((e) => e.reasoningEffort === "ultra");
@@ -37630,7 +37663,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       }
       return efforts;
     }
-    return ["low", "medium", "high", "xhigh", "max", "ultra"].map((reasoningEffort) => ({ reasoningEffort, description: `${reasoningEffort} effort` }));
+    return ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"].map((reasoningEffort) => ({ reasoningEffort, description: `${reasoningEffort} effort` }));
   }
 
   function applyCodexPlusModelMetadata(descriptor, modelName) {
@@ -53372,6 +53405,8 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
     return (typeof codexManagedSessionConnection === "function" && !!codexManagedSessionConnection())
       || (typeof codexRemoteSessionActiveProfile === "function"
         && codexRemoteSessionActiveProfile()?.relayMode === "aggregate")
+      || (typeof codexRemoteSessionProviderOverrideEnabled === "function"
+        && codexRemoteSessionProviderOverrideEnabled())
       || (typeof codexGatewayRecoveryEnabled === "function" && codexGatewayRecoveryEnabled());
   }
 
@@ -53382,8 +53417,12 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
         && codexRemoteSessionActiveProfile()?.relayMode === "aggregate") {
       await loadBackendSettingsState(codexAppServerPreparationTimeoutMs);
     }
-    return typeof applyCodexManagedSessionConnection === "function"
+    let nextParams = typeof applyCodexManagedSessionConnection === "function"
       ? applyCodexManagedSessionConnection("thread/start", params, hostId) : params;
+    if (typeof applyCodexRemoteSessionProviderOverride === "function") {
+      nextParams = applyCodexRemoteSessionProviderOverride("thread/start", nextParams);
+    }
+    return nextParams;
   }
 
   function codexPlusRpcNoteSendRequestContext(frame, result) {
@@ -58007,6 +58046,15 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
     },
     {
       group: "模型与推理",
+      key: "show-persistent-in-model-picker-slider",
+      title: "模型滑块显示 Persistent 档位",
+      description: "在输入框模型推理滑块里露出 Persistent 档位选项。",
+      kind: "boolean",
+      defaultValue: false,
+      hint: "开启后与 Ultra 使用同一模型选择器闸门，并在可用推理强度列表中保留 Persistent；模型目录仍需声明支持该档位。",
+    },
+    {
+      group: "模型与推理",
       key: "enabled-reasoning-efforts",
       title: "可用推理强度档位",
       description: "控制模型选择器里开放的推理强度列表（26.1201 新增 ultra 与 persistent 两档）。",
@@ -58398,6 +58446,12 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
     if (persistentIndex >= 0) next.splice(persistentIndex, 0, "ultra");
     else next.push("ultra");
     return next;
+  }
+
+  /** 打开 Persistent 滑块开关时，把它补进用户已保存的可用档位列表。 */
+  function codexPlusFeatureLabEnsurePersistentInReasoningEfforts(current) {
+    if (!Array.isArray(current) || current.includes("persistent")) return null;
+    return [...current, "persistent"];
   }
 
   /** 从 plugin/list 与 plugin/installed 汇总 openai-bundled 市场里的插件状态。 */
@@ -59869,8 +59923,13 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
         });
         if (deleted) delete state.atoms[spec.key];
         else state.atoms[spec.key] = nextValue;
-        if (spec.key === "show-ultra-in-model-picker-slider") {
-          const ultraEnabled = deleted ? spec.defaultValue === true : nextValue === true;
+        if (spec.key === "show-ultra-in-model-picker-slider" || spec.key === "show-persistent-in-model-picker-slider") {
+          const ultraEnabled = spec.key === "show-ultra-in-model-picker-slider"
+            ? (deleted ? spec.defaultValue === true : nextValue === true)
+            : state.atoms["show-ultra-in-model-picker-slider"] === true;
+          const persistentEnabled = spec.key === "show-persistent-in-model-picker-slider"
+            ? (deleted ? spec.defaultValue === true : nextValue === true)
+            : state.atoms["show-persistent-in-model-picker-slider"] === true;
           if (ultraEnabled) {
             // 若用户此前存过不含 ultra 的推理档位列表，自动补入 ultra；未存过或关闭时不动它。
             const nextEfforts = codexPlusFeatureLabEnsureUltraInReasoningEfforts(state.atoms["enabled-reasoning-efforts"]);
@@ -59881,8 +59940,20 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
               } catch {}
             }
           }
+          if (persistentEnabled) {
+            const nextEfforts = codexPlusFeatureLabEnsurePersistentInReasoningEfforts(state.atoms["enabled-reasoning-efforts"]);
+            if (nextEfforts) {
+              try {
+                await codexPlusFeatureLabWritePersistedAtom("enabled-reasoning-efforts", nextEfforts);
+                state.atoms["enabled-reasoning-efforts"] = nextEfforts;
+              } catch {}
+            }
+          }
           if (typeof codexPlusStatsigSetUltraSliderEnabled === "function") {
             codexPlusStatsigSetUltraSliderEnabled(ultraEnabled);
+          }
+          if (typeof codexPlusStatsigSetPersistentSliderEnabled === "function") {
+            codexPlusStatsigSetPersistentSliderEnabled(persistentEnabled);
           }
         }
         setStatus(
@@ -60076,6 +60147,9 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
         state.atoms = atoms || {};
         if (codexPlusFeatureLabLastPersistedAtomsReadOk && typeof codexPlusStatsigSetUltraSliderEnabled === "function") {
           codexPlusStatsigSetUltraSliderEnabled(state.atoms["show-ultra-in-model-picker-slider"] === true);
+        }
+        if (codexPlusFeatureLabLastPersistedAtomsReadOk && typeof codexPlusStatsigSetPersistentSliderEnabled === "function") {
+          codexPlusStatsigSetPersistentSliderEnabled(state.atoms["show-persistent-in-model-picker-slider"] === true);
         }
         state.miniOpen = miniOpen;
         state.accountVisibility = accountVisibility;

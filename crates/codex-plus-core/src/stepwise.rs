@@ -672,7 +672,7 @@ async fn enhance_with_provider(
     if let Some(session) = &mut redaction {
         session.redact_json_value(&mut request);
     }
-    let outcome = Box::pin(pipeline::open(settings, &plan, pipeline::GatewayRequest {
+    let outcome = pipeline::open(settings, &plan, pipeline::GatewayRequest {
         responses_body: request.clone(),
         anthropic: None,
         user_agent: None,
@@ -683,7 +683,7 @@ async fn enhance_with_provider(
         upstream_path: "/responses",
         client: None,
         queue_timeout: Duration::ZERO,
-    })).await?;
+    }).await?;
     let pipeline::GatewayUpstream::Pipeline(response) = outcome.upstream else {
         anyhow::bail!("提示词增强模型暂不可用，请稍后重试");
     };

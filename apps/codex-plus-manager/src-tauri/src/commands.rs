@@ -1245,6 +1245,9 @@ pub struct CodexMultiInstance {
     pub codex_home: Option<String>,
     pub sqlite_home: Option<String>,
     pub user_data_dir: Option<String>,
+    /// 该实例是否启用纯 API 下的 Local 登录兼容层。
+    #[serde(default)]
+    pub chatgpt_compat_enabled: bool,
     /// worker 写入的启动结果，用于把「起不来」如实反映到界面。
     ///
     /// 旧版 manifest 没有这个字段，`serde(default)` 保证升级后仍能读出来。
@@ -1997,6 +2000,8 @@ fn launch_codex_multi_instance_locked(
     worker_settings.codex_app_path = app_dir.to_string_lossy().to_string();
     // 主窗口选择的是主网关里的账号，独立实例始终使用其自己的登录文件。
     worker_settings.native_auth_selection = None;
+    worker_settings.chatgpt_compat_enabled = options.chatgpt_compat_enabled;
+    worker_settings.chatgpt_compat_restore = false;
     worker_settings.active_relay_id = profile.id.clone();
     worker_settings.relay_profiles = vec![profile.clone()];
     worker_settings.aggregate_relay_profiles.clear();
@@ -2140,6 +2145,7 @@ fn launch_codex_multi_instance_locked(
         codex_home: Some(codex_home.to_string_lossy().to_string()),
         sqlite_home: Some(sqlite_home.to_string_lossy().to_string()),
         user_data_dir: Some(user_data_dir.to_string_lossy().to_string()),
+        chatgpt_compat_enabled: options.chatgpt_compat_enabled,
         launch_result: None,
     };
     if let Err(error) = save_multi_instance_manifest(&root, &instance) {
@@ -2240,6 +2246,7 @@ fn collect_codex_multi_instances() -> CommandResult<CodexMultiInstancesPayload> 
                 ),
                 sqlite_home: None,
                 user_data_dir: None,
+                chatgpt_compat_enabled: settings.chatgpt_compat_enabled,
                 launch_result: None,
             });
         }
@@ -4158,6 +4165,9 @@ pub struct CodexMultiInstanceOptions {
     /// 实测有效的是这两个 feature 开关，重启实例后生效（#3144）。
     #[serde(default)]
     pub disable_windows_sandbox: bool,
+    /// 每个多开实例独立保存，不能继承主实例的 Local 登录设置。
+    #[serde(default)]
+    pub chatgpt_compat_enabled: bool,
 }
 
 const WINDOWS_SANDBOX_FEATURES: [&str; 2] = ["experimental_windows_sandbox", "windows_sandbox_service"];
@@ -4332,10 +4342,12 @@ pub fn set_codex_multi_instance_windows_sandbox(
         Ok(root) => root,
         Err(error) => return failed(&format!("核对多开实例目录失败：{error}"), json!({ "instanceId": instance_id })),
     };
-    let options = CodexMultiInstanceOptions {
-        instance_id: instance_id.clone(),
-        disable_windows_sandbox: request.disabled,
+    let mut options = match load_multi_instance_options(&root, &instance_id) {
+        Ok(options) => options,
+        Err(error) => return failed(&format!("读取多开实例选项失败：{error}"), json!({ "instanceId": instance_id })),
     };
+    options.instance_id = instance_id.clone();
+    options.disable_windows_sandbox = request.disabled;
     let result = save_multi_instance_sandbox_options(&root, &options);
     if let Err(error) = result {
         return failed(&format!("保存多开实例的沙箱设置失败：{error}"), json!({ "instanceId": instance_id }));
@@ -4348,6 +4360,50 @@ pub fn set_codex_multi_instance_windows_sandbox(
         (true, false) => "已关闭这个实例的 Windows 沙箱，下次启动时生效。",
         (false, true) => "已恢复这个实例的 Windows 沙箱，重启该实例后生效。",
         (false, false) => "已恢复这个实例的 Windows 沙箱，下次启动时生效。",
+    };
+    ok(message, json!({ "options": options, "running": running }))
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexMultiInstanceLocalLoginRequest {
+    pub instance_id: String,
+    pub enabled: bool,
+}
+
+#[tauri::command]
+pub fn set_codex_multi_instance_local_login(
+    request: CodexMultiInstanceLocalLoginRequest,
+) -> CommandResult<Value> {
+    let instance_id = request.instance_id.trim().to_string();
+    if instance_id.is_empty() || instance_id == "main" {
+        return failed("只能给多开实例设置 Local 登录。", json!({ "instanceId": instance_id }));
+    }
+    let _operation = multi_instance_mutation_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let root = match multi_instance_root(&instance_id) {
+        Ok(root) => root,
+        Err(error) => return failed(&format!("核对多开实例目录失败：{error}"), json!({ "instanceId": instance_id })),
+    };
+    let mut options = match load_multi_instance_options(&root, &instance_id) {
+        Ok(options) => options,
+        Err(error) => return failed(&format!("读取多开实例选项失败：{error}"), json!({ "instanceId": instance_id })),
+    };
+    options.instance_id = instance_id.clone();
+    options.chatgpt_compat_enabled = request.enabled;
+    if let Err(error) = save_multi_instance_sandbox_options(&root, &options) {
+        return failed(&format!("保存多开实例 Local 登录设置失败：{error}"), json!({ "instanceId": instance_id }));
+    }
+    let running = load_multi_instance_manifest(&root)
+        .ok()
+        .is_some_and(|instance| multi_instance_is_running(&instance));
+    let message = if running {
+        "已保存这个实例的 Local 登录设置，重启该实例后生效。"
+    } else if request.enabled {
+        "已为这个实例开启 Local 登录，下次启动时生效。"
+    } else {
+        "已为这个实例关闭 Local 登录，下次启动时生效。"
     };
     ok(message, json!({ "options": options, "running": running }))
 }
@@ -6200,6 +6256,10 @@ pub fn load_settings(window: tauri::WebviewWindow) -> CommandResult<SettingsPayl
     if window.label() != crate::MAIN_WINDOW_LABEL {
         return failed("请从管理器主窗口操作。", fallback_settings_payload());
     }
+    load_settings_impl()
+}
+
+pub fn load_settings_impl() -> CommandResult<SettingsPayload> {
     let Ok(_guard) = relay_switch_mutex().lock() else {
         return failed(
             "供应商切换锁已损坏，请重启管理器后再试。",
@@ -6299,6 +6359,13 @@ pub fn save_imported_settings(
     if window.label() != crate::MAIN_WINDOW_LABEL {
         return failed("请从管理器主窗口操作。", fallback_settings_payload());
     }
+    save_imported_settings_impl(settings, expected_revision)
+}
+
+fn save_imported_settings_impl(
+    settings: BackendSettings,
+    expected_revision: String,
+) -> CommandResult<SettingsPayload> {
     save_settings_inner(settings, Some(expected_revision), true)
 }
 
@@ -15969,11 +16036,11 @@ cwd = \"/tmp\"
             "enhancementsEnabled": false, "codexAppAutoTakeover": false}}).to_string()).unwrap();
         let preview = || preview_import_settings_inner(input.to_string_lossy().into_owned()).payload;
         let initial = preview();
-        let saved = save_imported_settings(initial.settings, initial.revision);
+        let saved = save_imported_settings_impl(initial.settings, initial.revision);
         let loaded = store.load().unwrap();
         let stale = preview();
         store.update(json!({"sessionSourceRules": []})).unwrap();
-        let conflict = save_imported_settings(stale.settings, stale.revision);
+        let conflict = save_imported_settings_impl(stale.settings, stale.revision);
         let latest = store.load().unwrap();
         codex_plus_core::paths::set_settings_path_for_tests(previous);
         assert_eq!(saved.status, "ok", "{}", saved.message);
@@ -19646,6 +19713,7 @@ model_reasoning_effort = "high"
             codex_home: Some("/tmp/codex-home".to_string()),
             sqlite_home: Some("/tmp/sqlite-home".to_string()),
             user_data_dir: Some("/tmp/user-data".to_string()),
+            chatgpt_compat_enabled: false,
             launch_result: None,
         };
         save_multi_instance_manifest(temp.path(), &instance).unwrap();
@@ -19704,6 +19772,7 @@ model_reasoning_effort = "high"
             codex_home: None,
             sqlite_home: None,
             user_data_dir: Some(data.to_string_lossy().into_owned()),
+            chatgpt_compat_enabled: false,
             launch_result: None,
         };
         save_multi_instance_manifest(temp.path(), &instance).unwrap();
@@ -19818,6 +19887,7 @@ model_reasoning_effort = "high"
             codex_home: None,
             sqlite_home: None,
             user_data_dir: Some(data.to_string_lossy().into_owned()),
+            chatgpt_compat_enabled: false,
             launch_result: Some(result.clone()),
         };
         save_multi_instance_manifest(root, &instance).unwrap();
@@ -19985,6 +20055,7 @@ model_reasoning_effort = "high"
         let options = CodexMultiInstanceOptions {
             instance_id: ready.instance_id.clone(),
             disable_windows_sandbox: true,
+            chatgpt_compat_enabled: false,
         };
         let manifest = multi_instance_manifest_path(root);
         for bytes in [Some(b"{".as_slice()), Some(b"{}"), None] {
@@ -21574,6 +21645,7 @@ model_reasoning_effort = "high"
         let mut options = CodexMultiInstanceOptions {
             instance_id: "demo".into(),
             disable_windows_sandbox: false,
+            chatgpt_compat_enabled: false,
         };
         save_multi_instance_sandbox_options(root, &options).unwrap();
         let original_options = std::fs::read(multi_instance_options_path(root)).unwrap();
@@ -21607,6 +21679,34 @@ model_reasoning_effort = "high"
     }
 
     #[test]
+    fn multi_instance_options_keep_local_login_when_sandbox_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let options = CodexMultiInstanceOptions {
+            instance_id: "demo".into(),
+            disable_windows_sandbox: false,
+            chatgpt_compat_enabled: true,
+        };
+        save_multi_instance_sandbox_options(root, &options).unwrap();
+
+        let mut changed = load_multi_instance_options(root, "demo").unwrap();
+        changed.disable_windows_sandbox = true;
+        save_multi_instance_sandbox_options(root, &changed).unwrap();
+        let reloaded = load_multi_instance_options(root, "demo").unwrap();
+        assert!(reloaded.disable_windows_sandbox);
+        assert!(reloaded.chatgpt_compat_enabled);
+
+        // 旧版 options.json 没有新字段时仍按关闭处理。
+        std::fs::write(
+            multi_instance_options_path(root),
+            br#"{"instanceId":"demo","disableWindowsSandbox":false}"#,
+        )
+        .unwrap();
+        let legacy = load_multi_instance_options(root, "demo").unwrap();
+        assert!(!legacy.chatgpt_compat_enabled);
+    }
+
+    #[test]
     fn multi_instance_sandbox_resolves_colliding_legacy_ids_by_full_owner() {
         let base = tempfile::tempdir().unwrap();
         let prefix = format!("ccs-{}", "x".repeat(60));
@@ -21624,6 +21724,7 @@ model_reasoning_effort = "high"
         let other_options = CodexMultiInstanceOptions {
             instance_id: other.clone(),
             disable_windows_sandbox: true,
+            chatgpt_compat_enabled: false,
         };
         assert_eq!(multi_instance_root_in(base.path(), &owner).unwrap(), legacy);
         let isolated = multi_instance_root_in(base.path(), &other).unwrap();
@@ -21634,6 +21735,7 @@ model_reasoning_effort = "high"
         save_multi_instance_sandbox_options(&exact_prefix, &CodexMultiInstanceOptions {
             instance_id: prefix.clone(),
             disable_windows_sandbox: true,
+            chatgpt_compat_enabled: false,
         }).unwrap();
         assert!(save_multi_instance_sandbox_options(&legacy, &other_options).is_err());
         save_multi_instance_sandbox_options(&isolated, &other_options).unwrap();

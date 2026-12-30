@@ -4001,10 +4001,12 @@ fn write_codex_live_atomic_with_writer_and_settings(
             let config_text = prepare_live_app_settings(home, config_text, &mut released_gate)?;
             let config_text = preserve_live_marketplace_configs(home, &config_text)?;
             let mut doc = parse_toml_document(&config_text)?;
+            repair_flattened_hook_array_tables(&mut doc);
             let live = read_optional_text(&config_path)?;
             let had_managed = parse_toml_document(&live)
                 .is_ok_and(|live| live.get("model_providers").and_then(|providers| providers.get(MANAGED_SESSION_PROVIDER)).is_some());
             sync_managed_session_provider(&mut doc, had_managed);
+            repair_flattened_hook_array_tables(&mut doc);
             let rendered = ensure_trailing_newline(doc.to_string());
             let projected = match default_settings {
                 Some(settings) => crate::native_auth::project_native_auth_config_for_settings(
@@ -4730,6 +4732,40 @@ fn normalize_config_text_for_write(config_text: &str) -> String {
     config_text.trim_start_matches('\u{feff}').to_string()
 }
 
+/// 修复旧写入链路把 `[[hooks.Event]]` 压成 `[hooks.Event]` 的形状。
+///
+/// TOML 允许直接声明 `[[hooks.Event.hooks]]`，这会把缺失的父级隐式建成普通表。
+/// Codex 的 hooks schema 要求事件本身是数组表，所以落盘前把这种可识别的残形
+/// 包回一个数组表。`hooks.state` 是普通表，保持原样。
+pub(crate) fn repair_flattened_hook_array_tables(doc: &mut DocumentMut) {
+    let Some(hooks) = doc.get_mut("hooks").and_then(Item::as_table_like_mut) else {
+        return;
+    };
+    let keys: Vec<String> = hooks
+        .iter()
+        .filter_map(|(key, item)| {
+            (key != "state"
+                && matches!(item, Item::Table(_))
+                && item
+                    .get("hooks")
+                    .is_some_and(|nested| nested.as_array_of_tables().is_some() || nested.as_array().is_some()))
+                .then_some(key.to_string())
+        })
+        .collect();
+    for key in keys {
+        let Some(item) = hooks.get_mut(&key) else {
+            continue;
+        };
+        let old = std::mem::replace(item, Item::None);
+        let Item::Table(table) = old else {
+            continue;
+        };
+        let mut groups = toml_edit::ArrayOfTables::new();
+        groups.push(table);
+        *item = Item::ArrayOfTables(groups);
+    }
+}
+
 /// 用 live 的键补齐 target 里缺的键，不覆盖 target 已有的值。
 fn fill_missing_toml_item(target: &mut Item, source: &Item) {
     if let Some(source_table) = source.as_table_like() {
@@ -5086,6 +5122,7 @@ fn prepare_live_app_settings(
 ) -> anyhow::Result<String> {
     let normalized = normalize_config_text_for_write(config_text);
     let mut target_doc = parse_toml_document(&normalized)?;
+    repair_flattened_hook_array_tables(&mut target_doc);
     remove_unsupported_approval_policies(&mut target_doc);
     let live_text = read_optional_text(&home.join("config.toml"))?;
     if live_text.trim().is_empty() {
@@ -5169,6 +5206,7 @@ fn prepare_live_app_settings(
     preserve_live_hook_definitions(&mut target_doc, &live_doc);
     remove_unsupported_approval_policies(&mut target_doc);
     preserve_live_hook_state(&mut target_doc, &live_doc);
+    repair_flattened_hook_array_tables(&mut target_doc);
     let context_usage_configured = target_doc
         .get("desktop")
         .and_then(Item::as_table)
@@ -10563,6 +10601,36 @@ command = \"pwsh -File end.ps1\"
         for header in ["[[hooks.UserPromptSubmit]]", "[[hooks.Stop]]", "[[hooks.SessionEnd]]"] {
             assert!(normalized.contains(header), "missing outer array-table header {header}");
         }
+    }
+
+    #[test]
+    fn repair_flattened_hook_array_tables_round_trips_with_state_and_multiple_events() {
+        let contents = r#"[hooks]
+[hooks.state.'session:0']
+trusted_hash = "sha256:fixture"
+
+[[hooks.Stop.hooks]]
+type = "command"
+command = "stop"
+
+[[hooks.PostModelRequest.hooks]]
+type = "command"
+command = "post"
+
+[[hooks.PostModelRequest.hooks]]
+type = "command"
+command = "post-2"
+"#;
+        let mut doc = contents.parse::<DocumentMut>().unwrap();
+        repair_flattened_hook_array_tables(&mut doc);
+        let rendered = doc.to_string();
+        let round_trip = rendered.parse::<DocumentMut>().expect("repaired TOML must parse");
+        assert_eq!(round_trip["hooks"]["state"]["session:0"]["trusted_hash"].as_str(), Some("sha256:fixture"));
+        assert_eq!(round_trip["hooks"]["Stop"].as_array_of_tables().unwrap().len(), 1);
+        assert_eq!(round_trip["hooks"]["PostModelRequest"].as_array_of_tables().unwrap().len(), 1);
+        assert_eq!(round_trip["hooks"]["PostModelRequest"][0]["hooks"].as_array_of_tables().unwrap().len(), 2);
+        assert!(rendered.contains("[[hooks.Stop]]"));
+        assert!(rendered.contains("[[hooks.PostModelRequest]]"));
     }
 
     #[test]

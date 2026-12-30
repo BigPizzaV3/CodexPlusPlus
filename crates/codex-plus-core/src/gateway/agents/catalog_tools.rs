@@ -3,9 +3,8 @@
 //! 写法参考 [`super::catalog_core`]。文件末尾是几种格式共用的小工具：YAML 二级键的保注释改写、
 //! TOML 表的逐级建立、JSON 值转 TOML 值、dsh 补丁列表的条目读取。
 //!
-//! 没有接入的：Antigravity CLI（agy）。它的 Gemini 端点和 Key 只从启动时的环境变量
-//! （`GOOGLE_GEMINI_BASE_URL` / `GEMINI_API_KEY`）读，没有 `.env` 也没有配置项，
-//! 只改文件接不进来。
+//! Antigravity Desktop 和 CLI（agy）共用 `~/.gemini/config/config.json` 的 gateway 配置，
+//! 与 Gemini CLI 的 `.env` 接入分开维护。
 
 use std::path::{Path, PathBuf};
 
@@ -22,6 +21,7 @@ use crate::gateway::agents::{
 
 pub static SPECS: &[AgentSpec] = &[
     GEMINI_CLI,
+    ANTIGRAVITY,
     GOOSE,
     DSH,
     REASONIX,
@@ -95,6 +95,68 @@ pub const GEMINI_CLI: AgentSpec = AgentSpec {
     config_path: gemini_path,
     write: write_gemini,
     hint: "Gemini CLI 启动时读配置，接入后重开 gemini；临时换模型用 gemini -m <模型>",
+};
+
+// ---------------------------------------------------------------- Antigravity
+
+fn antigravity_path(env: &AgentEnv) -> PathBuf {
+    env.home.join(".gemini").join("config").join("config.json")
+}
+
+/// Antigravity Desktop 与 `agy` 共用的用户级网关配置。
+/// 只更新 Codex++ 管理的 `gateway` / `models` 顶层键，保留其它设置和用户的 MCP 配置。
+fn write_antigravity(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Result<()> {
+    let path = antigravity_path(env);
+    let root = set.json(&path)?;
+    root.insert(
+        "gateway".to_string(),
+        json!({
+            "enabled": true,
+            "url": wiring.root,
+            "apiKey": wiring.token,
+            "wireProtocol": "genai"
+        }),
+    );
+    let models = wiring
+        .models
+        .iter()
+        .map(|model| {
+            let mut entry = json!({
+                "modelId": model.id,
+                "displayName": model.display_name,
+            });
+            if let Some(window) = model.context_window {
+                entry["maxTokens"] = json!(window);
+            }
+            if let Some(max_output_tokens) = model.max_output_tokens {
+                entry["maxOutputTokens"] = json!(max_output_tokens);
+            }
+            if model.supports_reasoning {
+                entry["supportsThinking"] = json!(true);
+            }
+            entry
+        })
+        .collect::<Vec<_>>();
+    root.insert(
+        "models".to_string(),
+        json!({
+            "defaultModelId": wiring.default_model,
+            "list": models
+        }),
+    );
+    Ok(())
+}
+
+pub const ANTIGRAVITY: AgentSpec = AgentSpec {
+    id: "antigravity",
+    preferences: Preferences::ReadOnly,
+    name: "Antigravity",
+    binary: "agy",
+    wire: AgentWire::Gemini,
+    detect: |env| env.has_binary("agy") || antigravity_path(env).is_file(),
+    config_path: antigravity_path,
+    write: write_antigravity,
+    hint: "Antigravity 和 agy 共用 ~/.gemini/config/config.json，接入后重启桌面端或运行 agy server restart",
 };
 
 // ---------------------------------------------------------------- Goose
@@ -1857,6 +1919,115 @@ fn buddy_model_is_ours(entry: &Value) -> bool {
     entry.get("vendor").and_then(Value::as_str) == Some(PROVIDER_ID)
 }
 
+fn merge_buddy_model_entry(entry: &mut Value, generated: &Value, replace_vendor: bool) {
+    let (Some(current), Some(generated)) = (entry.as_object_mut(), generated.as_object()) else {
+        return;
+    };
+    for key in ["apiKey", "url"] {
+        if let Some(value) = generated.get(key) {
+            current.insert(key.to_string(), value.clone());
+        }
+    }
+    if replace_vendor && let Some(value) = generated.get("vendor") {
+        current.insert("vendor".to_string(), value.clone());
+    }
+    for (key, value) in generated {
+        if key == "vendor" && !replace_vendor {
+            continue;
+        }
+        current.entry(key.clone()).or_insert_with(|| value.clone());
+    }
+}
+
+/// 合并网关托管模型时只更新连接信息与缺失字段。
+/// 用户改过的名称、顺序和模型级参数属于客户端配置，刷新供应商时应继续保留。
+fn merge_buddy_models(existing: Vec<Value>, ours: Vec<Value>) -> Vec<Value> {
+    let mut managed = std::collections::HashMap::new();
+    let mut managed_order = Vec::new();
+    for entry in ours {
+        let Some(id) = entry.get("id").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        if managed.insert(id.clone(), entry).is_none() {
+            managed_order.push(id);
+        }
+    }
+    // 同 ID 的客户端模型优先于网关模型。先收集这些 ID，才能处理「接入后用户
+    // 又添加了同 ID 模型」的情况，不让前面已经写入的网关条目与用户条目并存。
+    let user_ids = existing
+        .iter()
+        .filter(|entry| !buddy_model_is_ours(entry))
+        .filter_map(|entry| entry.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect::<std::collections::HashSet<_>>();
+    let already_managed_ids = existing
+        .iter()
+        .filter(|entry| buddy_model_is_ours(entry))
+        .filter_map(|entry| entry.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect::<std::collections::HashSet<_>>();
+    let mut seen = std::collections::HashSet::new();
+    let mut merged = Vec::with_capacity(existing.len() + managed_order.len());
+    for entry in existing {
+        let Some(id) = entry.get("id").and_then(Value::as_str).map(str::to_string) else {
+            merged.push(entry);
+            continue;
+        };
+        if user_ids.contains(id.as_str()) {
+            if buddy_model_is_ours(&entry) || !seen.insert(id.clone()) {
+                continue;
+            }
+            let user_added_after_gateway = already_managed_ids.contains(&id);
+            if let Some(generated) = managed.remove(&id)
+                && !user_added_after_gateway
+            {
+                let mut entry = entry;
+                merge_buddy_model_entry(&mut entry, &generated, false);
+                merged.push(entry);
+            } else {
+                merged.push(entry);
+            }
+            continue;
+        }
+        if !seen.insert(id.clone()) {
+            // 客户端配置不应出现重复 ID。保留首次出现的完整条目，避免刷新
+            // 供应商时继续扩大重复项。
+            continue;
+        }
+        let Some(generated) = managed.remove(&id) else {
+            if !buddy_model_is_ours(&entry) {
+                merged.push(entry);
+            }
+            continue;
+        };
+        // 客户端已有同 ID 的其它供应商模型时，保留客户端条目并让它占用这个 ID。
+        // 不能把 vendor 改成 codexplus，否则断开时会把用户模型误判为网关模型并删除。
+        if !buddy_model_is_ours(&entry) {
+            merged.push(entry);
+            continue;
+        }
+        let mut entry = entry;
+        merge_buddy_model_entry(&mut entry, &generated, true);
+        // 模型组的 ID 稳定，名称来自网关当前的组名。组改名后需要同步刷新，
+        // 否则客户端会继续显示上一次接入时的名称。
+        if id
+            .get(..crate::gateway::store::GROUP_MODEL_PREFIX.len())
+            .is_some_and(|prefix| {
+                prefix.eq_ignore_ascii_case(crate::gateway::store::GROUP_MODEL_PREFIX)
+            })
+            && let (Some(current), Some(generated)) = (entry.as_object_mut(), generated.as_object())
+            && let Some(value) = generated.get("name")
+        {
+            current.insert("name".to_string(), value.clone());
+        }
+        merged.push(entry);
+    }
+    for id in managed_order {
+        if let Some(entry) = managed.remove(&id) {
+            merged.push(entry);
+        }
+    }
+    merged
+}
+
 /// 裸数组的旧 Raw 存档与对象的 JSON 存档都只还原我们拥有的模型。
 pub(super) fn restore_buddy_models(
     saved: &crate::gateway::restore::FileStash,
@@ -1981,8 +2152,7 @@ fn write_buddy_models(path: &Path, wiring: &Wiring, set: &mut FileSet) -> anyhow
     if let Some(text) = &current
         && let Ok(Value::Array(mut list)) = parse_jsonc(text)
     {
-        list.retain(|entry| !buddy_model_is_ours(entry));
-        list.extend(ours);
+        list = merge_buddy_models(list, ours);
         let mut text = serde_json::to_string_pretty(&Value::Array(list))?;
         text.push('\n');
         *set.raw(path)? = Some(text);
@@ -1990,8 +2160,8 @@ fn write_buddy_models(path: &Path, wiring: &Wiring, set: &mut FileSet) -> anyhow
     }
     let root = set.json(path)?;
     let models = array_entry(root, "models");
-    models.retain(|entry| !buddy_model_is_ours(entry));
-    models.extend(ours);
+    let existing = std::mem::take(models);
+    *models = merge_buddy_models(existing, ours);
     // 有「显示哪些模型」的白名单时，把 Codex++ 的加进去
     if let Some(available) = root
         .get_mut("availableModels")
@@ -3853,6 +4023,60 @@ mod tests {
             files[".gemini/.env"],
             "# 我的\nOTHER=1\nGOOGLE_GEMINI_BASE_URL=http://127.0.0.1:57321/gw/gemini-cli\nGEMINI_API_KEY=cpx-gw-test\n"
         );
+    }
+
+    #[test]
+    fn antigravity_writes_gateway_and_models_without_dropping_other_settings() {
+        let home = Home::new();
+        home.put(
+            ".gemini/config/config.json",
+            "{\"userSettings\":{\"theme\":\"dark\"},\"mcpServers\":{\"local\":{}}}",
+        );
+        let files = home.connect(&ANTIGRAVITY);
+        let config: Value = serde_json::from_str(&files[".gemini/config/config.json"]).unwrap();
+        assert_eq!(config["userSettings"]["theme"], "dark");
+        assert_eq!(config["gateway"]["enabled"], true);
+        assert_eq!(config["gateway"]["url"], "http://127.0.0.1:57321/gw/antigravity");
+        assert_eq!(config["gateway"]["apiKey"], "cpx-gw-test");
+        assert_eq!(config["gateway"]["wireProtocol"], "genai");
+        assert_eq!(config["models"]["defaultModelId"], "ds/deepseek-chat");
+        assert_eq!(config["models"]["list"][0]["modelId"], "ds/deepseek-chat");
+        assert_eq!(config["models"]["list"][1]["modelId"], "group/daily");
+    }
+
+    #[test]
+    fn buddy_model_merge_preserves_user_fields_and_order() {
+        let existing = vec![
+            json!({
+                "id": "b",
+                "name": "用户排序 02",
+                "vendor": "old",
+                "apiKey": "old-key",
+                "url": "http://old",
+                "maxOutputTokens": 123,
+                "custom": true
+            }),
+            json!({"id": "b", "name": "重复项"}),
+            json!({"id": "user-only", "name": "保留"}),
+            json!({"id": "a", "name": "用户排序 01", "supportsImages": true}),
+        ];
+        let generated = vec![
+            json!({"id": "a", "name": "默认 A", "vendor": "codexplus", "apiKey": "new-key", "url": "http://new/a", "maxOutputTokens": 456}),
+            json!({"id": "b", "name": "默认 B", "vendor": "codexplus", "apiKey": "new-key", "url": "http://new/b", "maxOutputTokens": 789}),
+            json!({"id": "new", "name": "新增", "vendor": "codexplus", "url": "http://new/new"}),
+        ];
+        let merged = merge_buddy_models(existing, generated);
+        assert_eq!(
+            merged.iter().filter_map(|entry| entry["id"].as_str()).collect::<Vec<_>>(),
+            ["b", "user-only", "a", "new"]
+        );
+        assert_eq!(merged[0]["name"], "用户排序 02");
+        assert_eq!(merged[0]["apiKey"], "new-key");
+        assert_eq!(merged[0]["url"], "http://new/b");
+        assert_eq!(merged[0]["maxOutputTokens"], 123);
+        assert_eq!(merged[0]["custom"], true);
+        assert_eq!(merged[2]["name"], "用户排序 01");
+        assert_eq!(merged[2]["supportsImages"], true);
     }
 
     #[test]

@@ -782,7 +782,18 @@ fn vscode_write_models(path: &Path, group: Value, set: &mut FileSet) -> anyhow::
     });
     if let Value::Object(group) = group {
         for (key, value) in group {
-            kept.insert(key, value);
+            if key == "models"
+                && let Some(generated) = value.as_array()
+            {
+                let existing = kept
+                    .get("models")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                kept.insert(key, Value::Array(merge_vscode_models(existing, generated.clone())));
+            } else {
+                kept.insert(key, value);
+            }
         }
     }
     list.push(Value::Object(kept));
@@ -1220,6 +1231,72 @@ fn openpencil_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyho
             "id", "preset", "kind", "api_key", "model", "models", "base_url",
         ],
     )
+}
+
+fn merge_vscode_models(existing: Vec<Value>, generated: Vec<Value>) -> Vec<Value> {
+    let mut generated_by_id = std::collections::HashMap::new();
+    let mut generated_order = Vec::new();
+    for entry in generated {
+        let Some(id) = entry.get("id").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        if generated_by_id.insert(id.clone(), entry).is_none() {
+            generated_order.push(id);
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut merged = Vec::with_capacity(existing.len() + generated_order.len());
+    for entry in existing {
+        let Some(id) = entry.get("id").and_then(Value::as_str).map(str::to_string) else {
+            merged.push(entry);
+            continue;
+        };
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let Some(new_entry) = generated_by_id.remove(&id) else {
+            merged.push(entry);
+            continue;
+        };
+        let mut entry = entry;
+        if let (Some(current), Some(new_entry)) = (entry.as_object_mut(), new_entry.as_object()) {
+            if id
+                .get(..crate::gateway::store::GROUP_MODEL_PREFIX.len())
+                .is_some_and(|prefix| {
+                    prefix.eq_ignore_ascii_case(crate::gateway::store::GROUP_MODEL_PREFIX)
+                })
+                && let Some(value) = new_entry.get("name")
+            {
+                current.insert("name".to_string(), value.clone());
+            }
+            if let Some(value) = new_entry.get("url") {
+                current.insert("url".to_string(), value.clone());
+            }
+            if let Some(headers) = new_entry.get("requestHeaders").and_then(Value::as_object) {
+                let current_headers = current
+                    .entry("requestHeaders".to_string())
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                if let Some(current_headers) = current_headers.as_object_mut() {
+                    for (key, value) in headers {
+                        current_headers.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+            for (key, value) in new_entry {
+                if key == "url" || key == "requestHeaders" {
+                    continue;
+                }
+                current.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+        merged.push(entry);
+    }
+    for id in generated_order {
+        if let Some(entry) = generated_by_id.remove(&id) {
+            merged.push(entry);
+        }
+    }
+    merged
 }
 
 pub const OPENPENCIL: AgentSpec = AgentSpec {
@@ -2096,6 +2173,30 @@ mod tests {
                 .keys()
                 .any(|path| path.starts_with(user.join("profiles/gone")))
         );
+    }
+
+    #[test]
+    fn vscode_model_merge_preserves_user_fields_and_generated_order() {
+        let existing = vec![
+            json!({"id": "b", "name": "用户 B", "url": "http://old", "requestHeaders": {"x-user": "keep"}, "vision": true}),
+            json!({"id": "b", "name": "重复 B"}),
+            json!({"id": "user-only", "name": "保留"}),
+        ];
+        let generated = vec![
+            json!({"id": "a", "name": "默认 A", "url": "http://new/a", "requestHeaders": {"Authorization": "Bearer a"}}),
+            json!({"id": "b", "name": "默认 B", "url": "http://new/b", "requestHeaders": {"Authorization": "Bearer b"}}),
+            json!({"id": "new", "name": "新增", "url": "http://new/new"}),
+        ];
+        let merged = merge_vscode_models(existing, generated);
+        assert_eq!(
+            merged.iter().filter_map(|entry| entry["id"].as_str()).collect::<Vec<_>>(),
+            ["b", "user-only", "a", "new"]
+        );
+        assert_eq!(merged[0]["name"], "用户 B");
+        assert_eq!(merged[0]["url"], "http://new/b");
+        assert_eq!(merged[0]["requestHeaders"]["Authorization"], "Bearer b");
+        assert_eq!(merged[0]["requestHeaders"]["x-user"], "keep");
+        assert_eq!(merged[0]["vision"], true);
     }
 
     #[test]
