@@ -266,6 +266,48 @@ experimental_bearer_token = "ark-key"
 }
 
 #[tokio::test]
+async fn model_catalog_respects_trailing_hash_skip_version_prefix() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = spawn_models_server(json!({
+        "data": [
+            {"id": "gpt-5.4"}
+        ]
+    }));
+    let hash_base = format!("{}#", server.base_url);
+    write_config(
+        temp.path(),
+        &format!(
+            r#"
+model = "gpt-5.4"
+model_provider = "custom"
+
+[model_providers.custom]
+name = "Custom"
+base_url = "{hash_base}"
+experimental_bearer_token = "hash-key"
+"#
+        ),
+    );
+
+    let result = read_codex_model_catalog_from_home(
+        temp.path(),
+        &HashMap::new(),
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+    )
+    .await;
+
+    assert_eq!(result["status"], "ok");
+    assert_eq!(result["models"], json!(["gpt-5.4"]));
+    assert_eq!(
+        result["sources"][0]["endpoint"],
+        format!("{}/models", server.base_url)
+    );
+    let requests = server.finish();
+    assert_eq!(requests[0].path, "/models");
+    assert_eq!(requests[0].authorization, "Bearer hash-key");
+}
+
+#[tokio::test]
 async fn model_catalog_reports_effective_service_tier_from_config() {
     let temp = tempfile::tempdir().unwrap();
     let server = spawn_models_server(json!({

@@ -1212,7 +1212,12 @@ async fn fetch_models_payload_from_source(
     timeout: std::time::Duration,
 ) -> (Vec<String>, Value, Option<Value>) {
     let mut endpoint = if source.gemini {
-        crate::gemini_bridge::gemini_models_url(&safe_url_for_status(&source.base_url))
+        let routing_base = safe_base_url_for_routing(&source.base_url);
+        if routing_base.is_empty() {
+            String::new()
+        } else {
+            crate::gemini_bridge::gemini_models_url(&routing_base)
+        }
     } else {
         models_endpoint(&source.base_url)
     };
@@ -1685,12 +1690,28 @@ fn preferred_responses_api_status(sources: &[Value]) -> Value {
     responses_api_status("unknown", "", "")
 }
 
-fn models_endpoint(base_url: &str) -> String {
-    let cleaned = safe_url_for_status(base_url).trim_end_matches('/').to_string();
+fn safe_base_url_for_routing(base_url: &str) -> String {
+    let trimmed = base_url.trim();
+    let preserve_exact_marker = trimmed
+        .strip_suffix('#')
+        .is_some_and(|before| !before.contains('#') && !before.contains('?'));
+    let cleaned = safe_url_for_status(trimmed).trim_end_matches('/').to_string();
     if cleaned.is_empty() {
         return String::new();
     }
-    // 与实际代理共用规则，保留 /v1beta/openai 等已有路径；清理后的 URL 不含凭据。
+    if preserve_exact_marker {
+        format!("{cleaned}#")
+    } else {
+        cleaned
+    }
+}
+
+fn models_endpoint(base_url: &str) -> String {
+    let cleaned = safe_base_url_for_routing(base_url);
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    // 与实际代理共用规则，保留 /v1beta/openai 等已有路径以及末尾 `#` 路由标记；清理后的 URL 不含凭据。
     crate::protocol_proxy::models_url(&cleaned)
 }
 
@@ -2202,9 +2223,19 @@ mod model_fetch_tests {
         for (base, expected) in [
             ("https://example.test/v1beta/openai/", "https://example.test/v1beta/openai/models"),
             ("https://example.test", "https://example.test/v1/models"),
+            ("https://example.test#", "https://example.test/models"),
+            ("https://example.test/#", "https://example.test/models"),
+            ("https://user:secret@example.test#", "https://example.test/models"),
+            ("https://example.test#fragment", "https://example.test/v1/models"),
             ("https://example.test/api/coding/v3", "https://example.test/api/coding/v3/models"),
             ("https://user:secret@example.test/v1/models?token=secret", "https://example.test/v1/models"),
         ] { assert_eq!(models_endpoint(base), expected); }
+        assert_eq!(
+            crate::gemini_bridge::gemini_models_url(&safe_base_url_for_routing(
+                "https://user:secret@gemini.example/custom-models#"
+            )),
+            "https://gemini.example/custom-models?pageSize=1000"
+        );
     }
 
     #[test]
