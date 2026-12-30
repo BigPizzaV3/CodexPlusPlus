@@ -91,7 +91,7 @@ export function lookupModelMapEntry<T>(
   const raw = modelName.trim();
   if (!raw) return undefined;
   const { canonicalSlug, key: lower } = parseModelRowName(raw);
-  const direct = map[canonicalSlug] ?? map[raw];
+  const direct = map[raw] ?? map[canonicalSlug];
   if (direct !== undefined) return direct;
   for (const key of Object.keys(map).sort()) {
     if (modelMetadataKey(key) === lower) return map[key];

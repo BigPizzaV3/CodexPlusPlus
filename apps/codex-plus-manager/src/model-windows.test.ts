@@ -355,6 +355,14 @@ describe("model-windows 模型 key 归一化（issue #2345）", () => {
     assert.strictEqual(saved.modelAutoCompact, '{"deepseek-v4-pro":"80%"}');
   });
 
+  it("原始带后缀 key 与去后缀 key 并存时优先原始精确 key", () => {
+    const [row] = modelWindowRowsFromProfile(
+      "deepseek-v4-pro[1M]",
+      '{"deepseek-v4-pro[1M]":"exact","deepseek-v4-pro":"fallback"}',
+    );
+    assert.strictEqual(row.window, "exact");
+  });
+
   it("多个兼容 key 并存时与后端一样按键排序取第一个", () => {
     const [row] = modelWindowRowsFromProfile("glm-5.3", '{"Glm-5.3":"200K","GLM-5.3":"1M"}');
     assert.strictEqual(row.window, "1M");
