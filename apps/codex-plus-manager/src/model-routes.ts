@@ -216,7 +216,7 @@ export function settingsRequireLocalHelper(settings: RelayModelRouteSettings): b
     || (active.relayMode === "pureApi" && active.noAuth === true)
     || (active.relayMode === "official" && active.officialMixApiKey)
     // 与后端 rewrites_auto_review_model 一致：自动审批模型要经本地代理改写。
-    || (active.relayMode !== "official" && Boolean(active.autoReviewModel?.trim()))
+    || ((active.relayMode !== "official" || active.officialMixApiKey) && Boolean(active.autoReviewModel?.trim()))
     || requiresLocalForwarding(active)
     || normalizeRelayModelRoutes(active.modelRoutes).some(
       (route) => Boolean(route.model.trim() && route.targetRelayId.trim()),

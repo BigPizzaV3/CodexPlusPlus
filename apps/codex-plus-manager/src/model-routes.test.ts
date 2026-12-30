@@ -161,6 +161,13 @@ test("Anthropic、Gemini 协议和自动审批模型同样需要本地代理", (
   }
   assert.equal(settingsRequireLocalHelper(settings([profile("source", { autoReviewModel: "  " })])), false);
   assert.equal(settingsRequireLocalHelper(settings([profile("source", { relayMode: "official", autoReviewModel: "gpt-6.1" })])), false);
+  const officialMix = settings([profile("source", {
+    relayMode: "official",
+    officialMixApiKey: true,
+    autoReviewModel: "gpt-6.1",
+  })]);
+  assert.equal(settingsRequireLocalHelper(officialMix), true);
+  assert.equal(modelRouteSaveRequiresRestart(before, officialMix, source.baseUrl), true);
 });
 
 test("an interrupted first-route restart remains retryable until live config uses the proxy", () => {
