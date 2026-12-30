@@ -409,7 +409,7 @@ fn remove_at(item: &mut Item, index: usize) {
     }
 }
 
-fn is_dispatch_hook(hook: &Item, event: &str, expected: &str) -> bool {
+fn is_dispatch_hook(hook: &Item, event: &str, expected: Option<&str>) -> bool {
     let Some(command) = hook.get("command").and_then(Item::as_str) else {
         return false;
     };
@@ -417,12 +417,43 @@ fn is_dispatch_hook(hook: &Item, event: &str, expected: &str) -> bool {
         return false;
     }
     // 程序搬家后也要能识别旧分发条目。单纯在用户命令里提到参数不能算归属。
-    command == expected
+    Some(command) == expected
         || (hook.get("statusMessage").and_then(Item::as_str) == Some(STATUS_MESSAGE)
             && hook.get("timeout").and_then(Item::as_integer) == Some(DISPATCH_TIMEOUT_SECS as i64)
             && command.strip_suffix(&format!(" {HOOK_FLAG} {event}")).is_some_and(|path| {
                 (path.starts_with('\'') && path.ends_with('\'')) || (path.starts_with('"') && path.ends_with('"'))
             }))
+}
+
+/// 供应商写回和拓展同步共用。此处没有当前程序路径，必须核对完整的分发标记。
+pub(crate) fn repair_dispatch_groups(doc: &mut DocumentMut) -> bool {
+    let Some(hooks) = doc.get_mut("hooks").and_then(Item::as_table_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for &event in EXTENSION_HOOK_EVENTS {
+        let Some(groups) = hooks.get_mut(event) else { continue };
+        // #4045: 丢失 [[hooks.Event]] 后，TOML 仍合法，但事件变成了隐式父表。
+        // 仅恢复可唯一识别的单条分发命令，不猜测用户钩子的分组或 matcher。
+        if let Some(group) = groups.as_table()
+            && group.is_implicit()
+            && group.len() == 1
+            && let Some(actions) = group.get("hooks").and_then(Item::as_array_of_tables)
+            && actions.len() == 1
+            && is_dispatch_hook(&group["hooks"][0], event, None)
+        {
+            let mut restored = group.clone();
+            restored.set_implicit(false);
+            if let Some(position) = actions.get(0).and_then(Table::position) {
+                restored.set_position(position);
+            }
+            let mut array = ArrayOfTables::new();
+            array.push(restored);
+            *groups = Item::ArrayOfTables(array);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// 纯转换：让 config.toml 里本工具的分发条目与 `events` 一致。别的钩子原样保留。
@@ -442,12 +473,12 @@ fn sync_hook_entries(contents: &str, executable: &Path, events: &[&str]) -> anyh
         hooks.set_implicit(true);
         document.insert("hooks", Item::Table(hooks));
     }
+    let mut changed = repair_dispatch_groups(&mut document);
     let hooks = document
         .get_mut("hooks")
         .and_then(Item::as_table_like_mut)
         .context("hooks 必须是 TOML 表，未修改配置")?;
     let mut added = Vec::new();
-    let mut changed = false;
     for event in EXTENSION_HOOK_EVENTS {
         let wanted = events.contains(event);
         if !wanted && !hooks.contains_key(event) {
@@ -464,7 +495,7 @@ fn sync_hook_entries(contents: &str, executable: &Path, events: &[&str]) -> anyh
                 let count = array_len(actions);
                 for action in (0..count).rev() {
                     let hook = &actions[action];
-                    if !is_dispatch_hook(hook, event, &command) {
+                    if !is_dispatch_hook(hook, event, Some(&command)) {
                         continue;
                     }
                     if wanted && !already && standalone && hook.get("command").and_then(Item::as_str) == Some(&command) {
@@ -741,6 +772,46 @@ command = "python3 guard.py"
         assert!(document["hooks"].get("Stop").is_none());
         // 没有钩子也没有需要时不动文件。
         assert_eq!(sync_config_text("model = \"x\"\n", exe, &[]).unwrap(), "model = \"x\"\n");
+    }
+
+    #[test]
+    fn sync_recovers_missing_dispatch_group_headers() {
+        let exe = Path::new("Codex Plus/codex-plus-plus.exe");
+        let events = ["Stop", "PostModelRequest"];
+        let original = "[hooks]\n[hooks.state.'user:0']\ntrusted_hash = 'keep'\n";
+        let valid = sync_config_text(original, exe, &events).unwrap();
+        let broken = valid.replace("[[hooks.Stop]]", "").replace("[[hooks.PostModelRequest]]", "");
+        let mut snapshot: DocumentMut = broken.parse().unwrap();
+        assert!(repair_dispatch_groups(&mut snapshot));
+        assert!(!repair_dispatch_groups(&mut snapshot));
+        assert!(snapshot["hooks"]["Stop"].is_array_of_tables());
+        let (fixed, added) = sync_hook_entries(&broken, exe, &events).unwrap();
+        assert!(added.is_empty());
+        let doc: DocumentMut = fixed.parse().unwrap();
+        assert_eq!(doc["hooks"]["state"]["user:0"]["trusted_hash"].as_str(), Some("keep"));
+        for event in events {
+            let groups = doc["hooks"][event].as_array_of_tables().unwrap();
+            assert_eq!(groups.len(), 1);
+            let actions = &groups.get(0).unwrap()["hooks"];
+            assert_eq!(array_len(actions), 1);
+            assert_eq!(actions[0]["command"].as_str(), Some(dispatch_command(exe, event).unwrap().as_str()));
+        }
+        assert_eq!(sync_config_text(&fixed, exe, &events).unwrap(), fixed);
+        let removed: DocumentMut = sync_config_text(&broken, exe, &[]).unwrap().parse().unwrap();
+        assert!(events.iter().all(|event| removed["hooks"].get(event).is_none()));
+    }
+
+    #[test]
+    fn sync_leaves_ambiguous_hook_tables_alone() {
+        let exe = Path::new("manager");
+        let input = "[[hooks.Stop.hooks]]\ntype = 'command'\ncommand = 'user-command'\n";
+        let dispatch = dispatch_command(exe, "Stop").unwrap();
+        let unmarked = format!("[[hooks.Stop.hooks]]\ntype = 'command'\ncommand = {dispatch:?}\n");
+        let mixed = format!("{unmarked}timeout = 120\nstatusMessage = '{STATUS_MESSAGE}'\n{input}");
+        for config in [input, unmarked.as_str(), mixed.as_str()] {
+            assert_eq!(sync_config_text(config, exe, &[]).unwrap(), config);
+            assert!(sync_config_text(config, exe, &["Stop"]).is_err());
+        }
     }
 
     #[test]
