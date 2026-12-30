@@ -10,7 +10,7 @@ export function parseSkillRepository(value: string): SkillRepository | null {
     if (!["https:", "http:"].includes(url.protocol) || !["github.com", "www.github.com"].includes(url.hostname) || url.username || url.password || url.port) return null;
     const parts = url.pathname.replace(/\/+$/, "").split("/").slice(1).map(decodeURIComponent);
     const [owner, rawName, marker, branch, ...subdir] = parts;
-    const name = rawName?.replace(/\.git$/, "");
+    const name = rawName?.replace(/\.git$/i, "");
     if (!owner || !name || !isGitHubRepositoryHomepage(`https://github.com/${owner}/${name}`)) return null;
     if (marker === "blob" && branch && subdir.at(-1) === "SKILL.md") subdir.pop();
     else if (parts.length > 2 && (marker !== "tree" || !branch)) return null;

@@ -62,7 +62,7 @@ export function isGitHubRepositoryHomepage(value: string): boolean {
     if (!path) return false;
 
     const [, owner, rawRepository] = path;
-    const repository = rawRepository.endsWith(".git") ? rawRepository.slice(0, -4) : rawRepository;
+    const repository = /\.git$/i.test(rawRepository) ? rawRepository.slice(0, -4) : rawRepository;
     return (
       owner.length <= 39 &&
       !GITHUB_NON_OWNER_ROUTES.has(owner.toLowerCase()) &&
