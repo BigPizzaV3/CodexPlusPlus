@@ -341,6 +341,33 @@ describe("model-windows 模型 key 归一化（issue #2345）", () => {
     );
   });
 
+  it("历史数据里带后缀的窗口和压缩 key 也能命中不带后缀的行名", () => {
+    const [row] = modelWindowRowsFromProfile(
+      "deepseek-v4-pro",
+      '{"deepseek-v4-pro[1M]":"500K"}',
+      "{}",
+      '{"DeepSeek-V4-Pro[1M]":"80%"}',
+    );
+    assert.strictEqual(row.window, "500K");
+    assert.strictEqual(row.autoCompact, "80%");
+    const saved = serializeModelWindowRows([row]);
+    assert.strictEqual(saved.modelWindows, '{"deepseek-v4-pro":"500K"}');
+    assert.strictEqual(saved.modelAutoCompact, '{"deepseek-v4-pro":"80%"}');
+  });
+
+  it("原始带后缀 key 与去后缀 key 并存时优先原始精确 key", () => {
+    const [row] = modelWindowRowsFromProfile(
+      "deepseek-v4-pro[1M]",
+      '{"deepseek-v4-pro[1M]":"exact","deepseek-v4-pro":"fallback"}',
+    );
+    assert.strictEqual(row.window, "exact");
+  });
+
+  it("多个兼容 key 并存时与后端一样按键排序取第一个", () => {
+    const [row] = modelWindowRowsFromProfile("glm-5.3", '{"Glm-5.3":"200K","GLM-5.3":"1M"}');
+    assert.strictEqual(row.window, "1M");
+  });
+
   it("不带后缀的 key 能命中带后缀的行名（读侧归一化）", () => {
     assert.strictEqual(
       modelWindowRowsFromProfile("deepseek-v4-pro[1M]", "{}", '{"deepseek-v4-pro":"strip"}')[0].imageHandling,
