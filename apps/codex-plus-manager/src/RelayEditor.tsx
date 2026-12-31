@@ -112,7 +112,7 @@ import {
   type BuiltinModelMetadataMatch,
   type ImportedModelMetadata,
 } from "./model-metadata";
-import { imagePreprocessingEnabled, setIndependentProxyConfigured, modelRouteSaveRequiresRestart, normalizeRelayModelRoutes, type RelayModelRoute } from "./model-routes";
+import { imagePreprocessingEnabled, localCompactionPromptAtEndEnabled, setIndependentProxyConfigured, modelRouteSaveRequiresRestart, normalizeRelayModelRoutes, type RelayModelRoute } from "./model-routes";
 import {
   mergeModelWindowRows,
   modelWindowRowsFromProfile,
@@ -1345,11 +1345,13 @@ function RelayProfileEditor({
   const [modelSearch, setModelSearch] = useState("");
   // 「高级兼容选项」分组：null = 用户没手动开合过，按是否有开启项决定。
   const [compatOpen, setCompatOpen] = useState<boolean | null>(null);
+  // 只在后端实际生效的协议和模式下显示「本地压缩缓存复用」，切换协议前留下的开启值也不计入。
+  const showLocalCompaction = localCompactionPromptAtEndEnabled({ ...profile, localCompactionPromptAtEnd: true });
   const compatEnabledCount = [
     profile.standardOpenaiProtocol,
     promptPrefix.value,
     profile.webSearchHistoryCompat,
-    profile.localCompactionPromptAtEnd === true,
+    showLocalCompaction && profile.localCompactionPromptAtEnd === true,
     profile.trustUpstreamCatalogLite === true,
     profile.strictResponsesReasoning === true,
     profile.stripImageGenerationTool === true,
@@ -3114,7 +3116,7 @@ function RelayProfileEditor({
                   </span>
                   <ToggleVisual />
                 </label>
-                {showApiFields && profile.relayMode !== "aggregate" && profile.protocol !== "anthropicMessages" ? (
+                {showApiFields && showLocalCompaction ? (
                   <label className="switch-row compact relay-switch-row relay-field-local-compaction">
                     <input
                       checked={profile.localCompactionPromptAtEnd === true}

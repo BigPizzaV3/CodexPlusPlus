@@ -112,12 +112,25 @@ test("independent Responses proxy enables the helper per provider and clearing i
   assert.equal(settingsRequireLocalHelper(original), false);
 });
 
-test("provider checkbox binds draft state and is hidden for Anthropic and aggregate profiles", () => {
+test("provider checkbox binds draft state and is hidden for Anthropic, Gemini and aggregate profiles", () => {
   const start = source.indexOf("relay-field-local-compaction");
   assert.ok(start >= 0);
   const checkbox = source.slice(start, source.indexOf("</label>", start));
   assert.match(checkbox, /checked=\{profile\.localCompactionPromptAtEnd === true\}/);
-  assert.match(source.slice(start - 180, start), /showApiFields && profile\.relayMode !== "aggregate" && profile\.protocol !== "anthropicMessages"/);
+  assert.match(source.slice(start - 180, start), /showApiFields && showLocalCompaction \?/);
+  const visible = source.match(/const showLocalCompaction = (.+);/)?.[1];
+  assert.ok(visible);
+  const shown = (patch: object) => vm.runInNewContext(visible, {
+    profile: { ...profile(), ...patch },
+    localCompactionPromptAtEndEnabled,
+  });
+  assert.equal(shown({ protocol: "responses" }), true);
+  assert.equal(shown({ protocol: "chatCompletions" }), true);
+  assert.equal(shown({ protocol: "anthropicMessages" }), false);
+  assert.equal(shown({ protocol: "gemini" }), false);
+  assert.equal(shown({ relayMode: "aggregate" }), false);
+  assert.equal(shown({ relayMode: "official", officialMixApiKey: true }), true);
+  assert.match(source, /showLocalCompaction && profile\.localCompactionPromptAtEnd === true,/);
   assert.match(checkbox, /updateDraft\(\{ localCompactionPromptAtEnd: event\.currentTarget\.checked \}\)/);
   assert.match(checkbox, /type="checkbox"/);
   assert.match(checkbox, /本地压缩缓存复用（实验）/);
