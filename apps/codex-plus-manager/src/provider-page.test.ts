@@ -380,6 +380,10 @@ describe("供应商页（43 分片）", () => {
     assert.doesNotMatch(direct, /<label class="codex-plus-provider-line"[^>]*>(?:(?!<\/label>)[\s\S])*data-codex-provider-menu-toggle/);
     page.menuChanged("protocol", "chatCompletions");
     assert.equal(page.state.draft.protocol, "chatCompletions");
+    const protocolOptions = JSON.parse(direct.match(/data-codex-provider-menu-toggle="protocol"[^>]*data-options="(.*?)" data-menu-label/)?.[1] || "null");
+    assert.deepEqual(protocolOptions.map((option: string[]) => option[0]), ["responses", "chatCompletions", "anthropicMessages", "gemini"]);
+    page.state.draft.protocol = "gemini";
+    assert.match(page.detail(), /data-codex-provider-menu-toggle="protocol" data-value="gemini"/);
     page.menuChanged("mode", "mixedApi");
     assert.equal(page.state.draft.officialMixApiKey, true);
     assert.equal(page.state.dirty, true);
@@ -391,6 +395,8 @@ describe("供应商页（43 分片）", () => {
     page.menuChanged("gw-protocol", "anthropicMessages");
     assert.equal(page.gw.draft.protocol, "anthropicMessages");
     assert.equal(page.gw.dirty, true);
+    page.gw.draft.protocol = "gemini";
+    assert.match(page.gwDetail(), /data-codex-provider-menu-toggle="gw-protocol" data-value="gemini"/);
   });
 
   it("复制供应商时让服务端按来源还原 Key", async () => {
