@@ -505,7 +505,7 @@ test("用量快速切换只接纳最后一次结果，点明细按时间和准�
   ]);
 });
 
-test("用量未读到与真实零用量分别显示，失败可重试，首页指定的今天不覆盖侧栏偏好", async () => {
+test("用量未读到与真实零用量分别显示，失败可重试，统计页默认今天", async () => {
   let failed = true;
   const ui = gatewayUI(async (cmd, args) => {
     if (cmd === "load_gateway_balances") return { status: "ok", balances: [] };
@@ -522,7 +522,7 @@ test("用量未读到与真实零用量分别显示，失败可重试，首页�
   const values = () => find(usage(), p => p.items?.[0]?.label === "估算费用").props.items.map((item: any) => item.value);
   assert.equal(action(usage(), "今天")["aria-checked"], true);
   const fromSidebar = view();
-  assert.equal(action(fromSidebar(), "30 天")["aria-checked"], true);
+  assert.equal(action(fromSidebar(), "今天")["aria-checked"], true);
   assert.deepEqual(values(), Array(5).fill("—"));
   action(usage(), "刷新").onClick();
   await settle();

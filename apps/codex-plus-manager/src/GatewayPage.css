@@ -2831,6 +2831,12 @@ body.gw-sorting * {
   background: hsl(var(--status-success) / 0.55);
 }
 
+.shell .gw-bar-cache-write,
+.shell :is(.gw-chart-legend, .gw-chart-tip) i[data-kind="cache-write"] {
+  fill: hsl(var(--status-warning) / 0.65);
+  background: hsl(var(--status-warning) / 0.65);
+}
+
 .shell .gw-bar-output,
 .shell :is(.gw-chart-legend, .gw-chart-tip) i[data-kind="output"] {
   fill: hsl(var(--primary));
@@ -2841,12 +2847,12 @@ body.gw-sorting * {
   fill: hsl(var(--muted-foreground) / 0.25);
 }
 
-.shell .gw-bar :is(.gw-bar-input, .gw-bar-cache, .gw-bar-output, .gw-bar-empty) {
+.shell .gw-bar :is(.gw-bar-input, .gw-bar-cache, .gw-bar-cache-write, .gw-bar-output, .gw-bar-empty) {
   pointer-events: none;
   transition: opacity 0.12s ease;
 }
 
-.shell .gw-chart[data-hovering="true"] .gw-bar:not([data-active="true"]) :is(.gw-bar-input, .gw-bar-cache, .gw-bar-output) {
+.shell .gw-chart[data-hovering="true"] .gw-bar:not([data-active="true"]) :is(.gw-bar-input, .gw-bar-cache, .gw-bar-cache-write, .gw-bar-output) {
   opacity: 0.35;
 }
 
@@ -2930,7 +2936,7 @@ body.gw-sorting * {
 /* 明细表 */
 .shell .gw-usage-row {
   display: grid;
-  grid-template-columns: minmax(0, 1.5fr) minmax(64px, 1.2fr) 64px 72px 72px 52px 96px;
+  grid-template-columns: minmax(0, 1.5fr) minmax(64px, 1.2fr) 64px 80px 80px 80px 80px 72px 52px 96px;
   align-items: center;
   gap: 12px;
   min-height: 48px;
@@ -3020,10 +3026,10 @@ body.gw-sorting * {
 
 /* 一个价格都没填时不占「费用」一列。 */
 .shell .gw-usage-table[data-cost="false"] .gw-usage-row {
-  grid-template-columns: minmax(0, 1.5fr) minmax(64px, 1.2fr) 64px 72px 72px 52px;
+  grid-template-columns: minmax(0, 1.5fr) minmax(64px, 1.2fr) 64px 80px 80px 80px 80px 72px 52px;
 }
 
-.shell .gw-usage-table[data-cost="false"] .gw-usage-row > :nth-child(7) {
+.shell .gw-usage-table[data-cost="false"] .gw-usage-row > :nth-child(10) {
   display: none;
 }
 
@@ -3046,7 +3052,10 @@ body.gw-sorting * {
 
   .shell .gw-usage-row > :nth-child(2),
   .shell .gw-usage-row > :nth-child(5),
-  .shell .gw-usage-row > :nth-child(6) {
+  .shell .gw-usage-row > :nth-child(6),
+  .shell .gw-usage-row > :nth-child(7),
+  .shell .gw-usage-row > :nth-child(8),
+  .shell .gw-usage-row > :nth-child(9) {
     display: none;
   }
 

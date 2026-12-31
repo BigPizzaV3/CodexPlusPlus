@@ -201,6 +201,11 @@ pub struct RequestUsage {
     /// 缓存数是否由上游显式提供；旧日志和缺失字段不能当作精确零值。
     #[serde(default)]
     pub cached_tokens_known: bool,
+    /// 缓存写入的输入 token。Anthropic 会单独上报，其他协议缺失时保持未知。
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens_known: bool,
     #[serde(default)]
     pub reasoning_tokens: u64,
     /// 上游实际返回的服务档位（如 `priority` / `default` / `flex`，#3065）。
@@ -1809,6 +1814,8 @@ fn usage_from_responses_usage(usage: &Value) -> Option<RequestUsage> {
         output_tokens,
         cached_tokens: cached_tokens.unwrap_or(0),
         cached_tokens_known: cached_tokens.is_some(),
+        cache_write_tokens: cache_creation.unwrap_or(0),
+        cache_write_tokens_known: cache_creation.is_some(),
         reasoning_tokens,
         service_tier: None,
     })
@@ -1858,6 +1865,8 @@ pub fn usage_from_usage_value(usage: &Value) -> Option<RequestUsage> {
         output_tokens,
         cached_tokens: cached_tokens.unwrap_or(0),
         cached_tokens_known: cached_tokens.is_some(),
+        cache_write_tokens: 0,
+        cache_write_tokens_known: false,
         reasoning_tokens,
         service_tier: None,
     })
@@ -1992,6 +2001,8 @@ mod tests {
                 output_tokens: 200,
                 cached_tokens: 900,
                 cached_tokens_known: true,
+                cache_write_tokens: 0,
+                cache_write_tokens_known: false,
                 reasoning_tokens: 50,
                 service_tier: None,
             }),
@@ -2152,6 +2163,8 @@ mod tests {
         assert_eq!(usage.input_tokens, 2 + 579209 + 1234);
         assert_eq!(usage.cached_tokens, 579209);
         assert!(usage.cached_tokens_known);
+        assert_eq!(usage.cache_write_tokens, 1234);
+        assert!(usage.cache_write_tokens_known);
         // 只有 cache_read 时也要加上。
         let usage = usage_from_usage_value(&json!({
             "input_tokens": 2,
@@ -2161,6 +2174,8 @@ mod tests {
         .unwrap();
         assert_eq!(usage.input_tokens, 579211);
         assert_eq!(usage.cached_tokens, 579209);
+        assert_eq!(usage.cache_write_tokens, 0);
+        assert!(!usage.cache_write_tokens_known);
     }
 
     #[test]

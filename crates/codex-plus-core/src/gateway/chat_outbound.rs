@@ -722,6 +722,8 @@ impl ResponsesUsage {
             output_tokens: self.output_tokens,
             cached_tokens: self.cached_tokens,
             cached_tokens_known: self.cached_tokens_known,
+            cache_write_tokens: 0,
+            cache_write_tokens_known: false,
             reasoning_tokens: self.reasoning_tokens,
             service_tier: crate::request_log::response_service_tier(response).map(str::to_string),
         }

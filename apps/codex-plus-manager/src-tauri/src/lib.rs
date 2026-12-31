@@ -1169,7 +1169,9 @@ fn install_tray<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
     }
     #[cfg(not(windows))]
     {
-        tray_builder = tray_builder.show_menu_on_left_click(true);
+        // macOS 27 上托盘创建后再调用 set_show_menu_on_left_click(false)
+        // 可能已经错过原生入口初始化。面板是默认开启的，创建时就决定左键是否交给菜单。
+        tray_builder = tray_builder.show_menu_on_left_click(!tray_panel::enabled());
     }
 
     #[cfg(target_os = "macos")]

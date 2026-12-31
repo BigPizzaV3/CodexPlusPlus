@@ -35,6 +35,15 @@ pub struct UsageCounts {
     /// 输入里命中缓存的部分（已包含在 `input_tokens` 里）。
     #[serde(default)]
     pub cached_tokens: u64,
+    /// 输入里写入缓存的部分（已包含在 `input_tokens` 里）。
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    /// 有多少请求明确上报了缓存读取字段。缺失时前端显示未知。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cached_tokens_known_calls: u64,
+    /// 有多少请求明确上报了缓存写入字段。缺失时前端显示未知。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_write_known_calls: u64,
     /// 推理 token（已包含在 `output_tokens` 里）。
     #[serde(default)]
     pub reasoning_tokens: u64,
@@ -65,6 +74,15 @@ impl UsageCounts {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.cached_tokens = self.cached_tokens.saturating_add(other.cached_tokens);
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .saturating_add(other.cache_write_tokens);
+        self.cached_tokens_known_calls = self
+            .cached_tokens_known_calls
+            .saturating_add(other.cached_tokens_known_calls);
+        self.cache_write_known_calls = self
+            .cache_write_known_calls
+            .saturating_add(other.cache_write_known_calls);
         self.reasoning_tokens += other.reasoning_tokens;
         self.duration_ms += other.duration_ms;
         self.timed_calls += other.timed_calls;
@@ -462,6 +480,7 @@ pub fn entry_cost(entry: &RequestLogEntry, gateway: &GatewaySettings) -> Option<
         input_tokens,
         output_tokens: usage.output_tokens,
         cached_tokens: usage.cached_tokens,
+        cache_write_tokens: usage.cache_write_tokens,
         ..UsageCounts::default()
     };
     let mut costs = Vec::new();
@@ -537,9 +556,16 @@ fn public_price_for(
 
 /// 按每百万 token 的价格估算费用：未命中缓存的输入、命中缓存的输入、输出分别计价。
 fn add_cost(costs: &mut Vec<UsageCost>, price: &ProviderPrice, counts: &UsageCounts) {
-    let uncached = counts.input_tokens.saturating_sub(counts.cached_tokens) as f64;
+    let uncached = counts
+        .input_tokens
+        .saturating_sub(counts.cached_tokens)
+        .saturating_sub(counts.cache_write_tokens) as f64;
     let amount = (uncached * price.input
         + counts.cached_tokens as f64 * price.cached_input
+        // ProviderPrice has no cache-write rate yet. Keep the existing input
+        // rate for this component so adding the new telemetry does not change
+        // existing cost estimates.
+        + counts.cache_write_tokens as f64 * price.input
         + counts.output_tokens as f64 * price.output)
         / 1_000_000.0;
     let currency = if price.currency.trim().is_empty() {
@@ -779,6 +805,9 @@ fn usage_row(entry: &RequestLogEntry) -> Option<UsageRow> {
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
             cached_tokens: usage.cached_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
+            cached_tokens_known_calls: u64::from(usage.cached_tokens_known),
+            cache_write_known_calls: u64::from(usage.cache_write_tokens_known),
             reasoning_tokens: usage.reasoning_tokens,
             duration_ms: entry.duration_ms,
             timed_calls: u64::from(entry.duration_ms > 0),
@@ -1228,6 +1257,8 @@ mod tests {
                 output_tokens: output,
                 cached_tokens: cached,
                 cached_tokens_known: true,
+                cache_write_tokens: 0,
+                cache_write_tokens_known: false,
                 reasoning_tokens: 1,
                 service_tier: None,
             }),

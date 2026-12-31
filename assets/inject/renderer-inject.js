@@ -24852,6 +24852,7 @@ ${key} = ${value}`]);
     bindingFromDraft: () => bindingFromDraft,
     blankBinding: () => blankBinding,
     cacheHitRate: () => cacheHitRate,
+    cacheWriteKnown: () => cacheWriteKnown,
     canReorderGroupMembers: () => canReorderGroupMembers,
     codexWebsocketPresentation: () => codexWebsocketPresentation,
     compactionNote: () => compactionNote,
@@ -24963,6 +24964,7 @@ ${key} = ${value}`]);
     subscriptionBlockReason: () => subscriptionBlockReason,
     toGatewayPreset: () => toGatewayPreset,
     toggleFavoriteModel: () => toggleFavoriteModel,
+    uncachedInputTokens: () => uncachedInputTokens,
     unlistedModels: () => unlistedModels,
     usageDayStats: () => usageDayStats,
     usageProviderLabel: () => usageProviderLabel,
@@ -26580,7 +26582,15 @@ ${count + 1}`;
     return `${currencySymbol(currency)}${formatted}`;
   }
   function cacheHitRate(counts) {
+    if (counts.cachedTokensKnownCalls !== void 0 && counts.cachedTokensKnownCalls > 0 && counts.cachedTokensKnownCalls < counts.calls) return null;
+    if (counts.cachedTokensKnownCalls === 0 && counts.calls > 0) return null;
     return counts.inputTokens > 0 ? counts.cachedTokens / counts.inputTokens : null;
+  }
+  function uncachedInputTokens(counts) {
+    return Math.max(0, counts.inputTokens - counts.cachedTokens - (counts.cacheWriteTokens ?? 0));
+  }
+  function cacheWriteKnown(counts) {
+    return counts.cacheWriteKnownCalls === void 0 ? (counts.cacheWriteTokens ?? 0) > 0 : counts.cacheWriteKnownCalls > 0;
   }
   function averageDuration(counts) {
     return counts.timedCalls ? (counts.durationMs ?? 0) / counts.timedCalls : null;

@@ -2305,6 +2305,8 @@ fn anthropic_usage(value: &Value) -> Option<crate::request_log::RequestUsage> {
             .get("cache_read_input_tokens")
             .and_then(Value::as_u64)
             .is_some(),
+        cache_write_tokens: crate::request_log::cache_creation_tokens(usage).unwrap_or(0),
+        cache_write_tokens_known: crate::request_log::cache_creation_tokens(usage).is_some(),
         reasoning_tokens: 0,
         service_tier: crate::request_log::response_service_tier(value).map(str::to_string),
     })
@@ -2471,6 +2473,8 @@ impl AnthropicSseObserver {
                 output_tokens: self.output_tokens,
                 cached_tokens: self.cached_tokens,
                 cached_tokens_known: self.cached_tokens_known,
+                cache_write_tokens: 0,
+                cache_write_tokens_known: false,
                 reasoning_tokens: 0,
                 service_tier: self.service_tier.clone(),
             }

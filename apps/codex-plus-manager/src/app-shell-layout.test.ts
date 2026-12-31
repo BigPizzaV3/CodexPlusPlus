@@ -1619,7 +1619,7 @@ test("供应商头像不参与伸缩，单色 Agent 图标跟随文字颜色；�
   assert.deepEqual(hover, [3]);
   const tip = tags(chart).find((tag) => tag.getText().includes('className="gw-chart-tip"'));
   assert.ok(tip?.attributes.properties.some((attr) => attr.getText() === 'role="status"'));
-  gw.check('.shell .gw-chart[data-hovering="true"] .gw-bar:not([data-active="true"]) :is(.gw-bar-input, .gw-bar-cache, .gw-bar-output)', { opacity: "0.35" });
+  gw.check('.shell .gw-chart[data-hovering="true"] .gw-bar:not([data-active="true"]) :is(.gw-bar-input, .gw-bar-cache, .gw-bar-cache-write, .gw-bar-output)', { opacity: "0.35" });
   gw.check(".shell .gw-usage-row:hover:not(.gw-usage-row-head)", { background: "var(--gw-soft)" });
 });
 

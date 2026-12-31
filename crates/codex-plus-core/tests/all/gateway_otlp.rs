@@ -60,6 +60,8 @@ fn sample_entry(id: &str, thread_id: Option<&str>) -> RequestLogEntry {
             output_tokens: 350,
             cached_tokens: 800,
             cached_tokens_known: true,
+            cache_write_tokens: 0,
+            cache_write_tokens_known: false,
             reasoning_tokens: 90,
             service_tier: Some("default".to_string()),
         }),

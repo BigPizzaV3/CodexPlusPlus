@@ -57,7 +57,7 @@ test("用量页：费用并进统计格，明细是带表头的表格，没填�
   assert.match(usage, /className="gw-bar-empty"/);
   assert.match(usage, /直连上游、未经过本地服务的请求不会计入/);
   const css = read("GatewayPage.css");
-  assert.match(css, /\.shell \.gw-usage-table\[data-cost="false"\] \.gw-usage-row > :nth-child\(7\)/);
+  assert.match(css, /\.shell \.gw-usage-table\[data-cost="false"\] \.gw-usage-row > :nth-child\(10\)/);
 });
 
 test("请求日志为空时说明直连上游的记录范围及如何查看新请求", () => {
@@ -173,7 +173,7 @@ test("用量页统计卡片各副标题在省略截断时均提供完整悬浮�
     /<span class="cx-stat-hint" title="成功 91\.4% · 48 失败 · 生图 12 次"><span data-tone="err">成功 91\.4% · 48 失败 · 生图 12 次<\/span><\/span>/,
   );
   // 其余可能被单行省略的副标题（Tokens 含推理、缓存命中、平均耗时、估算费用）也具备完整悬浮提示。
-  assert.match(html, /<span class="cx-stat-hint" title="1\.5M 输入 · 250K 输出 · 推理 42K">1\.5M 输入 · 250K 输出<\/span>/);
+  assert.match(html, /<span class="cx-stat-hint" title="未缓存 600K · 缓存读取 900K · 缓存写入 — · 输出 250K · 推理 42K">未缓存 600K · 缓存读取 900K · 缓存写入 — · 输出 250K<\/span>/);
   assert.match(html, /<span class="cx-stat-hint" title="读取 900K">读取 900K<\/span>/);
   assert.match(html, /<span class="cx-stat-hint" title="500 次请求计时">500 次请求计时<\/span>/);
   assert.match(html, /<span class="cx-stat-hint" title="按供应商里填写的价格">按供应商价格估算<\/span>/);
@@ -200,7 +200,7 @@ test("用量页统计卡片在无费用与无推理 token 时同样保留副标�
   });
 
   assert.match(html, /<span class="cx-stat-hint" title="在供应商里填上价格后估算">设置单价后估算<\/span>/);
-  assert.match(html, /<span class="cx-stat-hint" title="12K 输入 · 6\.8K 输出">12K 输入 · 6\.8K 输出<\/span>/);
+  assert.match(html, /<span class="cx-stat-hint" title="未缓存 12K · 缓存读取 0 · 缓存写入 — · 输出 6\.8K">未缓存 12K · 缓存读取 0 · 缓存写入 — · 输出 6\.8K<\/span>/);
   assert.match(html, /<span class="cx-stat-hint" title="全部成功 · 生图 2 次">/);
   assert.match(html, /<span class="cx-stat-hint" title="新请求开始记录">新请求开始记录<\/span>/);
 });
