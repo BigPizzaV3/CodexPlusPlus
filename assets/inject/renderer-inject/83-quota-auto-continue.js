@@ -429,6 +429,7 @@
     }
 
     async function processThread(threadId, rechecked = null) {
+      if (typeof verifiedQueueOwns === "function" && verifiedQueueOwns(threadId)) return;
       if (!deps.isEnabled() || !deps.isCurrent()) return;
       let state = loadState();
       let entry = state.selected[threadId];
@@ -745,7 +746,9 @@
       shared: state?.threadAccess === "shared" || thread.threadAccess === "shared",
       local: (state?.hostId == null || state.hostId === "local") && (thread.hostId == null || thread.hostId === "local"),
       running: state?.threadRuntimeStatus?.type === "active" || thread.status?.type === "active",
-      hasPendingRequests: requests.some((req) => req && req.completed !== true),
+      hasPendingRequests: requests.some((req) => req && req.completed !== true)
+        || [thread.status, state?.threadRuntimeStatus].some(status => status?.activeFlags?.some(
+          flag => flag === "waitingOnApproval" || flag === "waitingOnUserInput")),
     };
   }
 
@@ -809,6 +812,7 @@
     const title = String(thread.name || state?.title || thread.preview || "").trim();
     return {
       client: prepareSend ? client : null,
+      cwd: thread.cwd,
       preparedTurns,
       exists: true,
       ...flags,
@@ -831,7 +835,14 @@
     let turns;
     if (header?.historyMode === "paginated") {
       // 只看最近几轮。读取失败要抛出：当成「没有轮次」会丢掉等待状态。
-      const page = await client.sendRequest("thread/turns/list", { threadId, limit: 5, sortDirection: "desc", itemsView: "full" });
+      let page;
+      try {
+        page = await client.sendRequest("thread/turns/list", { threadId, limit: 5, sortDirection: "desc", itemsView: "full" });
+      } catch (error) {
+        // 新建的分页会话在首条消息前没有历史文件；只有这个明确的响应等价于空列表。
+        if (/thread\/turns\/list is unavailable before first user message/i.test(String(error?.message ?? error))) return [];
+        throw error;
+      }
       if (!Array.isArray(page?.data)) throw new Error("会话历史读取失败");
       turns = page.data.slice().reverse();
     } else {
@@ -840,6 +851,7 @@
     return turns.map((turn) => ({
       id: turn?.turnId ?? turn?.id ?? "",
       status: turn?.status ?? "",
+      reply: (turn?.items ?? []).filter(item => item?.type === "agentMessage").at(-1)?.text || "",
       error: turn?.error ?? null,
       completedAtMs: quotaAutoContinueToMs(turn?.completedAtMs ?? turn?.completedAt),
       startedAtMs: quotaAutoContinueToMs(turn?.turnStartedAtMs ?? turn?.startedAt),
@@ -883,6 +895,7 @@
   async function quotaAutoContinueSendContinue(threadId, text, { client, selectionId, turnId, model }) {
     const entry = quotaAutoContinueController.getEntry(threadId);
     if (!quotaAutoContinueEnabled() || !codexPlusInjectionStillCurrent()
+        || (typeof verifiedQueueOwns === "function" && verifiedQueueOwns(threadId))
         || entry?.selectionId !== selectionId || entry.stopped || entry.lastAutoContinuedTurnId !== turnId) {
       throw new Error("自动继续已停用");
     }

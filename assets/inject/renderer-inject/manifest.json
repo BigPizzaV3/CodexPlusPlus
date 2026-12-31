@@ -8,12 +8,12 @@
     {
       "name": "01-i18n-en.generated.js",
       "description": "注入页英文词典与模式表（由 assemble-inject-i18n.mjs 生成）",
-      "lines": 3483
+      "lines": 3486
     },
     {
       "name": "01-i18n-tw.generated.js",
       "description": "注入页繁体中文词典（由 assemble-inject-i18n-tw.mjs 生成）",
-      "lines": 3482
+      "lines": 3485
     },
     {
       "name": "01-registry.js",
@@ -133,7 +133,7 @@
     {
       "name": "47-task-board-page.js",
       "description": "左侧图标栏「任务面板」页：记下要做什么、拖卡片改状态、详情编辑（经 /task-board 读写 core task_board 的任务文件）",
-      "lines": 1415
+      "lines": 1425
     },
     {
       "name": "50-navigation.js",
@@ -168,7 +168,7 @@
     {
       "name": "81-capacity-auto-retry.js",
       "description": "模型容量错误自动重试：识别容量横幅并按阶梯延迟代点「重试」",
-      "lines": 425
+      "lines": 426
     },
     {
       "name": "82-boot-shell-recovery.js",
@@ -178,7 +178,12 @@
     {
       "name": "83-quota-auto-continue.js",
       "description": "额度恢复后自动继续选中的会话：确认可用读数后按安全边界只发一次 turn/start",
-      "lines": 1227
+      "lines": 1240
+    },
+    {
+      "name": "84-verified-queue.js",
+      "description": "任务面板：串行调度、额度等待、验收及有限回访",
+      "lines": 326
     },
     {
       "name": "85-history-turn-recovery.js",
