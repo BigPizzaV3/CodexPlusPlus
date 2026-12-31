@@ -331,6 +331,14 @@ pub async fn with_replaced_segments<F: std::future::Future>(segments: &[&str], f
         .await
 }
 
+pub(crate) fn current_replaced_segments() -> Option<Vec<String>> {
+    REPLACED_OVERRIDE.try_with(Clone::clone).ok()
+}
+
+pub(crate) async fn with_replaced_segments_owned<F: std::future::Future>(segments: Vec<String>, future: F) -> F::Output {
+    REPLACED_OVERRIDE.scope(segments, future).await
+}
+
 /// 同 [`with_replaced_segments`]，用于同步调用（例如解析网关路由计划）。
 pub fn with_replaced_segments_sync<R>(segments: &[&str], f: impl FnOnce() -> R) -> R {
     REPLACED_OVERRIDE.sync_scope(segments.iter().map(|name| name.to_string()).collect(), f)
@@ -1116,7 +1124,7 @@ async fn apply_chain(
         .as_object_mut()
         .and_then(|map| map.remove("__credential"))
         .filter(|_| credential_owners.is_some());
-    match run_chain(middlewares, request, request_path, context, credential.as_ref().zip(credential_owners.as_deref()), allow_limits).await {
+    match Box::pin(run_chain(middlewares, request, request_path, context, credential.as_ref().zip(credential_owners.as_deref()), allow_limits)).await {
         Ok(mut result) => {
             if let Some(rejected) = result.get("rejected").filter(|value| value.is_object()) {
                 let reason = rejected.get("reason").and_then(Value::as_str).unwrap_or("拓展拒绝了这一步").to_string();

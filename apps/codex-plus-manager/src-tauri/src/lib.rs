@@ -484,6 +484,7 @@ pub fn run() {
             commands::restart_codex_multi_instance,
             commands::list_codex_multi_instance_options,
             commands::set_codex_multi_instance_windows_sandbox,
+            commands::set_codex_multi_instance_local_login,
             commands::get_full_access_lock_status,
             commands::set_full_access_lock,
             commands::restart_codex_plus,
@@ -572,7 +573,7 @@ pub fn run() {
             computer_use_commands::computer_use_preview_start,
             computer_use_commands::computer_use_preview_stop,
             commands::native_browser_status,
-            commands::save_settings,
+            commands::save_settings_command,
             commands::save_imported_settings,
             commands::set_manager_agent_focus,
             commands::set_active_tool,
@@ -717,7 +718,7 @@ pub fn run() {
             commands::weixin_connect_qr_start,
             commands::weixin_connect_qr_status,
             commands::weixin_connect_catalog,
-            commands::weixin_connect_projects,
+            commands::weixin_connect_projects_command,
             commands::weixin_connect_check_import_directory,
             commands::weixin_connect_reset_session,
             commands::weixin_connect_status,
@@ -1168,7 +1169,9 @@ fn install_tray<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
     }
     #[cfg(not(windows))]
     {
-        tray_builder = tray_builder.show_menu_on_left_click(true);
+        // macOS 27 上托盘创建后再调用 set_show_menu_on_left_click(false)
+        // 可能已经错过原生入口初始化。面板是默认开启的，创建时就决定左键是否交给菜单。
+        tray_builder = tray_builder.show_menu_on_left_click(!tray_panel::enabled());
     }
 
     #[cfg(target_os = "macos")]
@@ -1529,9 +1532,17 @@ fn reveal_main_window_now<R: tauri::Runtime>(
     if window.is_minimized().unwrap_or(false) {
         let _ = window.unminimize();
     }
+    // Windows 在显示一个已隐藏的最大化窗口时，tao 可能先恢复上次的普通窗口矩形，
+    // 再在下一条消息里应用最大化状态。先在隐藏状态设置最大化，避免托盘恢复时闪过
+    // 普通尺寸（#4032）。
+    #[cfg(windows)]
+    if restore_maximized {
+        let _ = window.maximize();
+    }
     // 先保证底层 WebView 可见再展示顶层窗口（#3623、#3909）。
     sync_webview_visibility(&window, true);
     let _ = window.show();
+    #[cfg(not(windows))]
     if restore_maximized {
         let _ = window.maximize();
     }
@@ -1581,7 +1592,10 @@ fn show_main_window<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) {
     let Some((window, created)) = ensure_main_window(app_handle) else {
         return;
     };
-    let restore_maximized = created && lightweight::was_maximized();
+    let hidden = !window.is_visible().unwrap_or(false);
+    let restore_maximized = hidden
+        && (created && lightweight::was_maximized()
+            || window.is_maximized().unwrap_or(false));
     if lightweight::should_wait_for_ready_before_show(created, lightweight::is_main_window_ready())
     {
         schedule_show_main_window_when_ready(app_handle, restore_maximized);

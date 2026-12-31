@@ -9,6 +9,7 @@ import {
   agentName,
   averageDuration,
   axisLabelIndexes,
+  cacheWriteKnown,
   cacheHitRate,
   costText,
   formatElapsed,
@@ -27,6 +28,7 @@ import {
   type UsageSummary,
   maskAccountName,
   usageProviderLabel,
+  uncachedInputTokens,
   maskAccountText,
 } from "./gateway-model";
 import { AGENT_ICONS, AgentIcon, Avatar, type Run } from "./gateway-ui";
@@ -44,7 +46,7 @@ import { onTabListKeyDown } from "./tablist-keys";
 import { clampUsageViewport, dragUsageViewport, type UsageViewport } from "./usage-chart-viewport";
 
 type LoadedUsage = { range: UsageRange; summary: UsageSummary };
-const memo: { range: UsageRange; loaded: LoadedUsage | null } = { range: "30d", loaded: null };
+const memo: { range: UsageRange; loaded: LoadedUsage | null } = { range: "today", loaded: null };
 // 切换页签会重新挂载统计页。新页面也必须等正在清空的那一次写入结束再读。
 let pendingUsageClear: Promise<boolean> | null = null;
 
@@ -156,7 +158,9 @@ export function UsageView({ payload, busy, run, initialRange }: {
   const cost = costText(summary?.costs);
   const costHint = empty ? t("还没有请求") : cost ? t("按供应商价格估算") : t("设置单价后估算");
   const costHintTitle = empty ? costHint : cost ? t("按供应商里填写的价格") : t("在供应商里填上价格后估算");
-  const tokenHint = tf("{0} 输入 · {1} 输出", [formatTokens(totals?.inputTokens ?? 0), formatTokens(totals?.outputTokens ?? 0)]);
+  const tokenHint = totals
+    ? `${tf("未缓存 {0}", [formatTokens(uncachedInputTokens(totals))])} · ${tf("缓存读取 {0}", [formatTokens(totals.cachedTokens)])} · ${tf("缓存写入 {0}", [cacheWriteKnown(totals) ? formatTokens(totals.cacheWriteTokens ?? 0) : "—"])} · ${tf("输出 {0}", [formatTokens(totals.outputTokens)])}`
+    : "";
   const tokenHintTitle = totals?.reasoningTokens ? `${tokenHint} · ${tf("推理 {0}", [formatTokens(totals.reasoningTokens)])}` : tokenHint;
   const callHint = `${rate === null ? t("还没有请求") : totals?.errors ? tf("成功 {0}% · {1} 失败", [formatUsagePercentValue(rate, 1), totals.errors]) : t("全部成功")}${totals?.images ? ` · ${tf("生图 {0} 次", [totals.images])}` : ""}`;
   const groups: UsageGroup[] = split === "provider" ? summary?.byProvider ?? [] : split === "model" ? summary?.byModel ?? [] : summary?.byAgent ?? [];
@@ -214,7 +218,7 @@ export function UsageView({ payload, busy, run, initialRange }: {
           {
             label: t("缓存命中"),
             value: hit === null ? "—" : `${formatUsagePercentValue(hit)}%`,
-            hint: hit === null ? t("没有输入") : tf("读取 {0}", [formatTokens(totals?.cachedTokens ?? 0)]),
+            hint: hit === null ? t("没有输入或缓存字段未上报") : tf("读取 {0}", [formatTokens(totals?.cachedTokens ?? 0)]),
           },
           {
             label: t("调用"),
@@ -281,14 +285,18 @@ export function UsageView({ payload, busy, run, initialRange }: {
               <span>{split === "provider" ? t("供应商") : split === "model" ? t("模型") : t("Agent")}</span>
               <span>{t("占比")}</span>
               <span>{t("调用")}</span>
-              <span>{t("Tokens")}</span>
-              <span>{t("缓存命中")}</span>
+              <span>{t("未缓存输入")}</span>
+              <span>{t("缓存读取")}</span>
+              <span>{t("缓存写入")}</span>
+              <span>{t("输出")}</span>
               <span>{t("出错")}</span>
               <span>{t("费用")}</span>
             </div>
           ) : null}
           {groups.map((group) => {
             const total = group.inputTokens + group.outputTokens;
+            const uncached = uncachedInputTokens(group);
+            const cacheWrite = cacheWriteKnown(group) ? formatTokens(group.cacheWriteTokens ?? 0) : "—";
             const share = total / tokenTotal;
             const groupHit = cacheHitRate(group);
             const providerEntry = payload?.pool.find((entry) => entry.id === (group.activeProviderId ?? group.key));
@@ -329,7 +337,10 @@ export function UsageView({ payload, busy, run, initialRange }: {
                   <em>{formatUsagePercentValue(share, share > 0 && share < 0.1 ? 1 : 0)}%</em>
                 </span>
                 <span className="gw-usage-num">{group.calls}</span>
-                <span className="gw-usage-num" title={tf("{0} 输入 · {1} 输出", [formatTokens(group.inputTokens), formatTokens(group.outputTokens)])}>{formatTokens(total)}</span>
+                <span className="gw-usage-num">{formatTokens(uncached)}</span>
+                <span className="gw-usage-num">{formatTokens(group.cachedTokens)}</span>
+                <span className="gw-usage-num">{cacheWrite}</span>
+                <span className="gw-usage-num">{formatTokens(group.outputTokens)}</span>
                 <span className="gw-usage-num">{groupHit === null ? "—" : `${formatUsagePercentValue(groupHit)}%`}</span>
                 <span className="gw-usage-num" data-tone={group.errors ? "err" : undefined}>{group.errors || "—"}</span>
                 <span className="gw-usage-num">{usageCost(group) || "—"}</span>
@@ -474,7 +485,7 @@ function UsageChart({ summary, range, style }: { summary: UsageSummary | null; r
   const partial = hourly && trackedCalls < (summary?.totals.calls ?? 0);
   const hourText = (hour: number) => `${String(hour).padStart(2, "0")}:00`;
   const available = hourly ? Array.from({ length: 24 }, (_, hour) => ({
-    calls: 0, errors: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0,
+    calls: 0, errors: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0,
     ...collected.get(hour), date: hourText(hour),
   })) : summary?.days ?? [];
   const full = { start: 0, end: available.length };
@@ -513,8 +524,9 @@ function UsageChart({ summary, range, style }: { summary: UsageSummary | null; r
       <div className="gw-chart-head">
         {style === "line" ? <span className="gw-chart-legend"><span><i data-kind="total" />{t("Token 合计")}</span></span> :
         <span className="gw-chart-legend">
-          <span><i data-kind="input" />{t("输入（未命中缓存）")}</span>
+          <span><i data-kind="input" />{t("未缓存输入")}</span>
           <span><i data-kind="cache" />{t("缓存读取")}</span>
+          <span><i data-kind="cache-write" />{t("缓存写入")}</span>
           <span><i data-kind="output" />{t("输出")}</span>
         </span>}
         {stats.peak ? (
@@ -576,7 +588,8 @@ function UsageChart({ summary, range, style }: { summary: UsageSummary | null; r
           {days.map((day, index) => {
             const x = index * slot + (slot - barWidth) / 2;
             const cached = Math.min(day.cachedTokens, day.inputTokens);
-            const segments: Array<[string, number]> = [["gw-bar-input", day.inputTokens - cached], ["gw-bar-cache", cached], ["gw-bar-output", day.outputTokens]];
+            const cacheWrite = Math.min(day.cacheWriteTokens ?? 0, Math.max(0, day.inputTokens - cached));
+            const segments: Array<[string, number]> = [["gw-bar-input", day.inputTokens - cached - cacheWrite], ["gw-bar-cache", cached], ["gw-bar-cache-write", cacheWrite], ["gw-bar-output", day.outputTokens]];
             let y = height;
             return (
               <g className="gw-bar" data-active={hover === index ? "true" : undefined} data-empty={day.calls === 0 ? "true" : undefined}
@@ -603,8 +616,9 @@ function UsageChart({ summary, range, style }: { summary: UsageSummary | null; r
             ) : (
               <dl>
                 <div><dt><i data-kind="total" />{t("合计")}</dt><dd>{formatTokens(active.inputTokens + active.outputTokens)}</dd></div>
-                <div><dt><i data-kind="input" />{t("输入")}</dt><dd>{formatTokens(active.inputTokens)}</dd></div>
+                <div><dt><i data-kind="input" />{t("未缓存输入")}</dt><dd>{formatTokens(uncachedInputTokens(active))}</dd></div>
                 {active.cachedTokens ? <div><dt><i data-kind="cache" />{t("缓存读取")}</dt><dd>{formatTokens(active.cachedTokens)}</dd></div> : null}
+                {(active.cacheWriteTokens ?? 0) || cacheWriteKnown(active) ? <div><dt><i data-kind="cache-write" />{t("缓存写入")}</dt><dd>{cacheWriteKnown(active) ? formatTokens(active.cacheWriteTokens ?? 0) : "—"}</dd></div> : null}
                 <div><dt><i data-kind="output" />{t("输出")}</dt><dd>{formatTokens(active.outputTokens)}</dd></div>
                 <div><dt><i data-kind="calls" />{t("调用")}</dt><dd>{active.errors ? tf("{0} 次 · {1} 次出错", [active.calls, active.errors]) : tf("{0} 次", [active.calls])}</dd></div>
               </dl>

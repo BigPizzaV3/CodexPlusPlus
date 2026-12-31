@@ -4093,7 +4093,7 @@ describe("renderer model reasoning efforts patch", () => {
     const efforts = reasoningRuntime(renderer, { supportedReasoningEfforts: [42, null] })("deepseek-flash");
     assert.deepEqual(
       efforts.map((entry) => entry.reasoningEffort),
-      ["low", "medium", "high", "xhigh", "max", "ultra"],
+      ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
     );
   });
 
@@ -4102,7 +4102,7 @@ describe("renderer model reasoning efforts patch", () => {
 
     assert.deepEqual(
       efforts.map((entry) => entry.reasoningEffort),
-      ["low", "medium", "high", "xhigh", "max", "ultra"],
+      ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
     );
   });
 });

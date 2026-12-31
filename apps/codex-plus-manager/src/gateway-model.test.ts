@@ -788,7 +788,7 @@ test("网关页接入导航，命令已注册", () => {
 });
 
 test("用量格式：token 缩写、货币、命中率、横轴标签", async () => {
-  const { axisLabelIndexes, cacheHitRate, formatMoney, formatTokens, shortDate } = await import("./gateway-model.ts");
+  const { axisLabelIndexes, cacheHitRate, formatMoney, formatTokens, shortDate, uncachedInputTokens } = await import("./gateway-model.ts");
   assert.equal(formatTokens(940), "940");
   assert.equal(formatTokens(158_000), "158K");
   assert.equal(formatTokens(2_200_000), "2.2M");
@@ -797,6 +797,8 @@ test("用量格式：token 缩写、货币、命中率、横轴标签", async ()
   assert.equal(formatMoney(23.75, "usd"), "$23.75");
   assert.equal(formatMoney(97_227_740.18, "USD"), "$97,227,740.18");
   assert.equal(cacheHitRate({ calls: 1, errors: 0, inputTokens: 100, outputTokens: 0, cachedTokens: 88, reasoningTokens: 0 }), 0.88);
+  assert.equal(uncachedInputTokens({ calls: 1, errors: 0, inputTokens: 100, outputTokens: 0, cachedTokens: 80, cacheWriteTokens: 10, reasoningTokens: 0 }), 10);
+  assert.equal(cacheHitRate({ calls: 1, errors: 0, inputTokens: 100, outputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0, cachedTokensKnownCalls: 0, reasoningTokens: 0 }), null);
   assert.equal(cacheHitRate({ calls: 0, errors: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0 }), null);
   assert.deepEqual(axisLabelIndexes(30, 7), [0, 5, 10, 15, 19, 24, 29]);
   assert.deepEqual(axisLabelIndexes(3, 7), [0, 1, 2]);

@@ -26,6 +26,8 @@ function rpcRuntime() {
     managed: { profileId: "p1", provider: "codex_plus_managed", baseUrl: "http://127.0.0.1:41234/v1" } as any,
     gateway: false,
     generation: "g1",
+    providerOverride: false,
+    provider: "custom",
   };
   class PortMessageEvent extends MessageEvent<any> {
     get data() { return super.data; }
@@ -45,6 +47,7 @@ function rpcRuntime() {
     "codexPlusRunWaterfall", "codexPlusMarkExtensionFailure", "showToast", "runCodexPlusExtensionCallback",
     "codexManagedSessionConnection", "applyCodexManagedSessionConnection", "codexGatewayRecoveryEnabled",
     "prepareCodexGatewayReconnect", "noteCodexGatewayThreadStart", "noteCodexManagedSessionStart",
+    "codexRemoteSessionProviderOverrideEnabled", "applyCodexRemoteSessionProviderOverride",
     "codexPlusRpcMiddlewareTimeoutMsOverride",
     `${rpcSource}\nreturn { install: installCodexPlusRpcFrameInterceptor };`);
   create(window, new Map(), new Map(), async (_name: string, value: any) => value, () => {}, () => {},
@@ -60,6 +63,10 @@ function rpcRuntime() {
     async (method: string) => (method === "thread/start" && state.gateway ? state.generation : undefined),
     (...args: any[]) => notes.push(["gateway", ...args]),
     (...args: any[]) => notes.push(["managed", ...args]),
+    () => state.providerOverride,
+    (_method: string, params: any) => state.providerOverride
+      ? { ...params, modelProvider: state.provider }
+      : params,
     200);
   const port = new MessagePort();
   const settle = async () => {
@@ -117,6 +124,17 @@ describe("Codex 26.1201 请求不经过页面：RPC 新会话起点", () => {
     const gateway = env.notes.find(([kind]) => kind === "gateway");
     assert.deepEqual([gateway[1], gateway[3], gateway[4], gateway[5]],
       ["thread/start", { thread: { id: "thread-2" } }, "local", "g7"]);
+  });
+
+  it("纯 API 自定义供应商覆盖新版侧边聊天的 startConversation", async () => {
+    const env = rpcRuntime();
+    env.state.managed = null;
+    env.state.providerOverride = true;
+    env.port.postMessage(startFrame());
+    await env.settle();
+    const sentStart = env.sent.at(-1)!;
+    assert.equal(sentStart[1][2][0], "startConversation");
+    assert.equal(sentStart[1][3][0].modelProvider, "custom");
   });
 
   it("两者都没开时 startConversation 同步放行、不登记回包", async () => {

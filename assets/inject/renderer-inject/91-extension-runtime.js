@@ -1604,7 +1604,11 @@
       stopBackendIfUnused();
     };
     const backendBridge = async (path, payload) => {
-      const bridge = typeof codexPlusHostBridge === "function" ? codexPlusHostBridge : null;
+      const bridge = typeof codexPlusHostBridge === "function" && typeof codexPlusHostToken !== "undefined"
+        ? codexPlusHostBridge
+        : typeof window.__codexSessionDeleteBridge === "function"
+          ? (bridgePath, bridgePayload) => window.__codexSessionDeleteBridge(bridgePath, bridgePayload)
+          : null;
       if (typeof bridge !== "function") throw new Error("Codex 页面尚未连接，请稍后重试");
       const result = await bridge(path, { key: scriptKey, instance: lease.instance, ...payload });
       if (result?.status === "failed" || result?.error) throw new Error(result.message || result.error || `${path} 调用失败`);

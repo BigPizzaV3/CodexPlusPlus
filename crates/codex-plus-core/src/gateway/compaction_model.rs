@@ -223,8 +223,17 @@ pub fn decide(
     let same_provider =
         |candidate: &GatewayCandidate| main_relays.contains(&candidate.relay.id.as_str());
     if upstream_state {
-        plan.candidates.retain(|candidate| same_provider(candidate));
-        plan.waiting.retain(|item| same_provider(&item.candidate));
+        // 远程 v2 压缩可以把跨供应商的原生 checkpoint 降级为明文摘要。保留 Responses
+        // 压缩模型候选，让用户指定的压缩模型仍有机会实际执行，随后由 text_compaction
+        // 去掉当前上游无法读取的密文。Chat / Anthropic 仍不能读取 checkpoint，继续只
+        // 允许主模型供应商（#4034）。
+        let checkpoint_candidate = |candidate: &GatewayCandidate| {
+            same_provider(candidate)
+                || (kind == CompactionKind::RemoteV2
+                    && effective_protocol(candidate) == Some(RelayProtocol::Responses))
+        };
+        plan.candidates.retain(checkpoint_candidate);
+        plan.waiting.retain(|item| checkpoint_candidate(&item.candidate));
         if plan.candidates.is_empty() && plan.waiting.is_empty() {
             return fallback(Fallback::Checkpoint);
         }
@@ -325,7 +334,7 @@ pub async fn open(
     let (model, reason) = match decision {
         Decision::NotApplicable => {
             return Ok((
-                Box::pin(pipeline::open(settings, main_plan, request)).await?,
+                pipeline::open(settings, main_plan, request).await?,
                 Vec::new(),
             ));
         }
@@ -378,7 +387,7 @@ pub async fn open(
     if reason != Fallback::Failed {
         log(agent, &model, Some(reason), None);
     }
-    let outcome = Box::pin(pipeline::open(settings, main_plan, request)).await?;
+    let outcome = pipeline::open(settings, main_plan, request).await?;
     Ok((outcome, vec![fallback_reason(reason, &model)]))
 }
 

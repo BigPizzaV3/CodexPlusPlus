@@ -71,7 +71,7 @@ pub async fn bridge_request(payload: Value) -> anyhow::Result<Value> {
             "catalog": commands::weixin_connect_catalog().await,
         })),
         "projects" => {
-            let mut value = commands::weixin_connect_projects_impl(None, None)
+            let mut value = commands::weixin_connect_projects(None, None)
                 .await
                 .map_err(anyhow::Error::msg)?;
             value["status"] = json!("ok");
@@ -107,7 +107,7 @@ fn state() -> anyhow::Result<Value> {
 fn save(patch: &Value) -> anyhow::Result<Value> {
     let mut settings = SettingsStore::default().load()?;
     page::apply_page_settings(&mut settings, patch)?;
-    let result = commands::save_settings_impl(settings, None, None);
+    let result = commands::save_settings(settings, None, None);
     if result.status != "ok" {
         anyhow::bail!("{}", result.message);
     }

@@ -4001,11 +4001,12 @@ fn write_codex_live_atomic_with_writer_and_settings(
             let config_text = prepare_live_app_settings(home, config_text, &mut released_gate)?;
             let config_text = preserve_live_marketplace_configs(home, &config_text)?;
             let mut doc = parse_toml_document(&config_text)?;
+            repair_flattened_hook_array_tables(&mut doc);
             let live = read_optional_text(&config_path)?;
             let had_managed = parse_toml_document(&live)
                 .is_ok_and(|live| live.get("model_providers").and_then(|providers| providers.get(MANAGED_SESSION_PROVIDER)).is_some());
             sync_managed_session_provider(&mut doc, had_managed);
-            crate::extension_hooks::repair_dispatch_groups(&mut doc);
+            repair_flattened_hook_array_tables(&mut doc);
             let rendered = ensure_trailing_newline(doc.to_string());
             let projected = match default_settings {
                 Some(settings) => crate::native_auth::project_native_auth_config_for_settings(
@@ -4773,6 +4774,46 @@ fn normalize_config_text_for_write(config_text: &str) -> String {
     config_text.trim_start_matches('\u{feff}').to_string()
 }
 
+/// 修复旧写入链路把 `[[hooks.Event]]` 压成 `[hooks.Event]` 的形状。
+///
+/// TOML 允许直接声明 `[[hooks.Event.hooks]]`，这会把缺失的父级隐式建成普通表。
+/// Codex 的 hooks schema 要求事件本身是数组表，所以落盘前把这种可识别的残形
+/// 包回一个数组表。`hooks.state` 是普通表，保持原样。
+pub(crate) fn repair_flattened_hook_array_tables(doc: &mut DocumentMut) -> bool {
+    let Some(hooks) = doc.get_mut("hooks").and_then(Item::as_table_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for (key, item) in hooks.iter_mut() {
+        let event = key.get();
+        let Item::Table(table) = item else { continue };
+        if event == "state" {
+            continue;
+        }
+        let Some(actions) = table.get("hooks").filter(|a| a.is_array_of_tables() || a.is_array()) else {
+            continue;
+        };
+        if table.is_implicit() {
+            // 不为不完整的孤立动作猜测分组，留给写入前校验拒绝。
+            if table.len() != 1 || !crate::extension_hooks::can_restore_hook_actions(actions, event) {
+                continue;
+            }
+            if let Some(position) = actions.as_array_of_tables()
+                .and_then(|a| a.get(0))
+                .and_then(toml_edit::Table::position)
+            {
+                table.set_position(position);
+            }
+            table.set_implicit(false);
+        }
+        let mut groups = toml_edit::ArrayOfTables::new();
+        groups.push(std::mem::take(table));
+        *item = Item::ArrayOfTables(groups);
+        changed = true;
+    }
+    changed
+}
+
 /// 用 live 的键补齐 target 里缺的键，不覆盖 target 已有的值。
 fn fill_missing_toml_item(target: &mut Item, source: &Item) {
     if let Some(source_table) = source.as_table_like() {
@@ -5129,6 +5170,7 @@ fn prepare_live_app_settings(
 ) -> anyhow::Result<String> {
     let normalized = normalize_config_text_for_write(config_text);
     let mut target_doc = parse_toml_document(&normalized)?;
+    repair_flattened_hook_array_tables(&mut target_doc);
     remove_unsupported_approval_policies(&mut target_doc);
     let live_text = read_optional_text(&home.join("config.toml"))?;
     if live_text.trim().is_empty() {
@@ -5212,6 +5254,7 @@ fn prepare_live_app_settings(
     preserve_live_hook_definitions(&mut target_doc, &live_doc);
     remove_unsupported_approval_policies(&mut target_doc);
     preserve_live_hook_state(&mut target_doc, &live_doc);
+    repair_flattened_hook_array_tables(&mut target_doc);
     let context_usage_configured = target_doc
         .get("desktop")
         .and_then(Item::as_table)
@@ -10567,8 +10610,6 @@ cwd = \"/tmp\"
         assert_eq!(doc["model"].as_str(), Some("b"));
     }
 
-    /// 回归真实故障：数组表父表头与它的子表头被切块逻辑拆开后，子表片段单独解析
-    /// 会把父级隐式降级成普通表，合并时整棵数组表被覆盖，外层表头不再打印。
     #[test]
     fn relay_keeps_live_hook_arrays_and_trust_state() {
         let live: DocumentMut = r#"[hooks.state.'example:0']
@@ -10656,6 +10697,8 @@ command = "post"
         }
     }
 
+    /// 回归真实故障：数组表父表头与它的子表头被切块逻辑拆开后，子表片段单独解析
+    /// 会把父级隐式降级成普通表，合并时整棵数组表被覆盖，外层表头不再打印。
     #[test]
     fn normalize_duplicate_toml_text_keeps_array_table_parent_headers() {
         let contents = "\
@@ -10692,6 +10735,36 @@ command = \"pwsh -File end.ps1\"
         for header in ["[[hooks.UserPromptSubmit]]", "[[hooks.Stop]]", "[[hooks.SessionEnd]]"] {
             assert!(normalized.contains(header), "missing outer array-table header {header}");
         }
+    }
+
+    #[test]
+    fn repair_flattened_hook_array_tables_round_trips_with_state_and_multiple_events() {
+        let contents = r#"[hooks]
+[hooks.state.'session:0']
+trusted_hash = "sha256:fixture"
+
+[[hooks.Stop.hooks]]
+type = "command"
+command = "stop"
+
+[[hooks.PostModelRequest.hooks]]
+type = "command"
+command = "post"
+
+[[hooks.PostModelRequest.hooks]]
+type = "command"
+command = "post-2"
+"#;
+        let mut doc = contents.parse::<DocumentMut>().unwrap();
+        repair_flattened_hook_array_tables(&mut doc);
+        let rendered = doc.to_string();
+        let round_trip = rendered.parse::<DocumentMut>().expect("repaired TOML must parse");
+        assert_eq!(round_trip["hooks"]["state"]["session:0"]["trusted_hash"].as_str(), Some("sha256:fixture"));
+        assert_eq!(round_trip["hooks"]["Stop"].as_array_of_tables().unwrap().len(), 1);
+        assert_eq!(round_trip["hooks"]["PostModelRequest"].as_array_of_tables().unwrap().len(), 1);
+        assert_eq!(round_trip["hooks"]["PostModelRequest"][0]["hooks"].as_array_of_tables().unwrap().len(), 2);
+        assert!(rendered.contains("[[hooks.Stop]]"));
+        assert!(rendered.contains("[[hooks.PostModelRequest]]"));
     }
 
     #[test]

@@ -425,35 +425,21 @@ fn is_dispatch_hook(hook: &Item, event: &str, expected: Option<&str>) -> bool {
             }))
 }
 
-/// 供应商写回和拓展同步共用。此处没有当前程序路径，必须核对完整的分发标记。
-pub(crate) fn repair_dispatch_groups(doc: &mut DocumentMut) -> bool {
-    let Some(hooks) = doc.get_mut("hooks").and_then(Item::as_table_mut) else {
-        return false;
-    };
-    let mut changed = false;
-    for &event in EXTENSION_HOOK_EVENTS {
-        let Some(groups) = hooks.get_mut(event) else { continue };
-        // #4045: 丢失 [[hooks.Event]] 后，TOML 仍合法，但事件变成了隐式父表。
-        // 仅恢复可唯一识别的单条分发命令，不猜测用户钩子的分组或 matcher。
-        if let Some(group) = groups.as_table()
-            && group.is_implicit()
-            && group.len() == 1
-            && let Some(actions) = group.get("hooks").and_then(Item::as_array_of_tables)
-            && actions.len() == 1
-            && is_dispatch_hook(&group["hooks"][0], event, None)
-        {
-            let mut restored = group.clone();
-            restored.set_implicit(false);
-            if let Some(position) = actions.get(0).and_then(Table::position) {
-                restored.set_position(position);
-            }
-            let mut array = ArrayOfTables::new();
-            array.push(restored);
-            *groups = Item::ArrayOfTables(array);
-            changed = true;
+/// 缺失父表时允许恢复普通命令。疑似分发命令须能唯一确认归属，
+/// 否则重新分组后同步可能误删用户命令。
+pub(crate) fn can_restore_hook_actions(actions: &Item, event: &str) -> bool {
+    let count = array_len(actions);
+    let suffix = format!(" {HOOK_FLAG} {event}");
+    count > 0 && (0..count).all(|index| {
+        let action = &actions[index];
+        let Some(command) = action.get("command").and_then(Item::as_str) else {
+            return false;
+        };
+        if command.ends_with(&suffix) {
+            return count == 1 && is_dispatch_hook(action, event, None);
         }
-    }
-    changed
+        action.get("type").and_then(Item::as_str) == Some("command") && !command.trim().is_empty()
+    })
 }
 
 /// 纯转换：让 config.toml 里本工具的分发条目与 `events` 一致。别的钩子原样保留。
@@ -465,6 +451,7 @@ fn sync_hook_entries(contents: &str, executable: &Path, events: &[&str]) -> anyh
     let mut document = contents
         .parse::<DocumentMut>()
         .map_err(|_| anyhow::anyhow!("Codex 配置不是有效 TOML，未修改"))?;
+    let mut changed = crate::relay_config::repair_flattened_hook_array_tables(&mut document);
     if document.get("hooks").is_none() {
         if events.is_empty() {
             return Ok((contents.to_string(), Vec::new()));
@@ -473,7 +460,6 @@ fn sync_hook_entries(contents: &str, executable: &Path, events: &[&str]) -> anyh
         hooks.set_implicit(true);
         document.insert("hooks", Item::Table(hooks));
     }
-    let mut changed = repair_dispatch_groups(&mut document);
     let hooks = document
         .get_mut("hooks")
         .and_then(Item::as_table_like_mut)
@@ -782,8 +768,8 @@ command = "python3 guard.py"
         let valid = sync_config_text(original, exe, &events).unwrap();
         let broken = valid.replace("[[hooks.Stop]]", "").replace("[[hooks.PostModelRequest]]", "");
         let mut snapshot: DocumentMut = broken.parse().unwrap();
-        assert!(repair_dispatch_groups(&mut snapshot));
-        assert!(!repair_dispatch_groups(&mut snapshot));
+        assert!(crate::relay_config::repair_flattened_hook_array_tables(&mut snapshot));
+        assert!(!crate::relay_config::repair_flattened_hook_array_tables(&mut snapshot));
         assert!(snapshot["hooks"]["Stop"].is_array_of_tables());
         let (fixed, added) = sync_hook_entries(&broken, exe, &events).unwrap();
         assert!(added.is_empty());
@@ -808,7 +794,8 @@ command = "python3 guard.py"
         let dispatch = dispatch_command(exe, "Stop").unwrap();
         let unmarked = format!("[[hooks.Stop.hooks]]\ntype = 'command'\ncommand = {dispatch:?}\n");
         let mixed = format!("{unmarked}timeout = 120\nstatusMessage = '{STATUS_MESSAGE}'\n{input}");
-        for config in [input, unmarked.as_str(), mixed.as_str()] {
+        let incomplete = input.replace("type = 'command'\n", "");
+        for config in [incomplete.as_str(), unmarked.as_str(), mixed.as_str()] {
             assert_eq!(sync_config_text(config, exe, &[]).unwrap(), config);
             assert!(sync_config_text(config, exe, &["Stop"]).is_err());
         }
@@ -852,6 +839,22 @@ command = "another"
         assert_eq!(array_len(&group["hooks"]), 2);
         assert_eq!(group["hooks"][0]["command"].as_str(), Some("echo --codex-plus-hook Stop"));
         assert_eq!(group["hooks"][1]["command"].as_str(), Some("another"));
+    }
+
+    #[test]
+    fn sync_repairs_flattened_hook_parent_before_writing() {
+        let contents = r#"[hooks]
+[[hooks.Stop.hooks]]
+type = "command"
+command = "old"
+"#;
+        let updated = sync_config_text(contents, Path::new("/opt/Codex++"), &["Stop"]).unwrap();
+        let document: DocumentMut = updated.parse().unwrap();
+        assert!(document["hooks"]["Stop"].as_array_of_tables().is_some());
+        assert!(updated.contains("[[hooks.Stop]]"));
+        assert!(updated.contains("/opt/Codex++"));
+        assert_eq!(document["hooks"]["Stop"][0]["hooks"][0]["command"].as_str(), Some("old"));
+        assert_eq!(sync_config_text(&updated, Path::new("/opt/Codex++"), &["Stop"]).unwrap(), updated);
     }
 
     #[test]

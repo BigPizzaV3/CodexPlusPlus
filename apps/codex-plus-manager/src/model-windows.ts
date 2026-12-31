@@ -79,22 +79,22 @@ export function modelMapKeyFromRowName(rowName: string): string {
   return modelSlugFromRowName(rowName.trim());
 }
 
-/// 按模型查 map：先按归一化 key 查，再依次回退到原始行名、大小写不敏感匹配。
+/// 按模型查 map：先按原始行名查，再按去后缀后的规范 key 查，最后做大小写不敏感匹配。
 ///
 /// 回退分支专门吃历史数据——旧版本保存过的 key 可能是带后缀的行名原样，直接
-/// 丢掉会让用户已配好的值看起来「被重置」。
+/// 丢掉会让用户已配好的值看起来「被重置」。兼容回退与 Rust lookup_model_map 一致：
+/// 已存的 key 也剥掉窗口后缀，并按键排序后取第一个。
 export function lookupModelMapEntry<T>(
   map: Record<string, T>,
   modelName: string,
 ): T | undefined {
   const raw = modelName.trim();
   if (!raw) return undefined;
-  const slug = modelSlugFromRowName(raw);
-  const direct = map[slug] ?? map[raw];
+  const { canonicalSlug, key: lower } = parseModelRowName(raw);
+  const direct = map[raw] ?? map[canonicalSlug];
   if (direct !== undefined) return direct;
-  const lower = slug.toLowerCase();
-  for (const [key, value] of Object.entries(map)) {
-    if (key.toLowerCase() === lower) return value;
+  for (const key of Object.keys(map).sort()) {
+    if (modelMetadataKey(key) === lower) return map[key];
   }
   return undefined;
 }

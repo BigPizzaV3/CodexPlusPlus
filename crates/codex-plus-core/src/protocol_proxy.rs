@@ -4067,6 +4067,28 @@ fn is_closed_before_response(error: &reqwest::Error) -> bool {
     false
 }
 
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    fn abort(&self) {
+        if let Some(handle) = &self.0 {
+            handle.abort();
+        }
+    }
+
+    async fn join(mut self) -> Result<T, tokio::task::JoinError> {
+        self.0.take().expect("upstream request task missing").await
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = &self.0 {
+            handle.abort();
+        }
+    }
+}
+
 pub async fn send_upstream_request_with_header_timeout(
     request: reqwest::RequestBuilder,
     timeout: impl Into<Option<Duration>>,
@@ -4104,10 +4126,20 @@ pub async fn send_upstream_request_with_header_timeout(
             }
         };
         crate::gateway::pipeline::before_upstream_send()?;
+        let mut execution = AbortOnDrop(Some(tokio::spawn(async move {
+            client.execute(request).await
+        })));
         let execute_result = match attempt_timeout {
-            Some(limit) => match tokio::time::timeout(limit, client.execute(request)).await {
-                Ok(result) => result,
+            Some(limit) => match tokio::time::timeout(
+                limit,
+                execution.0.as_mut().expect("upstream request task missing"),
+            )
+            .await
+            {
+                Ok(Ok(result)) => result,
+                Ok(Err(error)) => return Err(anyhow::anyhow!("上游请求任务失败：{error}")),
                 Err(_) => {
+                    execution.abort();
                     record_attempt(None);
                     return Err(anyhow::anyhow!(
                         "上游请求超过 {} 秒未返回响应头",
@@ -4115,7 +4147,10 @@ pub async fn send_upstream_request_with_header_timeout(
                     ));
                 }
             },
-            None => client.execute(request).await,
+            None => match execution.join().await {
+                Ok(result) => result,
+                Err(error) => return Err(anyhow::anyhow!("上游请求任务失败：{error}")),
+            },
         };
         record_attempt(execute_result.as_ref().ok().map(|response| response.status().as_u16()));
         match execute_result {
@@ -5078,12 +5113,8 @@ fn upstream_compaction_item_count(body: &[u8], content_type: &str) -> Option<usi
     json_compaction_count(&json)
 }
 
-fn compaction_input_rejected(status_code: u16, body: &[u8]) -> bool {
-    if status_code != 400 && status_code != 422 {
-        return false;
-    }
-    // 只读取错误本身，避免回显请求中的 trigger 让无关参数错误触发降级。
-    let text = match serde_json::from_slice::<Value>(body) {
+fn input_rejection_error_text(body: &[u8]) -> String {
+    match serde_json::from_slice::<Value>(body) {
         Ok(json) => {
             let error = json.get("error").unwrap_or(&json);
             [
@@ -5099,36 +5130,76 @@ fn compaction_input_rejected(status_code: u16, body: &[u8]) -> bool {
         }
         Err(_) => String::from_utf8_lossy(body).into_owned(),
     }
-    .to_ascii_lowercase();
+    .to_ascii_lowercase()
+}
+
+fn unsupported_input_rejection(text: &str, marker: &str) -> bool {
+    let unrecognized = text.contains("unknown")
+        || text.contains("unrecognized")
+        || text.contains("unsupported")
+        || text.contains("unexpected")
+        || text.contains("not supported")
+        || text.contains("only supported")
+        || text.contains("only available")
+        || text.contains("not available on")
+        || text.contains("invalid type")
+        || text.contains("invalid_type")
+        || text.contains("additional propert");
+    text.contains(marker) && unrecognized
+}
+
+pub(crate) fn compaction_input_rejected(status_code: u16, body: &[u8]) -> bool {
+    if status_code != 400 && status_code != 422 {
+        return false;
+    }
+    // 只读取错误本身，避免回显请求中的 trigger 让无关参数错误触发降级。
+    let text = input_rejection_error_text(body);
     // #3101：ChatGPT 订阅共享（「ChatGPT API」上游，api.openai.com + ChatGPT 登录）按白名单收输入项，
     // compaction_trigger 不在其中；报错只列白名单、不点名被拒的项，只能按错误码认。
     // 这里只用于带 trigger 的探测请求：若真正被拒的是历史里别的项，降级重发后上游会再报同样的错，原样交回。
     if text.contains("subscription_sharing_unsupported_capability") {
         return true;
     }
-    let unrecognized = text.contains("unknown")
-        || text.contains("unrecognized")
-        || text.contains("unsupported")
-        || text.contains("unexpected")
-        || text.contains("not supported")
-        || text.contains("invalid type")
-        || text.contains("invalid_type")
-        || text.contains("additional propert");
-    text.contains(COMPACTION_TRIGGER_TYPE) && unrecognized
+    unsupported_input_rejection(&text, COMPACTION_TRIGGER_TYPE)
+}
+
+/// 只把明确拒收客户端延迟加载工具的上游错误交给模型组切换，避免把普通 400 当成可恢复错误。
+pub(crate) fn tool_search_input_rejected(status_code: u16, body: &[u8]) -> bool {
+    if status_code != 400 && status_code != 422 {
+        return false;
+    }
+    unsupported_input_rejection(&input_rejection_error_text(body), "tool_search")
 }
 
 #[cfg(test)]
 mod compaction_input_rejected_tests {
-    use super::compaction_input_rejected;
+    use super::{compaction_input_rejected, tool_search_input_rejected};
 
     /// #3371：Kimi Code 官方 Responses 拒收 compaction_trigger 时的错误正文。
     const KIMI_COMPACTION_TRIGGER_REJECTION: &[u8] = br#"{"error":{"code":"invalid_request_error","message":"invalid_request_error: invalid_request_error: input.8: item type \"compaction_trigger\" is not supported","type":"invalid_request_error"}}"#;
+    const VERCEL_COMPACTION_TRIGGER_REJECTION: &[u8] = br#"{"error":{"type":"invalid_request_error","message":"Model \"deepseek/deepseek-v4.1-flash-1214\" is not available on OpenAI; input items of type \"compaction\" and \"compaction_trigger\" are only supported for OpenAI-routed models"}}"#;
 
     #[test]
     fn kimi_official_compaction_trigger_rejection_is_recognized() {
         assert!(compaction_input_rejected(400, KIMI_COMPACTION_TRIGGER_REJECTION));
         assert!(compaction_input_rejected(422, KIMI_COMPACTION_TRIGGER_REJECTION));
         assert!(!compaction_input_rejected(401, KIMI_COMPACTION_TRIGGER_REJECTION));
+    }
+
+    #[test]
+    fn third_party_only_supported_compaction_rejection_is_recognized() {
+        assert!(compaction_input_rejected(400, VERCEL_COMPACTION_TRIGGER_REJECTION));
+        assert!(compaction_input_rejected(422, VERCEL_COMPACTION_TRIGGER_REJECTION));
+        assert!(!compaction_input_rejected(400, br#"{"error":{"message":"only supported for this request"}}"#));
+    }
+
+    #[test]
+    fn tool_search_rejection_is_recognized_without_matching_unrelated_errors() {
+        let body = br#"{"error":{"message":"tools[3].type tool_search is not supported by this Responses model"}}"#;
+        assert!(tool_search_input_rejected(400, body));
+        assert!(tool_search_input_rejected(422, body));
+        assert!(!tool_search_input_rejected(400, br#"{"error":{"message":"tool_search is required"}}"#));
+        assert!(!tool_search_input_rejected(401, body));
     }
 }
 
@@ -6148,15 +6219,15 @@ pub async fn open_responses_proxy_request_with_settings_for_path_and_session_hea
 ///
 /// 协议转换（Responses → Chat / Anthropic）、官方登录、exec 兼容等与普通代理路径
 /// 完全相同；不读当前供应商，也不推进 Codex 的全局轮转状态。
-pub async fn open_responses_proxy_request_for_relay(
-    body: &str,
+pub fn open_responses_proxy_request_for_relay<'a>(
+    body: &'a str,
     settings: crate::settings::BackendSettings,
     forced: ForcedRelay,
-    original_user_agent: Option<&str>,
-    request_path: &str,
-    session_headers: ProxySessionHeaders<'_>,
-    live_request_id: Option<&str>,
-) -> anyhow::Result<UpstreamProxyResponse> {
+    original_user_agent: Option<&'a str>,
+    request_path: &'a str,
+    session_headers: ProxySessionHeaders<'a>,
+    live_request_id: Option<&'a str>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<UpstreamProxyResponse>> + Send + 'a>> {
     open_responses_proxy_request_with_settings_and_user_agent(
         body,
         settings,
@@ -6167,14 +6238,36 @@ pub async fn open_responses_proxy_request_for_relay(
         live_request_id,
         Some(forced),
     )
-    .await
 }
 
 /// 拓展的失败重试（gateway.error）最多让同一个请求重发几次。
 const EXTENSION_RETRY_LIMIT: usize = 3;
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn open_responses_proxy_request_with_settings_and_user_agent(
+pub(crate) fn open_responses_proxy_request_with_settings_and_user_agent<'a>(
+    body: &'a str,
+    settings: crate::settings::BackendSettings,
+    original_user_agent: Option<&'a str>,
+    request_path: &'a str,
+    beta_features: Option<&'a str>,
+    session_headers: ProxySessionHeaders<'a>,
+    live_request_id: Option<&'a str>,
+    forced: Option<ForcedRelay>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<UpstreamProxyResponse>> + Send + 'a>> {
+    Box::pin(open_responses_proxy_request_with_settings_and_user_agent_inner(
+        body,
+        settings,
+        original_user_agent,
+        request_path,
+        beta_features,
+        session_headers,
+        live_request_id,
+        forced,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn open_responses_proxy_request_with_settings_and_user_agent_inner(
     body: &str,
     settings: crate::settings::BackendSettings,
     original_user_agent: Option<&str>,
@@ -6789,6 +6882,13 @@ async fn open_responses_proxy_request_once(
             if !(has_more_candidates && !strict_aggregate_model) {
                 native_compaction_degraded = degrade_native_compaction_history(&mut logical_body);
             }
+        }
+        // 跨供应商的 Responses 文本压缩也不能把原供应商签发的 checkpoint 原样交给压缩模型。
+        // 该分支只由 gateway::compaction_model 在确认需要明文摘要时打开，因此同供应商原生
+        // 压缩和普通 Responses 请求仍保留原 checkpoint。
+        if text_compaction && !via_gateway {
+            native_compaction_degraded =
+                degrade_native_compaction_history(&mut logical_body);
         }
         if native_compaction_degraded > 0 {
             log_foreign_compaction_dropped(&relay, native_compaction_degraded, "bridge_placeholder");
@@ -19386,9 +19486,9 @@ pub(crate) mod response_compatibility_tests {
         });
         let log = crate::launcher::ProxyRequestLog::begin("POST", "/responses", Some(&request), None);
         let body = request.to_string();
-        let open = Box::pin(open_responses_proxy_request_with_settings_and_user_agent(
+        let open = open_responses_proxy_request_with_settings_and_user_agent(
             &body, settings, None, "/responses", None, ProxySessionHeaders::default(), Some(&log.entry.id), None,
-        ));
+        );
         let cancel = async {
             let (mut socket, _) = listener.accept().await.unwrap();
             socket.read_exact(&mut [0; 1]).await.unwrap();

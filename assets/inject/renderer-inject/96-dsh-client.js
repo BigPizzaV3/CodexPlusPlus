@@ -568,12 +568,16 @@
          * signal 取消或迭代提前结束时关掉流。
          */
         open(channel, endpoint, payload, signal, uplink, finishUplink) {
-          return (async function* () {
+          let opening;
+          const ensureOpening = () => {
+            return opening ||= Promise.resolve(ctx.backend.call("rpcOpen", { channel, endpoint, payload }, { timeout: 120000 }));
+          };
+          const stream = (async function* () {
             if (signal?.aborted || !stillActive()) {
               finishUplink?.();
               return;
             }
-            const opening = Promise.resolve(ctx.backend.call("rpcOpen", { channel, endpoint, payload }, { timeout: 120000 }));
+            ensureOpening();
             let opened;
             let closed = false;
             let closing;
@@ -592,7 +596,7 @@
               wakePull?.();
               finishUplink?.();
               // 取消时可能还没有流 id；销毁实例也要等迟到的 id 关闭后再释放后台。
-              closing = (opened ? closeOpened(opened) : opening.then(closeOpened)).catch(() => {});
+              closing = (opened ? closeOpened(opened) : opening ? opening.then(closeOpened) : Promise.resolve()).catch(() => {});
               // 取消后消费者未必再调用 next()，立即解绑销毁回调。
               revoke?.();
               return closing;
@@ -665,6 +669,26 @@
             }
             if (uplinkError) throw uplinkError;
           })();
+          let started = false;
+          const start = () => {
+            if (!started && !signal?.aborted && stillActive()) {
+              started = true;
+              ensureOpening();
+            }
+          };
+          return {
+            next(...args) {
+              start();
+              return stream.next(...args);
+            },
+            return(...args) {
+              return stream.return(...args);
+            },
+            throw(...args) {
+              return stream.throw(...args);
+            },
+            [Symbol.asyncIterator]() { return this; },
+          };
         },
       },
       reconnect() {},

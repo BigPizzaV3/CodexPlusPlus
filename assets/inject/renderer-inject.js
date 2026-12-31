@@ -8180,11 +8180,16 @@
         Promise.resolve(sendCodexPlusDiagnostic("extension.kernel_failure", detail)).catch(() => {});
         return;
       }
-      if (typeof codexPlusHostBridge === "function") {
-        codexPlusHostBridge("/diagnostics/log", {
+      const bridge = typeof codexPlusHostBridge === "function"
+        ? codexPlusHostBridge
+        : typeof window.__codexSessionDeleteBridge === "function"
+          ? (path, payload) => window.__codexSessionDeleteBridge(path, payload)
+          : null;
+      if (bridge) {
+        Promise.resolve(bridge("/diagnostics/log", {
           event: "extension.kernel_failure",
           detail,
-        })?.catch?.(() => {});
+        })).catch(() => {});
       }
     } catch {}
   }
@@ -15189,6 +15194,8 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
   const codexPlusStatsigUltraSliderGateId = "1186680773";
   const codexPlusStatsigUltraSliderSettingKey = "show-ultra-in-model-picker-slider";
   const codexPlusStatsigUltraSliderStorageKey = "codex-plus-ultra-slider-gate";
+  const codexPlusStatsigPersistentSliderSettingKey = "show-persistent-in-model-picker-slider";
+  const codexPlusStatsigPersistentSliderStorageKey = "codex-plus-persistent-slider-gate";
   const codexPlusStatsigUltraSliderSyncRetryDelays = [800, 2000, 5000];
   /**
    * 虚拟账号（acc-local）下固定关闭的两个云端 Work 开关（#3904）：
@@ -15245,12 +15252,42 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     return enabled;
   }
 
+  function codexPlusStatsigPersistentSliderEnabled() {
+    if (typeof window.__codexPlusStatsigPersistentSliderEnabled === "boolean") {
+      return window.__codexPlusStatsigPersistentSliderEnabled;
+    }
+    let cached = false;
+    try {
+      cached = window.localStorage?.getItem?.(codexPlusStatsigPersistentSliderStorageKey) === "1";
+    } catch {}
+    window.__codexPlusStatsigPersistentSliderEnabled = cached;
+    return cached;
+  }
+
+  function codexPlusStatsigSetPersistentSliderEnabled(next, { notify = true } = {}) {
+    const enabled = next === true;
+    window.__codexPlusStatsigPersistentSliderEnabled = enabled;
+    try {
+      if (enabled) window.localStorage?.setItem?.(codexPlusStatsigPersistentSliderStorageKey, "1");
+      else window.localStorage?.removeItem?.(codexPlusStatsigPersistentSliderStorageKey);
+    } catch {}
+    if (notify) codexPlusStatsigOverridesTick();
+    return enabled;
+  }
+
   /** Ultra 滑块自动联动是否生效（不依赖 statsigOverrides 总开关，但受全局增强总开关约束）。 */
   function codexPlusStatsigUltraSliderActive() {
     if (typeof codexPlusBackendSettings === "object" && codexPlusBackendSettings && codexPlusBackendSettings.enhancementsEnabled === false) {
       return false;
     }
     return codexPlusStatsigUltraSliderEnabled() === true;
+  }
+
+  function codexPlusStatsigPersistentSliderActive() {
+    if (typeof codexPlusBackendSettings === "object" && codexPlusBackendSettings && codexPlusBackendSettings.enhancementsEnabled === false) {
+      return false;
+    }
+    return codexPlusStatsigPersistentSliderEnabled() === true;
   }
 
   function codexPlusStatsigOverrideClients() {
@@ -15348,7 +15385,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     let active;
     if (codexPlusStatsigOverridesEnabled()) {
       active = { ...codexPlusStatsigGateOverrides() };
-    } else if (codexPlusStatsigUltraSliderActive()) {
+    } else if (codexPlusStatsigUltraSliderActive() || codexPlusStatsigPersistentSliderEnabled()) {
       active = { [codexPlusStatsigUltraSliderGateId]: true };
     } else {
       active = {};
@@ -15640,7 +15677,8 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
         if (!readOk || !atoms || typeof atoms !== "object") return false;
         // 若异步读取期间用户已手动拨动过开关，以较新的用户操作为准。
         if (epoch !== codexPlusStatsigUltraSliderEpoch) return true;
-        codexPlusStatsigSetUltraSliderEnabled(atoms[codexPlusStatsigUltraSliderSettingKey] === true);
+        codexPlusStatsigSetUltraSliderEnabled(atoms[codexPlusStatsigUltraSliderSettingKey] === true, { notify: false });
+        codexPlusStatsigSetPersistentSliderEnabled(atoms[codexPlusStatsigPersistentSliderSettingKey] === true);
         return true;
       },
       () => false,
@@ -24814,6 +24852,7 @@ ${key} = ${value}`]);
     bindingFromDraft: () => bindingFromDraft,
     blankBinding: () => blankBinding,
     cacheHitRate: () => cacheHitRate,
+    cacheWriteKnown: () => cacheWriteKnown,
     canReorderGroupMembers: () => canReorderGroupMembers,
     codexWebsocketPresentation: () => codexWebsocketPresentation,
     compactionNote: () => compactionNote,
@@ -24925,6 +24964,7 @@ ${key} = ${value}`]);
     subscriptionBlockReason: () => subscriptionBlockReason,
     toGatewayPreset: () => toGatewayPreset,
     toggleFavoriteModel: () => toggleFavoriteModel,
+    uncachedInputTokens: () => uncachedInputTokens,
     unlistedModels: () => unlistedModels,
     usageDayStats: () => usageDayStats,
     usageProviderLabel: () => usageProviderLabel,
@@ -26542,7 +26582,15 @@ ${count + 1}`;
     return `${currencySymbol(currency)}${formatted}`;
   }
   function cacheHitRate(counts) {
+    if (counts.cachedTokensKnownCalls !== void 0 && counts.cachedTokensKnownCalls > 0 && counts.cachedTokensKnownCalls < counts.calls) return null;
+    if (counts.cachedTokensKnownCalls === 0 && counts.calls > 0) return null;
     return counts.inputTokens > 0 ? counts.cachedTokens / counts.inputTokens : null;
+  }
+  function uncachedInputTokens(counts) {
+    return Math.max(0, counts.inputTokens - counts.cachedTokens - (counts.cacheWriteTokens ?? 0));
+  }
+  function cacheWriteKnown(counts) {
+    return counts.cacheWriteKnownCalls === void 0 ? (counts.cacheWriteTokens ?? 0) > 0 : counts.cacheWriteKnownCalls > 0;
   }
   function averageDuration(counts) {
     return counts.timedCalls ? (counts.durationMs ?? 0) / counts.timedCalls : null;
@@ -37617,7 +37665,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
         return [next];
       });
       if (!efforts.length) {
-        return ["low", "medium", "high", "xhigh", "max", "ultra"].map((reasoningEffort) => ({ reasoningEffort, description: `${reasoningEffort} effort` }));
+        return ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"].map((reasoningEffort) => ({ reasoningEffort, description: `${reasoningEffort} effort` }));
       }
       const hasMax = efforts.some((e) => e.reasoningEffort === "max");
       const hasUltra = efforts.some((e) => e.reasoningEffort === "ultra");
@@ -37630,7 +37678,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       }
       return efforts;
     }
-    return ["low", "medium", "high", "xhigh", "max", "ultra"].map((reasoningEffort) => ({ reasoningEffort, description: `${reasoningEffort} effort` }));
+    return ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"].map((reasoningEffort) => ({ reasoningEffort, description: `${reasoningEffort} effort` }));
   }
 
   function applyCodexPlusModelMetadata(descriptor, modelName) {
@@ -49152,6 +49200,9 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
 
   /** 单次调用的默认超时，略短于桥接自身的 26s，让拓展先拿到可读的错误。 */
   const codexPlusExtensionCallTimeoutMs = 26000;
+  function codexPlusBridgeToken() {
+    return typeof codexPlusHostToken === "undefined" ? undefined : codexPlusHostToken;
+  }
 
   /**
    * 只读轮询路由的合并窗口（毫秒）。
@@ -49198,7 +49249,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
   function codexPlusAuthorizeHostBridge() {
     const bridge = window.__codexSessionDeleteBridge;
     const register = bridge?.__codexPlusRegisterHostToken;
-    if (typeof register !== "function" || register(codexPlusHostToken) !== true) return false;
+    if (typeof register !== "function" || register(codexPlusBridgeToken()) !== true) return false;
     try { delete bridge.__codexPlusRegisterHostToken; } catch {}
     return true;
   }
@@ -49207,7 +49258,8 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
   function codexPlusHostBridge(route, payload = {}) {
     const bridge = window.__codexSessionDeleteBridge;
     if (typeof bridge !== "function") return Promise.reject(new Error("Codex 页面尚未连接，请稍后重试"));
-    return Promise.resolve(bridge(route, codexPlusBridgePayload(payload, "host"), codexPlusHostToken, "host"));
+    const body = codexPlusBridgePayload(payload, "host");
+    return Promise.resolve(bridge(route, body, codexPlusBridgeToken(), "host"));
   }
 
   function codexPlusExtensionCallCacheKey(route, payload) {
@@ -49264,14 +49316,17 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
     const bridge = window.__codexSessionDeleteBridge;
     if (typeof bridge !== "function") return Promise.reject(new Error("Codex 页面尚未连接，请稍后重试"));
     const caller = options?.__codexPlusExtensionContext;
-    const scriptKey = caller?.scriptKey || codexPlusCurrentExtensionScriptKey(options);
-    const manifest = caller?.manifest || (scriptKey ? codexPlusExtensionManifest(scriptKey) : null);
+    const scriptKey = caller?.scriptKey || (typeof codexPlusCurrentExtensionScriptKey === "function"
+      ? codexPlusCurrentExtensionScriptKey(options) : "");
+    const manifest = caller?.manifest || (scriptKey && typeof codexPlusExtensionManifest === "function"
+      ? codexPlusExtensionManifest(scriptKey) : null);
     const extensionPayload = codexPlusBridgePayload(payload, "extension", {
       id: caller?.extensionId || manifest?.id || "",
       hasManifest: caller ? caller.hasManifest : Boolean(manifest),
     });
     const windowMs = codexPlusExtensionCoalesceWindowMs.get(route);
-    const privilegedBridge = (bridgeRoute, bridgePayload) => bridge(bridgeRoute, bridgePayload, codexPlusHostToken, "extension");
+    const privilegedBridge = (bridgeRoute, bridgePayload) => bridge(
+      bridgeRoute, bridgePayload, codexPlusBridgeToken(), "extension");
     const cacheKey = windowMs ? codexPlusExtensionCallCacheKey(route, extensionPayload) : "";
     if (!windowMs || !cacheKey) return codexPlusExtensionCallOnce(route, extensionPayload, options, privilegedBridge);
     const now = Date.now();
@@ -51346,7 +51401,11 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       stopBackendIfUnused();
     };
     const backendBridge = async (path, payload) => {
-      const bridge = typeof codexPlusHostBridge === "function" ? codexPlusHostBridge : null;
+      const bridge = typeof codexPlusHostBridge === "function" && typeof codexPlusHostToken !== "undefined"
+        ? codexPlusHostBridge
+        : typeof window.__codexSessionDeleteBridge === "function"
+          ? (bridgePath, bridgePayload) => window.__codexSessionDeleteBridge(bridgePath, bridgePayload)
+          : null;
       if (typeof bridge !== "function") throw new Error("Codex 页面尚未连接，请稍后重试");
       const result = await bridge(path, { key: scriptKey, instance: lease.instance, ...payload });
       if (result?.status === "failed" || result?.error) throw new Error(result.message || result.error || `${path} 调用失败`);
@@ -53372,6 +53431,8 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
     return (typeof codexManagedSessionConnection === "function" && !!codexManagedSessionConnection())
       || (typeof codexRemoteSessionActiveProfile === "function"
         && codexRemoteSessionActiveProfile()?.relayMode === "aggregate")
+      || (typeof codexRemoteSessionProviderOverrideEnabled === "function"
+        && codexRemoteSessionProviderOverrideEnabled())
       || (typeof codexGatewayRecoveryEnabled === "function" && codexGatewayRecoveryEnabled());
   }
 
@@ -53382,8 +53443,12 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
         && codexRemoteSessionActiveProfile()?.relayMode === "aggregate") {
       await loadBackendSettingsState(codexAppServerPreparationTimeoutMs);
     }
-    return typeof applyCodexManagedSessionConnection === "function"
+    let nextParams = typeof applyCodexManagedSessionConnection === "function"
       ? applyCodexManagedSessionConnection("thread/start", params, hostId) : params;
+    if (typeof applyCodexRemoteSessionProviderOverride === "function") {
+      nextParams = applyCodexRemoteSessionProviderOverride("thread/start", nextParams);
+    }
+    return nextParams;
   }
 
   function codexPlusRpcNoteSendRequestContext(frame, result) {
@@ -58007,6 +58072,15 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
     },
     {
       group: "模型与推理",
+      key: "show-persistent-in-model-picker-slider",
+      title: "模型滑块显示 Persistent 档位",
+      description: "在输入框模型推理滑块里露出 Persistent 档位选项。",
+      kind: "boolean",
+      defaultValue: false,
+      hint: "开启后与 Ultra 使用同一模型选择器闸门，并在可用推理强度列表中保留 Persistent；模型目录仍需声明支持该档位。",
+    },
+    {
+      group: "模型与推理",
       key: "enabled-reasoning-efforts",
       title: "可用推理强度档位",
       description: "控制模型选择器里开放的推理强度列表（26.1201 新增 ultra 与 persistent 两档）。",
@@ -58400,6 +58474,12 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
     return next;
   }
 
+  /** 打开 Persistent 滑块开关时，把它补进用户已保存的可用档位列表。 */
+  function codexPlusFeatureLabEnsurePersistentInReasoningEfforts(current) {
+    if (!Array.isArray(current) || current.includes("persistent")) return null;
+    return [...current, "persistent"];
+  }
+
   /** 从 plugin/list 与 plugin/installed 汇总 openai-bundled 市场里的插件状态。 */
   function codexPlusFeatureLabIndexBundledPlugins(listResult, installedResult) {
     const map = new Map();
@@ -58513,7 +58593,10 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       const data = Array.isArray(result?.data) ? result.data : Array.isArray(result) ? result : [];
       for (const raw of data) {
         const feature = codexPlusFeatureLabNormalizeFeature(raw);
-        if (feature && !features.has(feature.name)) features.set(feature.name, feature);
+        // 已移除的开关只保留在 app-server 的历史列表里，不再出现在 Feature Lab。
+        if (feature && feature.stage !== "removed" && !features.has(feature.name)) {
+          features.set(feature.name, feature);
+        }
       }
       const next = typeof result?.nextCursor === "string" && result.nextCursor ? result.nextCursor : null;
       if (!next || next === cursor) break;
@@ -59127,7 +59210,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       </div>
       <div class="cpl-status" role="status"></div>
       <div class="cpl-list"></div>
-      <div class="cpl-note">开发中 / 已弃用的 feature 可能让会话异常或丢失数据；已移除的写入后不一定生效，面板会回读并如实提示。中文说明由 Codex++ 补充，服务端带了说明时以服务端为准。服务端校验的能力（云端任务、真实配额）不受这里影响。</div>
+      <div class="cpl-note">开发中 / 已弃用的 feature 可能让会话异常或丢失数据。中文说明由 Codex++ 补充，服务端带了说明时以服务端为准。服务端校验的能力（云端任务、真实配额）不受这里影响。</div>
     `;
     container.replaceChildren(root);
 
@@ -59148,7 +59231,6 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
         ["beta", "Beta"],
         ["underDevelopment", "开发中"],
         ["deprecated", "已弃用"],
-        ["removed", "已移除"],
       ],
       onChange: (value) => {
         state.stage = value;
@@ -59219,7 +59301,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
         const meta = document.createElement("div");
         meta.className = "cpl-meta";
         const defaultText = feature.defaultEnabled ? "开" : "关";
-        meta.textContent = `默认${defaultText}${feature.stage === "removed" ? " · 已移除，写入后不一定生效" : ""}`;
+        meta.textContent = `默认${defaultText}`;
 
         main.append(title, desc, meta);
         if (feature.pushNote) {
@@ -59252,9 +59334,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       if (next && feature.risky) {
         const answer = await ctx.ask({
           title: `开启「${feature.title}」？`,
-          message: feature.stage === "removed"
-            ? "该 feature 已在当前版本标记为「已移除」：写入后不一定生效，生效的话行为也可能和旧版本不一样。确定要试试吗？"
-            : `该 feature 标记为「${codexPlusFeatureLabStageMeta[feature.stage]?.label || feature.stage}」，可能让会话异常或丢失数据。确定要打开吗？`,
+          message: `该 feature 标记为「${codexPlusFeatureLabStageMeta[feature.stage]?.label || feature.stage}」，可能让会话异常或丢失数据。确定要打开吗？`,
           options: [{ value: "enable", label: "仍然开启" }],
         });
         if (!answer || answer.value !== "enable") return;
@@ -59869,8 +59949,13 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
         });
         if (deleted) delete state.atoms[spec.key];
         else state.atoms[spec.key] = nextValue;
-        if (spec.key === "show-ultra-in-model-picker-slider") {
-          const ultraEnabled = deleted ? spec.defaultValue === true : nextValue === true;
+        if (spec.key === "show-ultra-in-model-picker-slider" || spec.key === "show-persistent-in-model-picker-slider") {
+          const ultraEnabled = spec.key === "show-ultra-in-model-picker-slider"
+            ? (deleted ? spec.defaultValue === true : nextValue === true)
+            : state.atoms["show-ultra-in-model-picker-slider"] === true;
+          const persistentEnabled = spec.key === "show-persistent-in-model-picker-slider"
+            ? (deleted ? spec.defaultValue === true : nextValue === true)
+            : state.atoms["show-persistent-in-model-picker-slider"] === true;
           if (ultraEnabled) {
             // 若用户此前存过不含 ultra 的推理档位列表，自动补入 ultra；未存过或关闭时不动它。
             const nextEfforts = codexPlusFeatureLabEnsureUltraInReasoningEfforts(state.atoms["enabled-reasoning-efforts"]);
@@ -59881,8 +59966,20 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
               } catch {}
             }
           }
+          if (persistentEnabled) {
+            const nextEfforts = codexPlusFeatureLabEnsurePersistentInReasoningEfforts(state.atoms["enabled-reasoning-efforts"]);
+            if (nextEfforts) {
+              try {
+                await codexPlusFeatureLabWritePersistedAtom("enabled-reasoning-efforts", nextEfforts);
+                state.atoms["enabled-reasoning-efforts"] = nextEfforts;
+              } catch {}
+            }
+          }
           if (typeof codexPlusStatsigSetUltraSliderEnabled === "function") {
             codexPlusStatsigSetUltraSliderEnabled(ultraEnabled);
+          }
+          if (typeof codexPlusStatsigSetPersistentSliderEnabled === "function") {
+            codexPlusStatsigSetPersistentSliderEnabled(persistentEnabled);
           }
         }
         setStatus(
@@ -60076,6 +60173,9 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
         state.atoms = atoms || {};
         if (codexPlusFeatureLabLastPersistedAtomsReadOk && typeof codexPlusStatsigSetUltraSliderEnabled === "function") {
           codexPlusStatsigSetUltraSliderEnabled(state.atoms["show-ultra-in-model-picker-slider"] === true);
+        }
+        if (codexPlusFeatureLabLastPersistedAtomsReadOk && typeof codexPlusStatsigSetPersistentSliderEnabled === "function") {
+          codexPlusStatsigSetPersistentSliderEnabled(state.atoms["show-persistent-in-model-picker-slider"] === true);
         }
         state.miniOpen = miniOpen;
         state.accountVisibility = accountVisibility;
@@ -66397,12 +66497,16 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
          * signal 取消或迭代提前结束时关掉流。
          */
         open(channel, endpoint, payload, signal, uplink, finishUplink) {
-          return (async function* () {
+          let opening;
+          const ensureOpening = () => {
+            return opening ||= Promise.resolve(ctx.backend.call("rpcOpen", { channel, endpoint, payload }, { timeout: 120000 }));
+          };
+          const stream = (async function* () {
             if (signal?.aborted || !stillActive()) {
               finishUplink?.();
               return;
             }
-            const opening = Promise.resolve(ctx.backend.call("rpcOpen", { channel, endpoint, payload }, { timeout: 120000 }));
+            ensureOpening();
             let opened;
             let closed = false;
             let closing;
@@ -66421,7 +66525,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
               wakePull?.();
               finishUplink?.();
               // 取消时可能还没有流 id；销毁实例也要等迟到的 id 关闭后再释放后台。
-              closing = (opened ? closeOpened(opened) : opening.then(closeOpened)).catch(() => {});
+              closing = (opened ? closeOpened(opened) : opening ? opening.then(closeOpened) : Promise.resolve()).catch(() => {});
               // 取消后消费者未必再调用 next()，立即解绑销毁回调。
               revoke?.();
               return closing;
@@ -66494,6 +66598,26 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
             }
             if (uplinkError) throw uplinkError;
           })();
+          let started = false;
+          const start = () => {
+            if (!started && !signal?.aborted && stillActive()) {
+              started = true;
+              ensureOpening();
+            }
+          };
+          return {
+            next(...args) {
+              start();
+              return stream.next(...args);
+            },
+            return(...args) {
+              return stream.return(...args);
+            },
+            throw(...args) {
+              return stream.throw(...args);
+            },
+            [Symbol.asyncIterator]() { return this; },
+          };
         },
       },
       reconnect() {},

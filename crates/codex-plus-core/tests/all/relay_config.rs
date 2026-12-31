@@ -65,6 +65,22 @@ fn hook_groups_survive_config_recovery_and_resync() {
 }
 
 #[test]
+fn sync_writes_header_only_repairs_without_duplicating_actions() {
+    use codex_plus_core::extension_hooks::sync_config_text;
+
+    let exe = std::path::Path::new("fixture/codex-plus-plus.exe");
+    let events = ["Stop"];
+    let original = sync_config_text("[hooks]\n", exe, &events).unwrap();
+    let broken = original.replace("[[hooks.Stop]]", "");
+    let fixed = sync_config_text(&broken, exe, &events).unwrap();
+    let doc: toml::Table = fixed.parse().unwrap();
+    let groups = doc["hooks"]["Stop"].as_array().expect("missing Stop header");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["hooks"].as_array().unwrap().len(), 1);
+    assert_eq!(sync_config_text(&fixed, exe, &events).unwrap(), fixed);
+}
+
+#[test]
 fn relay_writes_repaired_dispatch_groups_and_rejects_foreign_orphans() {
     use codex_plus_core::extension_hooks::sync_config_text;
 

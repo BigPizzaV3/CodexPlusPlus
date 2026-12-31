@@ -809,12 +809,6 @@ fn codex_model_metadata(
                 .collect();
             let mut fields = member_fields.first().cloned().unwrap_or_default();
             narrow_search_tool(&mut fields, &member_fields);
-            if members
-                .iter()
-                .any(|(relay, _)| crate::relay_config::upstream_rejects_tool_search(relay))
-            {
-                fields.insert("supports_search_tool".into(), json!(false));
-            }
             fields.insert("display_name".into(), json!(model.clone()));
             fields.insert("visibility".into(), json!("hide"));
             fields.insert("codex_plus_group_id".into(), Value::Null);
@@ -838,10 +832,6 @@ fn codex_model_metadata(
             // 组的推理档位取第一个成员的；Fast 要每个成员都支持才开（#2740）：
             // 请求轮到不支持的那家会被拒。成员一个都对不上时退回按组名生成的通用条目。
             let members = route::model_entry_members(gateway, binding, &model);
-            // 组里任何一家上游不认 tool_search 时都关掉（#2871）。
-            let group_rejects_search = members
-                .iter()
-                .any(|(relay, _)| crate::relay_config::upstream_rejects_tool_search(relay));
             let distinct_providers = members
                 .iter()
                 .map(|(relay, _)| relay.id.as_str())
@@ -914,9 +904,6 @@ fn codex_model_metadata(
             if codex_favorite(gateway, &relays, &model) {
                 fields.insert("codex_plus_favorite".into(), json!(true));
             }
-            if group_rejects_search {
-                fields.insert("supports_search_tool".into(), json!(false));
-            }
             insert_metadata(&mut metadata, model, fields);
             continue;
         }
@@ -951,12 +938,6 @@ fn codex_model_metadata(
                 .collect();
             let mut fields = model_fields(member_entries.first().unwrap_or(&Value::Null));
             fields.insert("codex_plus_group_id".into(), Value::Null);
-            if member_entries
-                .iter()
-                .any(|entry| entry["supports_search_tool"] == json!(false))
-            {
-                fields.insert("supports_search_tool".into(), json!(false));
-            }
             let member_fields: Vec<Map<String, Value>> =
                 member_entries.iter().map(catalog_ui_fields).collect();
             let distinct_providers = members
@@ -965,6 +946,7 @@ fn codex_model_metadata(
                 .collect::<std::collections::HashSet<_>>()
                 .len();
             narrow_chat_tools(&mut fields, &member_fields);
+            narrow_search_tool(&mut fields, &member_fields);
             narrow_image_capability(&mut fields, &member_fields);
             narrow_max_output_tokens(&mut fields, &member_fields);
             narrow_multi_agent_version(&mut fields, &member_fields, distinct_providers);
@@ -993,12 +975,6 @@ fn codex_model_metadata(
             if !all_support_fast {
                 fields.insert("service_tiers".into(), json!([]));
                 fields.insert("additional_speed_tiers".into(), json!([]));
-            }
-            if members
-                .iter()
-                .any(|(relay, _)| crate::relay_config::upstream_rejects_tool_search(relay))
-            {
-                fields.insert("supports_search_tool".into(), json!(false));
             }
             if codex_favorite(gateway, &relays, &model) {
                 fields.insert("codex_plus_favorite".into(), json!(true));
@@ -1106,23 +1082,6 @@ fn codex_model_metadata(
             }
             if codex_favorite(gateway, &relays, &model) {
                 fields.insert("codex_plus_favorite".into(), json!(true));
-            }
-            // 自动组任何一家不认 tool_search 都关掉（#2871）。
-            let rejects = relays
-                .iter()
-                .filter(|candidate| {
-                    route::relay_models(*candidate)
-                        .iter()
-                        .any(|known| known.eq_ignore_ascii_case(&model))
-                })
-                .any(|candidate| crate::relay_config::upstream_rejects_tool_search(*candidate))
-                || auto_members
-                    .iter()
-                    .any(|(candidate, _)| {
-                        crate::relay_config::upstream_rejects_tool_search(candidate)
-                    });
-            if rejects {
-                fields.insert("supports_search_tool".into(), json!(false));
             }
             insert_metadata(&mut metadata, model, fields);
             continue;
@@ -1399,10 +1358,16 @@ fn narrow_chat_tools(fields: &mut Map<String, Value>, members: &[Map<String, Val
 }
 
 fn narrow_search_tool(fields: &mut Map<String, Value>, members: &[Map<String, Value>]) {
-    if members
+    // tool_search 是客户端延迟加载 MCP 工具的能力。组里只要有一家支持，就应保留它，
+    // 由网关在请求失败时切换掉不接受该工具的候选。只有所有成员都明确关闭时才关闭组能力，
+    // 避免一个同名 Responses 备选把 Chat Completions 成员的能力一起压掉（#4037）。
+    let supports = members
         .iter()
-        .any(|m| m.get("supports_search_tool") == Some(&json!(false)))
-    {
+        .filter_map(|member| member.get("supports_search_tool").and_then(Value::as_bool))
+        .collect::<Vec<_>>();
+    if supports.iter().any(|supported| *supported) {
+        fields.insert("supports_search_tool".into(), json!(true));
+    } else if !supports.is_empty() && supports.iter().all(|supported| !*supported) {
         fields.insert("supports_search_tool".into(), json!(false));
     }
 }
@@ -2464,7 +2429,7 @@ pub(crate) fn preview_codex_disconnect_apply(
     ctx: &ApplyContext,
     binding: &AgentBinding,
 ) -> anyhow::Result<Vec<(PathBuf, Option<String>)>> {
-    restore_codex(ctx, binding)?;
+    restore_codex(ctx, binding, false)?;
     CODEX_LIVE_FILES
         .iter()
         .map(|name| {
@@ -3032,7 +2997,7 @@ pub fn disable_binding(
         Ok(gateway) => gateway,
         // gateway.json 读不出来（例如损坏），但 Agent 还指向网关：照样还原，不碰 gateway.json。
         Err(error) if agent_points_at_gateway(ctx, agent) => {
-            restore_agent(ctx, settings, agent, &AgentBinding::default())
+            restore_agent(ctx, settings, agent, &AgentBinding::default(), false)
                 .with_context(|| format!("本地服务状态读取失败（{error:#}），按直连还原也失败"))?;
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "gateway.disable_without_store",
@@ -3049,7 +3014,7 @@ pub fn disable_binding(
         None if agent_points_at_gateway(ctx, agent) => AgentBinding::default(),
         None => return Ok(gateway),
     };
-    restore_agent(ctx, settings, agent, &binding)?;
+    restore_agent(ctx, settings, agent, &binding, false)?;
     // 恢复时可能改过 gateway.json（收回借出的账号等），以最新的为准。
     let (gateway, ()) = ctx.gateway.update(|gateway| {
         if let Some(binding) = gateway.bindings.get_mut(agent.as_str()) {
@@ -3079,6 +3044,7 @@ fn restore_agent(
     settings: &BackendSettings,
     agent: &ToolId,
     binding: &AgentBinding,
+    update_recovery: bool,
 ) -> anyhow::Result<RestoreOutcome> {
     if let Some(found) = taken_over(ctx, agent) {
         forget_gateway(ctx, agent, binding)?;
@@ -3088,7 +3054,7 @@ fn restore_agent(
     match agent {
         ToolId::Claude => restore_claude(ctx, binding),
         ToolId::Grok => restore_grok(ctx, settings),
-        ToolId::Codex => restore_codex(ctx, binding),
+        ToolId::Codex => restore_codex(ctx, binding, update_recovery),
         other => match agents::spec(other.as_str()) {
             Some(spec) => agents::connect::restore(ctx, spec),
             None => Ok(()),
@@ -3303,7 +3269,11 @@ fn codex_active_relay_id(ctx: &ApplyContext) -> anyhow::Result<String> {
 
 /// 切回开启前的供应商（不在了就用列表里第一个），再删掉托管供应商。
 /// 用户已经在直连模式里切走了的，只删托管供应商。
-fn restore_codex(ctx: &ApplyContext, binding: &AgentBinding) -> anyhow::Result<()> {
+fn restore_codex(
+    ctx: &ApplyContext,
+    binding: &AgentBinding,
+    update_recovery: bool,
+) -> anyhow::Result<()> {
     // 先收回借给 Codex 的账号，切回去时上一个供应商写的是它自己的 auth.json。
     // gateway.json 读不出来时没法知道借没借，跳过。
     if ctx.gateway.load().is_ok() {
@@ -3347,14 +3317,20 @@ fn restore_codex(ctx: &ApplyContext, binding: &AgentBinding) -> anyhow::Result<(
         let live = capture_codex_live(ctx);
         let saved = stash::load_stash::<CodexLiveStash>(&codex_stash_path(ctx));
         let common_keys = codex_common_root_keys(&settings);
-        settings.active_relay_id = target;
+        settings.active_relay_id = target.clone();
         // 托管供应商还在列表里时按直连模式的正常流程切（会回填公共配置，接入期间加的 MCP 等不丢）；
         // 不在了（被删、或旧版留下的状态），或实时配置被别的工具改过，就不回填、实时文件先备份再切。
         let discard_live = if has_managed {
+            let switch_settings = if update_recovery {
+                settings_for_update_restore(ctx, &settings, &target)?
+            } else {
+                None
+            };
+            let selected = switch_settings.as_ref().unwrap_or(&settings);
             match crate::relay_switch::switch_relay_profile_in_home(
                 &ctx.settings,
                 &ctx.codex_home,
-                settings.clone(),
+                selected.clone(),
                 CODEX_GATEWAY_RELAY_ID,
             ) {
                 Ok(_) => false,
@@ -3407,6 +3383,53 @@ fn restore_codex(ctx: &ApplyContext, binding: &AgentBinding) -> anyhow::Result<(
         .retain(|profile| !is_managed(profile));
     ctx.settings.save(&settings)?;
     Ok(())
+}
+
+/// 安装前恢复时，旧版本可能保存了已经从网关账号池删除的官方账号引用。
+/// 普通切换必须继续报错，更新恢复则优先保留实时登录，清除失效引用后完成直连切换。
+fn settings_for_update_restore(
+    ctx: &ApplyContext,
+    settings: &BackendSettings,
+    target: &str,
+) -> anyhow::Result<Option<BackendSettings>> {
+    let Some(profile) = settings
+        .relay_profiles
+        .iter()
+        .find(|profile| profile.id == target)
+    else {
+        return Ok(None);
+    };
+    if !crate::official_login::is_official_login_profile(profile)
+        || profile.official_account_ref.trim().is_empty()
+        || crate::native_auth::gateway_auth_optional(profile.official_account_ref.trim())?
+            .is_some()
+    {
+        return Ok(None);
+    }
+    let live_auth = std::fs::read_to_string(ctx.codex_home.join(CODEX_LIVE_FILES[1])).ok();
+    let mut fallback = settings.clone();
+    let target_profile = fallback
+        .relay_profiles
+        .iter_mut()
+        .find(|candidate| candidate.id == target)
+        .expect("target profile was found above");
+    if let Some(live_auth) = live_auth.filter(|auth| {
+        crate::official_login::official_login_from_auth_contents(auth).is_some()
+    }) {
+        target_profile.auth_contents = live_auth;
+    } else if crate::official_login::official_login_from_auth_contents(
+        &target_profile.auth_contents,
+    )
+    .is_none()
+    {
+        return Ok(None);
+    }
+    target_profile.official_account_ref.clear();
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "gateway.update_restore_cleared_missing_account_ref",
+        serde_json::json!({ "relayId": target }),
+    );
+    Ok(Some(fallback))
 }
 
 /// 还原 Grok 的 config.toml：接入时存过原文的，把网关改过的键（地址、api_backend、Key、默认模型、
@@ -3868,7 +3891,7 @@ fn restore_enabled_agents(
         }
         let tool = ToolId::parse(agent);
         let was_connected = changed.is_some() && agent_points_at_gateway(ctx, &tool);
-        match restore_agent(ctx, settings, &tool, binding) {
+        match restore_agent(ctx, settings, &tool, binding, changed.is_some()) {
             Ok(outcome) => {
                 if outcome == RestoreOutcome::Restored
                     && let Some(agents) = &mut changed
@@ -7115,7 +7138,8 @@ mod tests {
         flag_off.disable_tool_search = true;
         assert_eq!(member_entry(&flag_off)["supports_search_tool"], false);
 
-        // 混合路由（Chat + Responses 共用裸名/模型组）必须收敛到 false，避免轮到 Responses 成员时 400。
+        // 混合路由（Chat + Responses 共用裸名/模型组）只要有 Chat 成员支持，就保留延迟加载能力。
+        // Responses 成员若拒收 tool_search，由网关把这次请求切到下一家。
         let mut gw_mixed = gateway.clone();
         gw_mixed
             .providers
@@ -7130,8 +7154,8 @@ mod tests {
         .unwrap();
         assert_eq!(find(&cat_mixed, "opencode-go/deepseek-v4.1-flash")["supports_search_tool"], true);
         assert_eq!(find(&cat_mixed, "deepseek-responses/deepseek-v4.1-flash")["supports_search_tool"], false);
-        assert_eq!(find(&cat_mixed, "deepseek-v4.1-flash")["supports_search_tool"], false);
-        assert_eq!(find(&cat_mixed, "group/deepseek")["supports_search_tool"], false);
+        assert_eq!(find(&cat_mixed, "deepseek-v4.1-flash")["supports_search_tool"], true);
+        assert_eq!(find(&cat_mixed, "group/deepseek")["supports_search_tool"], true);
 
         // Responses 供应商若用户显式覆写 supports_search_tool=true，网关目录也应保留用户覆写。
         let mut responses_override = responses;

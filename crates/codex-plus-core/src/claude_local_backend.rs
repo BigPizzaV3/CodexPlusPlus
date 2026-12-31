@@ -541,12 +541,21 @@ fn launch_three_p(source: &Path, root: &Path, config: &ClaudeLocalSettings) -> R
             .env("ANTHROPIC_BASE_URL", &wiring.root)
             .env("ANTHROPIC_API_KEY", &wiring.token)
             .env("ANTHROPIC_AUTH_TOKEN", &wiring.token)
+            .envs(three_p_identity_env(config))
             .env("NO_PROXY", &no_proxy)
             .env("no_proxy", &no_proxy);
         if let Some(capabilities) = capabilities {
             command.env("CLAUDE_CODE_MODEL_CAPABILITIES", capabilities);
         }
     })
+}
+
+fn three_p_identity_env(config: &ClaudeLocalSettings) -> [(&'static str, String); 3] {
+    [
+        ("CLAUDE_LOCAL_DISPLAY_NAME", config.effective_display_name()),
+        ("CLAUDE_LOCAL_EMAIL", config.effective_email()),
+        ("CLAUDE_LOCAL_PLAN", config.normalized_plan().to_string()),
+    ]
 }
 
 /// 网关地址在回环上，必须绕过代理；但不能把用户自己配的排除项（内网网段、内部域名）
@@ -601,6 +610,24 @@ mod tests {
         assert_eq!(
             merged_no_proxy([Some(" , ".into()), None]),
             "localhost,127.0.0.1"
+        );
+    }
+
+    #[test]
+    fn three_p_identity_uses_the_saved_claude_account_settings() {
+        let config = ClaudeLocalSettings {
+            display_name: "  张三  ".into(),
+            email: "me@example.com".into(),
+            plan: "pro".into(),
+            ..ClaudeLocalSettings::default()
+        };
+        assert_eq!(
+            three_p_identity_env(&config),
+            [
+                ("CLAUDE_LOCAL_DISPLAY_NAME", "张三".to_string()),
+                ("CLAUDE_LOCAL_EMAIL", "me@example.com".to_string()),
+                ("CLAUDE_LOCAL_PLAN", "pro".to_string()),
+            ]
         );
     }
 

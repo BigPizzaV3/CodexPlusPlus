@@ -18,7 +18,7 @@
     {
       "name": "01-registry.js",
       "description": "拓展注册中心、扩展选择器登记与失败上报",
-      "lines": 255
+      "lines": 260
     },
     {
       "name": "02-read-scheduler.js",
@@ -68,7 +68,7 @@
     {
       "name": "34-statsig-overrides.js",
       "description": "Statsig 界面增强：升级推销、网络超时、记忆开关的客户端覆盖",
-      "lines": 568
+      "lines": 601
     },
     {
       "name": "35-offline-personal-chat.js",
@@ -103,7 +103,7 @@
     {
       "name": "42-provider-editing.generated.js",
       "description": "生成文件：与管理器共用的供应商编辑纯函数（relay-profile-editing.ts，scripts/assemble-provider-editing.mjs 打包）",
-      "lines": 4389
+      "lines": 4399
     },
     {
       "name": "43-provider-page.js",
@@ -213,12 +213,12 @@
     {
       "name": "91-extension-api.js",
       "description": "对外接口层 window.codexPlus：路由白名单、UI 注册、toast",
-      "lines": 673
+      "lines": 680
     },
     {
       "name": "91-extension-runtime.js",
       "description": "拓展运行时内核 codexPlus.extension：实例寿命、自动撤销、事件总线与 waterfall 中间件",
-      "lines": 2097
+      "lines": 2101
     },
     {
       "name": "91-remote-events.js",
@@ -233,7 +233,7 @@
     {
       "name": "91-extension-rpc.js",
       "description": "拓展 RPC 层拦截：按 capnweb 帧接 agent/pre-step、agent/request 与 codex/request",
-      "lines": 1311
+      "lines": 1317
     },
     {
       "name": "92-extension-host.js",
@@ -268,7 +268,7 @@
     {
       "name": "96-feature-lab.js",
       "description": "内置拓展 Feature Lab：原生实验开关列表与启停",
-      "lines": 2740
+      "lines": 2775
     },
     {
       "name": "96-hooks-editor.js",
@@ -323,7 +323,7 @@
     {
       "name": "96-dsh-client.js",
       "description": "dsh 前端插件运行时：用 Codex 的 React 渲染 dsh 插槽组件，映射到 Codex++ 的界面插槽",
-      "lines": 1486
+      "lines": 1510
     },
     {
       "name": "98-scan-schedule.js",

@@ -4009,23 +4009,44 @@ async fn handle_protocol_proxy_connection_inner(
                         && (request["tools"].as_array().is_some_and(|tools| !tools.is_empty())
                             || crate::protocol_proxy::search_output_namespaces(request).next().is_some())
                 });
-            let open = crate::protocol_proxy::open_responses_proxy_request_with_settings_and_user_agent(
-                request_body,
-                settings,
-                request_user_agent,
-                path,
-                request_beta_features,
-                session_headers,
-                Some(live_request_id.as_str()),
-                None,
-            );
+            let request_body = request_body.to_owned();
+            let request_user_agent = request_user_agent.map(str::to_owned);
+            let request_path = path.to_owned();
+            let request_beta_features = request_beta_features.map(str::to_owned);
+            let session_id = session_headers.session_id.map(str::to_owned);
+            let thread_id = session_headers.thread_id.map(str::to_owned);
+            let opencode_session = session_headers.opencode_session.map(str::to_owned);
+            let client_identity = session_headers.client_identity.to_vec();
+            let live_id = live_request_id.clone();
+            let open = crate::gateway::pipeline::spawn_with_current_attempt(async move {
+                let session_headers = crate::protocol_proxy::ProxySessionHeaders {
+                    session_id: session_id.as_deref(),
+                    thread_id: thread_id.as_deref(),
+                    opencode_session: opencode_session.as_deref(),
+                    client_identity: &client_identity,
+                };
+                crate::protocol_proxy::open_responses_proxy_request_with_settings_and_user_agent(
+                    &request_body,
+                    settings,
+                    request_user_agent.as_deref(),
+                    &request_path,
+                    request_beta_features.as_deref(),
+                    session_headers,
+                    Some(live_id.as_str()),
+                    None,
+                )
+                .await
+            });
             tokio::select! {
                 biased;
                 _ = crate::gateway::pipeline::client_gone(Some(stream)), if watch_disconnect => {
                     request_log.record_stream(Some("客户端提前断开"), None, None);
                     return Ok(());
                 }
-                result = Box::pin(open) => result.map(|upstream| (upstream, None)),
+                result = open => match result {
+                    Ok(result) => result.map(|upstream| (upstream, None)),
+                    Err(error) => Err(anyhow::anyhow!("协议代理任务失败：{error}")),
+                },
             }
         }
         ProxyOpener::Gateway(agent) => {

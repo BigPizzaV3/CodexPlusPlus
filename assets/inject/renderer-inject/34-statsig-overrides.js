@@ -36,6 +36,8 @@
   const codexPlusStatsigUltraSliderGateId = "1186680773";
   const codexPlusStatsigUltraSliderSettingKey = "show-ultra-in-model-picker-slider";
   const codexPlusStatsigUltraSliderStorageKey = "codex-plus-ultra-slider-gate";
+  const codexPlusStatsigPersistentSliderSettingKey = "show-persistent-in-model-picker-slider";
+  const codexPlusStatsigPersistentSliderStorageKey = "codex-plus-persistent-slider-gate";
   const codexPlusStatsigUltraSliderSyncRetryDelays = [800, 2000, 5000];
   /**
    * 虚拟账号（acc-local）下固定关闭的两个云端 Work 开关（#3904）：
@@ -92,12 +94,42 @@
     return enabled;
   }
 
+  function codexPlusStatsigPersistentSliderEnabled() {
+    if (typeof window.__codexPlusStatsigPersistentSliderEnabled === "boolean") {
+      return window.__codexPlusStatsigPersistentSliderEnabled;
+    }
+    let cached = false;
+    try {
+      cached = window.localStorage?.getItem?.(codexPlusStatsigPersistentSliderStorageKey) === "1";
+    } catch {}
+    window.__codexPlusStatsigPersistentSliderEnabled = cached;
+    return cached;
+  }
+
+  function codexPlusStatsigSetPersistentSliderEnabled(next, { notify = true } = {}) {
+    const enabled = next === true;
+    window.__codexPlusStatsigPersistentSliderEnabled = enabled;
+    try {
+      if (enabled) window.localStorage?.setItem?.(codexPlusStatsigPersistentSliderStorageKey, "1");
+      else window.localStorage?.removeItem?.(codexPlusStatsigPersistentSliderStorageKey);
+    } catch {}
+    if (notify) codexPlusStatsigOverridesTick();
+    return enabled;
+  }
+
   /** Ultra 滑块自动联动是否生效（不依赖 statsigOverrides 总开关，但受全局增强总开关约束）。 */
   function codexPlusStatsigUltraSliderActive() {
     if (typeof codexPlusBackendSettings === "object" && codexPlusBackendSettings && codexPlusBackendSettings.enhancementsEnabled === false) {
       return false;
     }
     return codexPlusStatsigUltraSliderEnabled() === true;
+  }
+
+  function codexPlusStatsigPersistentSliderActive() {
+    if (typeof codexPlusBackendSettings === "object" && codexPlusBackendSettings && codexPlusBackendSettings.enhancementsEnabled === false) {
+      return false;
+    }
+    return codexPlusStatsigPersistentSliderEnabled() === true;
   }
 
   function codexPlusStatsigOverrideClients() {
@@ -195,7 +227,7 @@
     let active;
     if (codexPlusStatsigOverridesEnabled()) {
       active = { ...codexPlusStatsigGateOverrides() };
-    } else if (codexPlusStatsigUltraSliderActive()) {
+    } else if (codexPlusStatsigUltraSliderActive() || codexPlusStatsigPersistentSliderEnabled()) {
       active = { [codexPlusStatsigUltraSliderGateId]: true };
     } else {
       active = {};
@@ -487,7 +519,8 @@
         if (!readOk || !atoms || typeof atoms !== "object") return false;
         // 若异步读取期间用户已手动拨动过开关，以较新的用户操作为准。
         if (epoch !== codexPlusStatsigUltraSliderEpoch) return true;
-        codexPlusStatsigSetUltraSliderEnabled(atoms[codexPlusStatsigUltraSliderSettingKey] === true);
+        codexPlusStatsigSetUltraSliderEnabled(atoms[codexPlusStatsigUltraSliderSettingKey] === true, { notify: false });
+        codexPlusStatsigSetPersistentSliderEnabled(atoms[codexPlusStatsigPersistentSliderSettingKey] === true);
         return true;
       },
       () => false,

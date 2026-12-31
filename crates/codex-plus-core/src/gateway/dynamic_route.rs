@@ -426,8 +426,14 @@ pub async fn classify_intent(
     .ok()?;
     let candidate = plan.candidates.into_iter().next()?;
     let timeout = Duration::from_millis(routing.intent.effective_timeout_ms());
+    let classifier_settings = settings.clone();
+    let classifier_gateway = gateway.clone();
+    let classifier_routing = routing.clone();
+    let classifier_signals = signals.clone();
 
-    let reply_text = tokio::time::timeout(timeout, async {
+    // 分类器会复用完整的协议代理链。把它放进独立任务，避免在主请求的动态路由
+    // future 中继续嵌套整条代理链，debug 构建下会把 Tokio 工作线程栈压穿。
+    let classifier = pipeline::spawn_with_current_attempt(async move {
         let mut prepared = accounts::prepare_relay(&candidate.relay).await.ok()?;
         opencode::prepare(&mut prepared, &candidate.upstream_model, None).ok()?;
         prepared.protocol = prepared.protocol_for_model(&candidate.upstream_model);
@@ -438,10 +444,11 @@ pub async fn classify_intent(
             ..candidate
         };
         // 先替换后截取，避免把恰好跨过截断点的敏感词前半段发给分类模型。
-        let masked = super::redaction::RedactionSession::from_settings(&gateway.redaction)
-            .map(|mut session| session.redact_str(&signals.last_user_text));
+        let masked = super::redaction::RedactionSession::from_settings(&classifier_gateway.redaction)
+            .map(|mut session| session.redact_str(&classifier_signals.last_user_text));
         let mut body = build_intent_classifier_body(
-            &routing.intent, masked.as_deref().unwrap_or(&signals.last_user_text),
+            &classifier_routing.intent,
+            masked.as_deref().unwrap_or(&classifier_signals.last_user_text),
         );
         body["model"] = Value::String(prepared_candidate.upstream_model.clone());
         let request = GatewayRequest {
@@ -470,7 +477,7 @@ pub async fn classify_intent(
             Some(slot),
             async {
                 let (mut response, failure_class) =
-                    pipeline::attempt_once(settings, &prepared_candidate, &request).await.ok()?;
+                    pipeline::attempt_once(&classifier_settings, &prepared_candidate, &request).await.ok()?;
                 if failure_class.is_some() || !response.is_success() {
                     return None;
                 }
@@ -478,9 +485,12 @@ pub async fn classify_intent(
             },
         )
         .await
-    })
-    .await
-    .ok()??;
+    });
+    let reply_text = match tokio::time::timeout(timeout, classifier).await {
+        Ok(Ok(reply)) => reply?,
+        Ok(Err(_)) => return None,
+        Err(_) => return None,
+    };
 
     let entry = parse_intent_label(&reply_text, &routing.intent.routes)?;
     let target = entry.target_model.trim();

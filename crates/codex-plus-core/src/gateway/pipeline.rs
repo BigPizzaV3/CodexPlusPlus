@@ -4,6 +4,7 @@
 //! 协议转换、官方登录、exec 兼容都复用那边；Claude Code 遇到 Anthropic 协议的上游时
 //! 直接原样转发 Anthropic 请求，不做任何转换。
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -101,7 +102,7 @@ pub struct GatewayRequest<'a> {
 
 // 候选准备、协议转换和内部重试共用一次主模型预占。只在网关实际转发的 future 内生效。
 tokio::task_local! {
-    static CURRENT_ATTEMPT: std::cell::RefCell<AttemptSlot>;
+    static CURRENT_ATTEMPT: Arc<std::sync::Mutex<AttemptSlot>>;
 }
 
 /// 排队时只保留本次选择之前的成员标识。出队和实际发送前都用最新配置核对它们，
@@ -184,7 +185,7 @@ impl DispatchLog {
 
 fn stage_dispatch(id: &str, update: impl FnOnce(&mut DispatchLog)) -> bool {
     CURRENT_ATTEMPT.try_with(|slot| {
-        let mut slot = slot.borrow_mut();
+        let mut slot = slot.lock().expect("current gateway attempt lock");
         let Some(log) = slot.log.as_mut().filter(|log| log.id == id) else {
             return false;
         };
@@ -336,13 +337,56 @@ impl std::error::Error for DispatchBlocked {}
 /// 在实际发送 HTTP 或进行 WS 握手之前检查，覆盖协议兼容重发和网络层重试。
 pub(crate) fn before_upstream_send() -> anyhow::Result<()> {
     CURRENT_ATTEMPT
-        .try_with(|slot| slot.borrow_mut().before_send())
+        .try_with(|slot| slot.lock().expect("current gateway attempt lock").before_send())
         .unwrap_or(Ok(()))
+}
+
+struct AttemptTask<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> Drop for AttemptTask<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = &self.0 {
+            handle.abort();
+        }
+    }
+}
+
+/// 在保留当前候选上下文的独立任务中运行协议代理，避免深层网关调用链压穿 debug 栈。
+pub(crate) async fn spawn_with_current_attempt<F, T>(future: F) -> Result<T, tokio::task::JoinError>
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let attempt = CURRENT_ATTEMPT.try_with(Arc::clone).ok();
+    let websocket_context = crate::responses_websocket::REQUEST
+        .try_with(Clone::clone)
+        .ok();
+    let replaced_segments = crate::extension_gateway::current_replaced_segments();
+    let handle = tokio::spawn(async move {
+        let run = async move {
+            match attempt {
+                Some(attempt) => CURRENT_ATTEMPT.scope(attempt, future).await,
+                None => future.await,
+            }
+        };
+        let run = async move {
+            match replaced_segments {
+                Some(segments) => crate::extension_gateway::with_replaced_segments_owned(segments, run).await,
+                None => run.await,
+            }
+        };
+        match websocket_context {
+            Some(context) => crate::responses_websocket::REQUEST.scope(context, run).await,
+            None => run.await,
+        }
+    });
+    let mut task = AttemptTask(Some(handle));
+    task.0.as_mut().expect("attempt task missing").await
 }
 
 pub(super) fn check_upstream_dispatch() -> anyhow::Result<()> {
     CURRENT_ATTEMPT
-        .try_with(|slot| slot.borrow().check())
+        .try_with(|slot| slot.lock().expect("current gateway attempt lock").check())
         .unwrap_or(Ok(()))
 }
 
@@ -359,7 +403,7 @@ pub(super) async fn with_dispatch<T>(
 ) -> T {
     let attempt = AttemptSlot::new(candidate, policy, slot);
     CURRENT_ATTEMPT
-        .scope(std::cell::RefCell::new(attempt), request)
+        .scope(Arc::new(std::sync::Mutex::new(attempt)), request)
         .await
 }
 
@@ -375,7 +419,7 @@ pub(super) async fn with_preview_dispatch<T>(
 /// 主模型和视觉模型复用一把受限 Key 时，先让出还没有发出的主请求名额。
 pub(crate) fn yield_slot_for_vision(key: &key_pool::KeyRef) {
     let _ = CURRENT_ATTEMPT.try_with(|slot| {
-        let mut attempt = slot.borrow_mut();
+        let mut attempt = slot.lock().expect("current gateway attempt lock");
         if !attempt.submitted
             && !attempt.limits.is_unlimited()
             && attempt.key.relay_id == key.relay_id
@@ -387,16 +431,30 @@ pub(crate) fn yield_slot_for_vision(key: &key_pool::KeyRef) {
 }
 
 /// 依次尝试路由计划里的候选，并把路由过程记到路由动态里。
-pub async fn open(
-    settings: &BackendSettings,
-    plan: &RoutePlan,
-    request: GatewayRequest<'_>,
-) -> anyhow::Result<GatewayOutcome> {
-    open_with_cache_session(settings, plan, request, None).await
+pub fn open<'a>(
+    settings: &'a BackendSettings,
+    plan: &'a RoutePlan,
+    request: GatewayRequest<'a>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<GatewayOutcome>> + Send + 'a>> {
+    open_with_cache_session(settings, plan, request, None)
 }
 
 /// 缓存路由标识只给普通 Responses 上游，不能作为客户端身份传给其他候选。
-pub(super) async fn open_with_cache_session(
+pub(super) fn open_with_cache_session<'a>(
+    settings: &'a BackendSettings,
+    plan: &'a RoutePlan,
+    request: GatewayRequest<'a>,
+    cache_session: Option<&'a str>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<GatewayOutcome>> + Send + 'a>> {
+    Box::pin(open_with_cache_session_inner(
+        settings,
+        plan,
+        request,
+        cache_session,
+    ))
+}
+
+async fn open_with_cache_session_inner(
     settings: &BackendSettings,
     plan: &RoutePlan,
     request: GatewayRequest<'_>,
@@ -406,7 +464,23 @@ pub(super) async fn open_with_cache_session(
 }
 
 /// 专用压缩模型的调用者也要看到本次遇到的订阅限制，包括带原始上游响应返回的失败。
-pub(super) async fn open_with_gate(
+pub(super) fn open_with_gate<'a>(
+    settings: &'a BackendSettings,
+    plan: &'a RoutePlan,
+    request: GatewayRequest<'a>,
+    cache_session: Option<&'a str>,
+    dispatch_gate: &'a mut DispatchGate,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<GatewayOutcome>> + Send + 'a>> {
+    Box::pin(open_with_gate_inner(
+        settings,
+        plan,
+        request,
+        cache_session,
+        dispatch_gate,
+    ))
+}
+
+async fn open_with_gate_inner(
     settings: &BackendSettings,
     plan: &RoutePlan,
     request: GatewayRequest<'_>,
@@ -522,6 +596,7 @@ async fn open_candidates(
     // 主动限速：第一次因为候选都满了而排队的时刻，和累计排了多久。
     let mut queue_started: Option<Instant> = None;
     let mut queued = Duration::ZERO;
+    let mut pending_was_deferred = false;
     loop {
         // 先登记「有名额释放」的通知再检查名额，检查和等待之间的释放不会漏掉。
         let released = key_pool::limit_released();
@@ -683,7 +758,8 @@ async fn open_candidates(
                 }));
             }
             let (attempt, mut slot) = {
-                let mut running = Box::pin(CURRENT_ATTEMPT.scope(std::cell::RefCell::new(slot), async {
+                let attempt = Arc::new(std::sync::Mutex::new(slot));
+                let mut running = Box::pin(CURRENT_ATTEMPT.scope(attempt, async {
                     match native {
                         Some(passthrough) => {
                             attempt_native(settings, candidate, passthrough, &request).await
@@ -701,13 +777,16 @@ async fn open_candidates(
                         }
                     }
                 }));
-                let attempt = running.as_mut().await;
-                let slot = running
+                let attempt_result = running.as_mut().await;
+                let attempt_context = running
                     .as_mut()
                     .take_value()
-                    .expect("gateway attempt")
-                    .into_inner();
-                (attempt, slot)
+                    .expect("gateway attempt");
+                let slot = match Arc::try_unwrap(attempt_context) {
+                    Ok(attempt) => attempt.into_inner().expect("gateway attempt lock"),
+                    Err(_) => panic!("gateway attempt still in use"),
+                };
+                (attempt_result, slot)
             };
             if let Some(log) = slot.log.as_ref() {
                 trace.attempts = log.published;
@@ -888,6 +967,7 @@ async fn open_candidates(
                 last_error = Some(error);
             }
         }
+        let had_deferred = !deferred.is_empty();
         deferred.retain(|candidate| {
             if !dispatch_gate.permits_transport(&candidate.relay) {
                 return false;
@@ -901,6 +981,44 @@ async fn open_candidates(
             blocked.is_none()
         });
         if deferred.is_empty() {
+            if !pending_was_deferred && !had_deferred && last_error.is_none() && !pending.is_empty() {
+                let cooling: Vec<&GatewayCandidate> = pending
+                    .iter()
+                    .copied()
+                    .filter(|candidate| {
+                        plan.dispatch_policy.blocked(
+                            &candidate.key,
+                            &candidate.upstream_model,
+                            Instant::now(),
+                        ) == Some("cooling")
+                    })
+                    .collect();
+                // 路由计划生成后，候选仍可能在进入发送循环前被另一笔请求冷却。
+                // 这时和「计划阶段就已冷却」使用相同的等待策略，不能把空的
+                // last_error 误报成没有可用上游的 502。
+                if cooling.len() == pending.len() {
+                    match wait_for_pending_cooling_key(&cooling, plan.dispatch_policy, &request).await? {
+                        PendingCoolingWait::Ready(index) => {
+                            pending = vec![pending[index]];
+                            recorder.candidates(&pending);
+                            continue;
+                        }
+                        PendingCoolingWait::Waiting(index, wait) => {
+                            recorder.cooling(wait.as_millis() as u64);
+                            let first = pending[index];
+                            trace.relay_id = first.relay.id.clone();
+                            trace.relay_name = first.relay.name.clone();
+                            trace.upstream_model = first.upstream_model.clone();
+                            return Ok(GatewayOutcome {
+                                upstream: GatewayUpstream::Cooling(wait),
+                                trace,
+                                busy: None,
+                                slot: None,
+                            });
+                        }
+                    }
+                }
+            }
             break;
         }
         // 剩下的候选都因为限速满了：排队等最早空出来的名额，有上限。
@@ -936,6 +1054,7 @@ async fn open_candidates(
         }
         queued += now.elapsed();
         pending = deferred;
+        pending_was_deferred = true;
     }
     if let Some(outcome) = last_response {
         return Ok(*outcome);
@@ -1168,6 +1287,11 @@ enum CoolingWait<'a> {
     Waiting(Option<&'a GatewayCandidate>, Duration),
 }
 
+enum PendingCoolingWait {
+    Ready(usize),
+    Waiting(usize, Duration),
+}
+
 /// 等最早的 Key 恢复。冷却可能延长、提前解除，或者因删除与停用失去所有候选。
 async fn wait_for_cooling_key<'a>(
     plan: &'a RoutePlan,
@@ -1221,6 +1345,71 @@ async fn wait_for_cooling_key<'a>(
         }
         if now + remaining > deadline {
             return Ok(CoolingWait::Waiting(Some(candidate), remaining));
+        }
+        if let Some(id) = request.live_request_id {
+            crate::request_log::update_running_phase(id, "waiting");
+        }
+        tokio::select! {
+            _ = &mut changed => {}
+            _ = tokio::time::sleep(remaining) => {}
+            _ = client_gone(request.client) => {
+                anyhow::bail!("客户端已断开，放弃等待冷却中的上游 Key");
+            }
+            _ = crate::request_log::wait_cancelled(request.live_request_id) => {
+                anyhow::bail!("请求已在请求日志中手动取消");
+            }
+        }
+    }
+}
+
+/// 候选已经进入发送循环后才被另一笔请求冷却时，等待这些候选中最早恢复的一个。
+/// 这里使用发送循环当前持有的候选，避免依赖路由计划生成时的旧状态。
+async fn wait_for_pending_cooling_key<'a>(
+    candidates: &'a [&'a GatewayCandidate],
+    policy: key_pool::DispatchPolicy,
+    request: &GatewayRequest<'_>,
+) -> anyhow::Result<PendingCoolingWait> {
+    let started = Instant::now();
+    let deadline = started + COOLING_WAIT_LIMIT;
+    loop {
+        let changed = key_pool::limit_released();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        let now = Instant::now();
+        let mut next = None;
+        for (index, candidate) in candidates.iter().enumerate() {
+            match policy.blocked(&candidate.key, &candidate.upstream_model, now) {
+                None => return Ok(PendingCoolingWait::Ready(index)),
+                Some("cooling") => {
+                    let remaining = key_pool::cooling_remaining(
+                        &candidate.key,
+                        &candidate.upstream_model,
+                        now,
+                    )
+                    .unwrap_or_default();
+                    if next.as_ref().is_none_or(|(_, _, current)| remaining < *current) {
+                        next = Some((index, *candidate, remaining));
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        let Some((index, candidate, remaining)) = next else {
+            anyhow::bail!("本地服务没有可用的上游，请检查供应商和 Key 的启用状态");
+        };
+        if remaining.is_zero() {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "gateway.cooling_wait",
+                serde_json::json!({
+                    "relayId": candidate.relay.id,
+                    "keyId": candidate.key.key_id,
+                    "waitedMs": started.elapsed().as_millis() as u64,
+                }),
+            );
+            return Ok(PendingCoolingWait::Ready(index));
+        }
+        if now + remaining > deadline {
+            return Ok(PendingCoolingWait::Waiting(index, remaining));
         }
         if let Some(id) = request.live_request_id {
             crate::request_log::update_running_phase(id, "waiting");
@@ -1637,22 +1826,38 @@ async fn send_pipeline(
             has_more_candidates: has_more,
         }),
     };
-    let response = match Box::pin(
+    let user_agent = request.user_agent.map(str::to_owned);
+    let request_path = request.upstream_path.to_owned();
+    let live_request_id = request.live_request_id.map(str::to_owned);
+    let session_id = session_headers.session_id.map(str::to_owned);
+    let thread_id = session_headers.thread_id.map(str::to_owned);
+    let opencode_session = session_headers.opencode_session.map(str::to_owned);
+    let client_identity = session_headers.client_identity.to_vec();
+    let proxy_settings = settings.clone();
+    let response = match spawn_with_current_attempt(async move {
+        let session_headers = ProxySessionHeaders {
+            session_id: session_id.as_deref(),
+            thread_id: thread_id.as_deref(),
+            opencode_session: opencode_session.as_deref(),
+            client_identity: &client_identity,
+        };
         crate::protocol_proxy::open_responses_proxy_request_for_relay(
             &body_json,
-            settings.clone(),
+            proxy_settings,
             forced,
-            request.user_agent,
-            request.upstream_path,
+            user_agent.as_deref(),
+            &request_path,
             session_headers,
-            request.live_request_id,
-        ),
-    )
-    .await
-    {
-        Ok(response) => response,
-        Err(error) if is_request_rejection(&error) => return Err(AttemptError::Fatal(error)),
-        Err(error) => return Err(AttemptError::Transport(error)),
+            live_request_id.as_deref(),
+        )
+        .await
+    }).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) if is_request_rejection(&error) => return Err(AttemptError::Fatal(error)),
+        Ok(Err(error)) => return Err(AttemptError::Transport(error)),
+        Err(error) => return Err(AttemptError::Transport(anyhow::anyhow!(
+            "协议代理任务失败：{error}"
+        ))),
     };
     Ok(response)
 }

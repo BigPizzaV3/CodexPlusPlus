@@ -243,6 +243,7 @@ impl Registry {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct RequestContext {
     registry: Arc<Mutex<Registry>>,
     previous: Option<Affinity>,

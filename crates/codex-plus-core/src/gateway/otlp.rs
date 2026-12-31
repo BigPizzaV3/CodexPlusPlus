@@ -893,6 +893,8 @@ fn synthetic_test_entry(now_ms: u64) -> RequestLogEntry {
             output_tokens: 5,
             cached_tokens: 0,
             cached_tokens_known: true,
+            cache_write_tokens: 0,
+            cache_write_tokens_known: false,
             reasoning_tokens: 0,
             service_tier: None,
         }),

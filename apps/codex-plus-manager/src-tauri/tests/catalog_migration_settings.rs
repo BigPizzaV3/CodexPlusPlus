@@ -1,5 +1,5 @@
 use codex_plus_core::settings::{BackendSettings, SettingsStore};
-use codex_plus_manager_lib::commands::load_settings;
+use codex_plus_manager_lib::commands::load_settings_impl;
 
 #[test]
 fn load_settings_survives_failed_catalog_migration() {
@@ -22,7 +22,7 @@ fn load_settings_survives_failed_catalog_migration() {
     };
     SettingsStore::default().save(&settings).unwrap();
 
-    let result = load_settings();
+    let result = load_settings_impl();
 
     codex_plus_core::diagnostic_log::set_diagnostic_log_path_for_tests(None);
     assert_eq!(result.status, "ok");

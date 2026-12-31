@@ -83,6 +83,9 @@
 
   /** 单次调用的默认超时，略短于桥接自身的 26s，让拓展先拿到可读的错误。 */
   const codexPlusExtensionCallTimeoutMs = 26000;
+  function codexPlusBridgeToken() {
+    return typeof codexPlusHostToken === "undefined" ? undefined : codexPlusHostToken;
+  }
 
   /**
    * 只读轮询路由的合并窗口（毫秒）。
@@ -129,7 +132,7 @@
   function codexPlusAuthorizeHostBridge() {
     const bridge = window.__codexSessionDeleteBridge;
     const register = bridge?.__codexPlusRegisterHostToken;
-    if (typeof register !== "function" || register(codexPlusHostToken) !== true) return false;
+    if (typeof register !== "function" || register(codexPlusBridgeToken()) !== true) return false;
     try { delete bridge.__codexPlusRegisterHostToken; } catch {}
     return true;
   }
@@ -138,7 +141,8 @@
   function codexPlusHostBridge(route, payload = {}) {
     const bridge = window.__codexSessionDeleteBridge;
     if (typeof bridge !== "function") return Promise.reject(new Error("Codex 页面尚未连接，请稍后重试"));
-    return Promise.resolve(bridge(route, codexPlusBridgePayload(payload, "host"), codexPlusHostToken, "host"));
+    const body = codexPlusBridgePayload(payload, "host");
+    return Promise.resolve(bridge(route, body, codexPlusBridgeToken(), "host"));
   }
 
   function codexPlusExtensionCallCacheKey(route, payload) {
@@ -195,14 +199,17 @@
     const bridge = window.__codexSessionDeleteBridge;
     if (typeof bridge !== "function") return Promise.reject(new Error("Codex 页面尚未连接，请稍后重试"));
     const caller = options?.__codexPlusExtensionContext;
-    const scriptKey = caller?.scriptKey || codexPlusCurrentExtensionScriptKey(options);
-    const manifest = caller?.manifest || (scriptKey ? codexPlusExtensionManifest(scriptKey) : null);
+    const scriptKey = caller?.scriptKey || (typeof codexPlusCurrentExtensionScriptKey === "function"
+      ? codexPlusCurrentExtensionScriptKey(options) : "");
+    const manifest = caller?.manifest || (scriptKey && typeof codexPlusExtensionManifest === "function"
+      ? codexPlusExtensionManifest(scriptKey) : null);
     const extensionPayload = codexPlusBridgePayload(payload, "extension", {
       id: caller?.extensionId || manifest?.id || "",
       hasManifest: caller ? caller.hasManifest : Boolean(manifest),
     });
     const windowMs = codexPlusExtensionCoalesceWindowMs.get(route);
-    const privilegedBridge = (bridgeRoute, bridgePayload) => bridge(bridgeRoute, bridgePayload, codexPlusHostToken, "extension");
+    const privilegedBridge = (bridgeRoute, bridgePayload) => bridge(
+      bridgeRoute, bridgePayload, codexPlusBridgeToken(), "extension");
     const cacheKey = windowMs ? codexPlusExtensionCallCacheKey(route, extensionPayload) : "";
     if (!windowMs || !cacheKey) return codexPlusExtensionCallOnce(route, extensionPayload, options, privilegedBridge);
     const now = Date.now();

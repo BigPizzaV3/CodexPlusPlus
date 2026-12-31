@@ -338,6 +338,15 @@
     },
     {
       group: "模型与推理",
+      key: "show-persistent-in-model-picker-slider",
+      title: "模型滑块显示 Persistent 档位",
+      description: "在输入框模型推理滑块里露出 Persistent 档位选项。",
+      kind: "boolean",
+      defaultValue: false,
+      hint: "开启后与 Ultra 使用同一模型选择器闸门，并在可用推理强度列表中保留 Persistent；模型目录仍需声明支持该档位。",
+    },
+    {
+      group: "模型与推理",
       key: "enabled-reasoning-efforts",
       title: "可用推理强度档位",
       description: "控制模型选择器里开放的推理强度列表（26.1201 新增 ultra 与 persistent 两档）。",
@@ -731,6 +740,12 @@
     return next;
   }
 
+  /** 打开 Persistent 滑块开关时，把它补进用户已保存的可用档位列表。 */
+  function codexPlusFeatureLabEnsurePersistentInReasoningEfforts(current) {
+    if (!Array.isArray(current) || current.includes("persistent")) return null;
+    return [...current, "persistent"];
+  }
+
   /** 从 plugin/list 与 plugin/installed 汇总 openai-bundled 市场里的插件状态。 */
   function codexPlusFeatureLabIndexBundledPlugins(listResult, installedResult) {
     const map = new Map();
@@ -844,7 +859,10 @@
       const data = Array.isArray(result?.data) ? result.data : Array.isArray(result) ? result : [];
       for (const raw of data) {
         const feature = codexPlusFeatureLabNormalizeFeature(raw);
-        if (feature && !features.has(feature.name)) features.set(feature.name, feature);
+        // 已移除的开关只保留在 app-server 的历史列表里，不再出现在 Feature Lab。
+        if (feature && feature.stage !== "removed" && !features.has(feature.name)) {
+          features.set(feature.name, feature);
+        }
       }
       const next = typeof result?.nextCursor === "string" && result.nextCursor ? result.nextCursor : null;
       if (!next || next === cursor) break;
@@ -1458,7 +1476,7 @@
       </div>
       <div class="cpl-status" role="status"></div>
       <div class="cpl-list"></div>
-      <div class="cpl-note">开发中 / 已弃用的 feature 可能让会话异常或丢失数据；已移除的写入后不一定生效，面板会回读并如实提示。中文说明由 Codex++ 补充，服务端带了说明时以服务端为准。服务端校验的能力（云端任务、真实配额）不受这里影响。</div>
+      <div class="cpl-note">开发中 / 已弃用的 feature 可能让会话异常或丢失数据。中文说明由 Codex++ 补充，服务端带了说明时以服务端为准。服务端校验的能力（云端任务、真实配额）不受这里影响。</div>
     `;
     container.replaceChildren(root);
 
@@ -1479,7 +1497,6 @@
         ["beta", "Beta"],
         ["underDevelopment", "开发中"],
         ["deprecated", "已弃用"],
-        ["removed", "已移除"],
       ],
       onChange: (value) => {
         state.stage = value;
@@ -1550,7 +1567,7 @@
         const meta = document.createElement("div");
         meta.className = "cpl-meta";
         const defaultText = feature.defaultEnabled ? "开" : "关";
-        meta.textContent = `默认${defaultText}${feature.stage === "removed" ? " · 已移除，写入后不一定生效" : ""}`;
+        meta.textContent = `默认${defaultText}`;
 
         main.append(title, desc, meta);
         if (feature.pushNote) {
@@ -1583,9 +1600,7 @@
       if (next && feature.risky) {
         const answer = await ctx.ask({
           title: `开启「${feature.title}」？`,
-          message: feature.stage === "removed"
-            ? "该 feature 已在当前版本标记为「已移除」：写入后不一定生效，生效的话行为也可能和旧版本不一样。确定要试试吗？"
-            : `该 feature 标记为「${codexPlusFeatureLabStageMeta[feature.stage]?.label || feature.stage}」，可能让会话异常或丢失数据。确定要打开吗？`,
+          message: `该 feature 标记为「${codexPlusFeatureLabStageMeta[feature.stage]?.label || feature.stage}」，可能让会话异常或丢失数据。确定要打开吗？`,
           options: [{ value: "enable", label: "仍然开启" }],
         });
         if (!answer || answer.value !== "enable") return;
@@ -2200,8 +2215,13 @@
         });
         if (deleted) delete state.atoms[spec.key];
         else state.atoms[spec.key] = nextValue;
-        if (spec.key === "show-ultra-in-model-picker-slider") {
-          const ultraEnabled = deleted ? spec.defaultValue === true : nextValue === true;
+        if (spec.key === "show-ultra-in-model-picker-slider" || spec.key === "show-persistent-in-model-picker-slider") {
+          const ultraEnabled = spec.key === "show-ultra-in-model-picker-slider"
+            ? (deleted ? spec.defaultValue === true : nextValue === true)
+            : state.atoms["show-ultra-in-model-picker-slider"] === true;
+          const persistentEnabled = spec.key === "show-persistent-in-model-picker-slider"
+            ? (deleted ? spec.defaultValue === true : nextValue === true)
+            : state.atoms["show-persistent-in-model-picker-slider"] === true;
           if (ultraEnabled) {
             // 若用户此前存过不含 ultra 的推理档位列表，自动补入 ultra；未存过或关闭时不动它。
             const nextEfforts = codexPlusFeatureLabEnsureUltraInReasoningEfforts(state.atoms["enabled-reasoning-efforts"]);
@@ -2212,8 +2232,20 @@
               } catch {}
             }
           }
+          if (persistentEnabled) {
+            const nextEfforts = codexPlusFeatureLabEnsurePersistentInReasoningEfforts(state.atoms["enabled-reasoning-efforts"]);
+            if (nextEfforts) {
+              try {
+                await codexPlusFeatureLabWritePersistedAtom("enabled-reasoning-efforts", nextEfforts);
+                state.atoms["enabled-reasoning-efforts"] = nextEfforts;
+              } catch {}
+            }
+          }
           if (typeof codexPlusStatsigSetUltraSliderEnabled === "function") {
             codexPlusStatsigSetUltraSliderEnabled(ultraEnabled);
+          }
+          if (typeof codexPlusStatsigSetPersistentSliderEnabled === "function") {
+            codexPlusStatsigSetPersistentSliderEnabled(persistentEnabled);
           }
         }
         setStatus(
@@ -2407,6 +2439,9 @@
         state.atoms = atoms || {};
         if (codexPlusFeatureLabLastPersistedAtomsReadOk && typeof codexPlusStatsigSetUltraSliderEnabled === "function") {
           codexPlusStatsigSetUltraSliderEnabled(state.atoms["show-ultra-in-model-picker-slider"] === true);
+        }
+        if (codexPlusFeatureLabLastPersistedAtomsReadOk && typeof codexPlusStatsigSetPersistentSliderEnabled === "function") {
+          codexPlusStatsigSetPersistentSliderEnabled(state.atoms["show-persistent-in-model-picker-slider"] === true);
         }
         state.miniOpen = miniOpen;
         state.accountVisibility = accountVisibility;

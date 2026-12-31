@@ -504,6 +504,8 @@ mod tests {
                 input_tokens: input,
                 cached_tokens: cached,
                 cached_tokens_known: true,
+                cache_write_tokens: 0,
+                cache_write_tokens_known: false,
                 output_tokens: output,
                 reasoning_tokens: 0,
                 service_tier: None,
