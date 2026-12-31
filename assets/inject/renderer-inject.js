@@ -28101,7 +28101,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
     return true;
   }
 
-  const codexPlusProviderProtocolOptions = [["responses", "Responses"], ["chatCompletions", "Chat Completions"], ["anthropicMessages", "Anthropic Messages"]];
+  const codexPlusProviderProtocolOptions = [["responses", "Responses"], ["chatCompletions", "Chat Completions"], ["anthropicMessages", "Anthropic Messages"], ["gemini", "Gemini"]];
 
   /** 上下文窗口的显示名：1000000 → 1M，272000 → 272K。 */
   function codexPlusProviderWindowLabel(value) {
