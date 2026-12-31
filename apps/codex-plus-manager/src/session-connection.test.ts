@@ -5,7 +5,7 @@ import vm from "node:vm";
 
 const renderer = readFileSync(new URL("../../../assets/inject/renderer-inject/30-service-tier.js", import.meta.url), "utf8");
 const source = renderer.slice(
-  renderer.indexOf("  function codexManagedSessionConnection()"),
+  renderer.indexOf("  async function resumeCodexThreadAfterUnload("),
   renderer.indexOf("  function codexRemoteSessionStartedThreadId("),
 );
 

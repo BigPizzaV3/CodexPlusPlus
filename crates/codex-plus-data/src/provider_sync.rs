@@ -620,7 +620,7 @@ pub fn run_startup_provider_sync() -> ProviderSyncResult {
 /// 不读取 rollout，也不覆盖原生保存的模型、推理强度或会话内容。
 pub fn prepare_thread_provider(
     home: &Path,
-    provider_sync_enabled: bool,
+    preparation_enabled: bool,
     request: &Value,
 ) -> anyhow::Result<Value> {
     anyhow::ensure!(
@@ -641,19 +641,25 @@ pub fn prepare_thread_provider(
         .ok_or_else(|| anyhow::anyhow!("Target provider is required"))?;
     for provider in [source_provider, target_provider] {
         anyhow::ensure!(
-            is_valid_explicit_provider_id(provider) && !is_provider_sync_internal_alias(provider),
-            "Invalid or internal thread provider identity"
+            is_valid_explicit_provider_id(provider),
+            "Invalid thread provider identity"
         );
     }
-    if !provider_sync_enabled {
+    if !preparation_enabled {
         return Ok(json!({"status": "disabled", "changed": false}));
     }
 
     let _guard = try_acquire_provider_sync_lifecycle_guard(Some(home))?;
     let _writers = resolve_or_block_recovery_journals_for_thread_prepare(home, thread_id)?;
     let config_path = home.join("config.toml");
-    let snapshot = resolve_provider_sync_target_snapshot(&config_path, Some(target_provider))
+    let snapshot = resolve_provider_target_snapshot(&config_path, Some(target_provider))
         .map_err(anyhow::Error::msg)?;
+    if is_provider_sync_internal_alias(source_provider) && source_provider != target_provider {
+        anyhow::ensure!(
+            snapshot.current_provider.as_deref() == Some(target_provider),
+            "Managed session must resume with the current provider"
+        );
+    }
 
     let mut canonical_path = None;
     let mut catalog_path = None;
@@ -2410,17 +2416,25 @@ fn resolve_provider_sync_target_snapshot(
     config_path: &Path,
     explicit_target_provider: Option<&str>,
 ) -> Result<ProviderSyncTargetSnapshot, String> {
+    let snapshot = resolve_provider_target_snapshot(config_path, explicit_target_provider)?;
+    if is_provider_sync_internal_alias(&snapshot.target_provider) {
+        return Err(format!(
+            "Provider sync target {:?} is an internal Codex++ session alias", snapshot.target_provider
+        ));
+    }
+    Ok(snapshot)
+}
+
+fn resolve_provider_target_snapshot(
+    config_path: &Path,
+    explicit_target_provider: Option<&str>,
+) -> Result<ProviderSyncTargetSnapshot, String> {
     let explicit_target_provider = explicit_target_provider
         .map(str::trim)
         .filter(|provider| !provider.is_empty());
     if let Some(trimmed) = explicit_target_provider {
         if !is_valid_explicit_provider_id(trimmed) {
             return Err("Invalid provider sync target identity".to_string());
-        }
-        if is_provider_sync_internal_alias(trimmed) {
-            return Err(format!(
-                "Provider sync target {trimmed:?} is an internal Codex++ session alias"
-            ));
         }
     }
 
@@ -2459,7 +2473,7 @@ fn revalidate_provider_sync_target_snapshot(
     explicit_target_provider: Option<&str>,
     expected: &ProviderSyncTargetSnapshot,
 ) -> Result<(), String> {
-    let current = resolve_provider_sync_target_snapshot(config_path, explicit_target_provider)
+    let current = resolve_provider_target_snapshot(config_path, explicit_target_provider)
         .map_err(|_| {
             "Live provider configuration changed or became unavailable during provider sync; retry"
                 .to_string()

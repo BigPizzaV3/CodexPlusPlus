@@ -7,7 +7,8 @@ const catalog = readFileSync(new URL("../../../assets/inject/renderer-inject/70-
 const helpers = catalog.slice(catalog.indexOf("  function codexPerModelContextEnabled("),
   catalog.indexOf("  function patchAppServerModelRequestClient("));
 const service = readFileSync(new URL("../../../assets/inject/renderer-inject/30-service-tier.js", import.meta.url), "utf8");
-const reload = service.slice(service.indexOf("  function codexThreadReloadParams("),
+const reload = service.slice(service.indexOf("  async function resumeCodexThreadAfterUnload("),
+  service.indexOf("  function codexManagedSessionConnection(")) + service.slice(service.indexOf("  function codexThreadReloadParams("),
   service.indexOf("  async function reloadCodexManagedSessionConnection("));
 
 function runtime() {

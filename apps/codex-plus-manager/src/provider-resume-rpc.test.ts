@@ -6,7 +6,7 @@ const fragment = (name: string) => readFileSync(
   new URL(`../../../assets/inject/renderer-inject/${name}`, import.meta.url), "utf8");
 const rpc = fragment("91-extension-rpc.js");
 const service = fragment("30-service-tier.js");
-const provider = service.slice(0, service.indexOf("  function codexManagedSessionConnection("));
+const provider = service.slice(0, service.indexOf("  async function prepareCodexManagedSessionConnection("));
 type Frame = any[];
 
 function runtime() {
@@ -696,7 +696,29 @@ describe("provider preparation", () => {
     }
   });
 
-  it("keeps managed aliases out of index synchronization while unloading an old managed connection", async () => {
+  it("aligns a cold thread before native managed resume even with bulk sync disabled", async () => {
+    for (const source of ["custom", "openai", "retired-provider"]) {
+      const env = runtime();
+      env.settings.providerSyncEnabled = false;
+      env.settings.relayProfiles[0].relayMode = "aggregate";
+      env.settings.managedSessionConnection = {
+        profileId: "relay", provider: "codex_plus_managed", baseUrl: "http://127.0.0.1:62021/v1",
+      };
+      env.state.source = source;
+      env.subscribe();
+      await env.api.align({ conversationId: "thread" }, "local", env.client.sendRequest, env.client);
+      const steps = env.calls.filter(call => call.route || call.method === "thread/resume");
+      assert.deepEqual(steps.map(call => call.route || call.method), ["/thread-provider/prepare", "thread/resume"]);
+      assert.deepEqual(steps[0].payload, {
+        host_id: "local", thread_id: "thread", source_provider: source, target_provider: "codex_plus_managed",
+      });
+      assert.equal(steps[1].params.modelProvider, env.state.source);
+      assert.equal(steps[1].params.config["model_providers.codex_plus_managed"].base_url,
+        env.settings.managedSessionConnection.baseUrl);
+    }
+  });
+
+  it("rejects an unconfigured managed target and aligns the index when leaving a managed connection", async () => {
     const target = runtime();
     target.subscribe();
     target.state.source = "custom";
@@ -713,7 +735,9 @@ describe("provider preparation", () => {
     source.state.status = "idle";
     const prepared = await source.api.align({ threadId: "thread" }, "local", source.client.sendRequest);
     assert.equal(prepared.targetProvider, "custom");
-    assert.equal(source.calls.some((call) => call.route), false);
+    assert.deepEqual(source.calls.find((call) => call.route)?.payload, {
+      host_id: "local", thread_id: "thread", source_provider: "codex_plus_managed", target_provider: "custom",
+    });
     assert.equal(source.calls.some((call) => call.method === "thread/unsubscribe"), true);
   });
 

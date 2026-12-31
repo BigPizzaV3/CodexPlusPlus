@@ -29,7 +29,7 @@ function runtime(mode: "aggregate" | "pureApi", source: string, status: "idle" |
     hasTurns: true,
     generation: "one",
     generationDuringResume: "",
-    activateOnRead: 0,
+    activateOnRead: 0, closing: false,
     pendingClient: null as Promise<any> | null,
     pendingCache: null as Promise<any> | null,
     cached: { modelProvider: source, resumeState: status === "notLoaded" ? "needs_resume" : "resumed",
@@ -67,7 +67,14 @@ function runtime(mode: "aggregate" | "pureApi", source: string, status: "idle" |
         return {};
       }
       if (method === "thread/resume") {
+        if (state.closing) {
+          state.closing = false;
+          throw new Error("thread thread is closing; retry thread/resume after the thread is closed");
+        }
         if (state.status === "notLoaded") {
+          if (params.modelProvider && params.modelProvider !== state.indexedProvider) {
+            throw new Error("Cannot change this thread's model provider on resume");
+          }
           state.connectedProvider = params.modelProvider ?? state.indexedProvider;
           state.status = "idle";
         }
@@ -247,32 +254,30 @@ describe("provider and gateway recovery on the same turn", () => {
 
 describe("aggregate transitions through the installed request wrapper", () => {
   for (const source of ["custom", "openai"]) {
-    it(`does not prepare the ordinary index when entering aggregate from ${source}`, async () => {
+    it(`aligns the thread index before entering aggregate from ${source}`, async () => {
       const env = runtime("aggregate", source, "notLoaded");
       const result = await env.client.sendRequest("thread/resume", { threadId: "thread" });
 
       assert.equal(result.modelProvider, "codex_plus_managed");
-      assert.equal(env.preparations.length, 0);
+      assert.deepEqual(env.preparations.map(p => p.target_provider), ["codex_plus_managed"]);
     });
   }
 
+  it("prepares once and sends exactly one turn when closing outlasts unsubscribe", async () => {
+    const env = runtime("aggregate", "custom", "idle", false);
+    env.state.closing = true;
+    await env.client.sendRequest("turn/start", { threadId: "thread", input: [] });
+    assert.equal(env.preparations.length, 1);
+    assert.deepEqual(env.calls.filter(call => ["thread/unsubscribe", "thread/resume", "turn/start"].includes(call.method))
+      .map(call => call.method), ["thread/unsubscribe", "thread/resume", "thread/resume", "turn/start"]);
+    assert.equal(env.calls.at(-1)?.provider, "codex_plus_managed");
+  });
+
   it("does not send on a loaded managed connection after switching to pure API", async () => {
     const env = runtime("pureApi", "codex_plus_managed", "idle");
-    let failure: unknown;
-    try {
-      await env.client.sendRequest("turn/start", { threadId: "thread", input: [] });
-    } catch (error) {
-      failure = error;
-    }
-
-    assert.equal(env.preparations.length, 0);
-    const turns = env.calls.filter((call) => call.method === "turn/start");
-    if (turns.length) {
-      assert.equal(turns.length, 1);
-      assert.equal(turns[0].provider, "custom");
-    } else {
-      assert.match(String(failure), /供应商|连接|provider|connection/i);
-    }
+    await env.client.sendRequest("turn/start", { threadId: "thread", input: [] });
+    assert.deepEqual(env.preparations.map(p => p.target_provider), ["custom"]);
+    assert.deepEqual(env.calls.filter(call => call.method === "turn/start").map(call => call.provider), ["custom"]);
   });
 
   for (const enabled of [false, true]) {
@@ -295,7 +300,7 @@ describe("aggregate transitions through the installed request wrapper", () => {
             assert.ok(plan?.before);
             await plan.before("thread", true, candidate, new AbortController().signal);
             assert.equal(env.state.connectedProvider, target, `${mode}/${enabled}/${status}/${field}`);
-            assert.equal(env.preparations.length, 0);
+            assert.deepEqual(env.preparations.map(p => p.target_provider), [target]);
             const resume = env.calls.find((call) => call.method === "thread/resume");
             assert.equal(resume?.params.model, "saved-model");
             assert.equal(resume?.params.config?.model_reasoning_effort, "high");
@@ -450,7 +455,7 @@ describe("aggregate transitions through the installed request wrapper", () => {
     assert.equal(result.modelProvider, "custom");
     assert.equal(result.model, "saved-model");
     assert.equal(result.reasoningEffort, "high");
-    assert.equal(env.preparations.length, 0);
+    assert.deepEqual(env.preparations.map(p => p.target_provider), ["custom"]);
   });
 
   for (const enabled of [false, true]) {
@@ -466,7 +471,7 @@ describe("aggregate transitions through the installed request wrapper", () => {
           assert.ok(plan?.before);
           await plan.before(params, true, frame, new AbortController().signal);
           assert.equal(env.state.connectedProvider, target);
-          assert.equal(env.preparations.length, 0);
+          assert.deepEqual(env.preparations.map(p => p.target_provider), [target]);
         }
       });
     }
@@ -478,7 +483,7 @@ describe("aggregate transitions through the installed request wrapper", () => {
       { threadId: "thread", model: "chosen", modelProvider: "codex_plus_managed" });
     assert.equal(result.modelProvider, "custom");
     assert.equal(result.model, "chosen");
-    assert.equal(env.preparations.length, 0);
+    assert.deepEqual(env.preparations.map(p => p.target_provider), ["custom"]);
   });
 
   it("continues on the native connection when aggregate preparation is unavailable before any changes", async () => {

@@ -2058,9 +2058,19 @@ impl BridgeDataService for LauncherDataService {
     async fn prepare_thread_provider(&self, request: Value) -> anyhow::Result<Value> {
         tokio::task::spawn_blocking(move || {
             let settings = codex_plus_core::settings::SettingsStore::default().load()?;
+            // 单条续接可以进出受管连接；内部别名不能由请求自行启用。
+            let entering = request["target_provider"] == "codex_plus_managed";
+            let leaving = request["source_provider"] == "codex_plus_managed";
+            let enabled = if entering {
+                settings.uses_managed_session_connection()
+            } else if leaving {
+                !settings.uses_managed_session_connection()
+            } else {
+                settings.provider_sync_enabled
+            };
             codex_plus_data::prepare_thread_provider(
                 &codex_plus_core::codex_sqlite::default_codex_home_dir(),
-                settings.provider_sync_enabled,
+                enabled,
                 &request,
             )
         })

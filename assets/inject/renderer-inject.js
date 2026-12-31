@@ -547,7 +547,7 @@
   let codexPlusLastAppScope = null;
   const codexThreadScrollKey = "codexThreadScroll";
   const codexServiceTierRequestOverrideVersion = "10";
-  const codexAppServerModelRequestPatchVersion = "53";
+  const codexAppServerModelRequestPatchVersion = "54";
   const codexAppServerClientCaptureMarker = "AppServerRequestClient is missing a message dispatcher";
   const codexAppServerClientCaptureAnchor = "async sendRequest(";
   const codexRemoteSessionRecoveryVersion = "8";
@@ -13216,12 +13216,12 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
           throw new Error("此会话属于官方供应商。如需迁移历史会话，请在「会话 → Codex → 修复与维护」开启「切换供应商时同步会话归属」，然后重启 Codex。");
         } else if (status === "idle" && read.thread.modelProvider === target) {
           return params;
-        } else if (status !== "notLoaded" && read.thread.modelProvider !== target) {
-          if (status === "idle" && read.thread.modelProvider === "codex_plus_managed") {
+        } else if (read.thread.modelProvider !== target) {
+          if (read.thread.modelProvider === "codex_plus_managed") {
             await prepareCodexThreadProviderWithTimeout(method, { ...params, modelProvider: target },
               hostId, sendRequest, internalResume, true);
             assertUnchanged();
-          } else {
+          } else if (status !== "notLoaded") {
             throw new Error("此会话仍使用旧供应商连接，请重新启动 Codex 后重试");
           }
         }
@@ -13423,7 +13423,8 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
         && (requestedProvider === "openai" || (requestedProvider === "custom" && params.config?.model_provider === "openai"))
         && ["openai", "custom"].includes(sourceProvider)
         && config.config.model_provider === "custom" && codexRemoteSessionTargetProvider() === "custom";
-      const targetProvider = managed?.provider ?? (requestedProvider === "codex_plus_managed" || staleOfficial
+      const targetProvider = managed?.provider ?? (sourceProvider === "codex_plus_managed"
+        || requestedProvider === "codex_plus_managed" || staleOfficial
         ? codexRemoteSessionTargetProvider() || config.config.model_provider || "openai"
         : requestedProvider ?? config.config.model_provider ?? "openai");
       if (targetProvider === "codex_plus_managed" && !managed) return null;
@@ -13435,8 +13436,9 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       const loaded = read.thread.status.type !== "notLoaded" || cached?.resumeState === "resumed";
       if (typeof sourceProvider !== "string" || !sourceProvider
           || typeof targetProvider !== "string" || !targetProvider) return null;
-      const needsIndex = codexPlusBackendSettings.providerSyncEnabled && sourceProvider !== targetProvider
-        && sourceProvider !== "codex_plus_managed" && targetProvider !== "codex_plus_managed";
+      // 原生 resume 不允许临时更换 provider。进出受管连接也必须先对齐这一条会话的索引。
+      const needsIndex = sourceProvider !== targetProvider
+        && (codexPlusBackendSettings.providerSyncEnabled || managed || sourceProvider === "codex_plus_managed");
       if (!codexPlusBackendSettings.providerSyncEnabled && !managed
           && sourceProvider !== "codex_plus_managed" && runtimeProvider !== "codex_plus_managed") return null;
       if (!needsIndex && runtimeProvider === targetProvider && !state.pending) {
@@ -13565,8 +13567,10 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
         }
         state.resuming = ++codexThreadProviderResumeSequence;
         try {
-          const resumed = await sendRequest("thread/resume", resumeParams,
-            { ...options, __codexPlusProviderResume: state.resuming });
+          const resumed = await resumeCodexThreadAfterUnload(sendRequest, resumeParams,
+            { ...options, __codexPlusProviderResume: state.resuming }, signal, () => {
+              if (signature() !== before) throw new Error("供应商配置已变化，请重新打开会话");
+            });
           signal?.throwIfAborted();
           if (resumed.modelProvider !== targetProvider) throw new Error("会话尚未切换到目标供应商，请重试");
           if (signature() !== before) throw new Error("供应商配置已变化，请重新打开会话");
@@ -13799,6 +13803,13 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
           }
           let unloaded = read.thread.status.type === "notLoaded";
           let resumed;
+          const resume = () => resumeCodexThreadAfterUnload(sendRequest, resumeParams,
+            { ...options, __codexPlusProviderResume: state.resuming }, signal, async () => {
+              const current = await codexGatewayConnectionGeneration();
+              if (!current.active || current.generation !== gateway.generation) {
+                throw new Error("本地服务连接已变化，请重新发送");
+              }
+            });
           if (client && !unloaded) {
             subscription = client.subscribe({
               type: "notification", key: { hostId: "local" }, methods: ["thread/status/changed"],
@@ -13823,7 +13834,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
           if (!unloaded && client && read.thread.status.type === "idle") {
             mayContinueNatively = false;
             state.resuming = --codexGatewayResumeSequence;
-            resumed = await sendRequest("thread/resume", resumeParams, { ...options, __codexPlusProviderResume: state.resuming });
+            resumed = await resume();
             signal.throwIfAborted();
             await new Promise((resolve) => setTimeout(resolve, 0));
             signal.throwIfAborted();
@@ -13857,7 +13868,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
           if (!resumed) {
             mayContinueNatively = false;
             state.resuming = --codexGatewayResumeSequence;
-            resumed = await sendRequest("thread/resume", resumeParams, { ...options, __codexPlusProviderResume: state.resuming });
+            resumed = await resume();
             signal.throwIfAborted();
           }
           if (resumed.modelProvider !== provider) throw new Error("会话尚未切换到目标供应商，请重试");
@@ -13922,6 +13933,22 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       })]);
     } finally {
       clearTimeout(timer);
+    }
+  }
+
+  // notLoaded 只表示已从加载列表移除；原生可能仍在关闭旧线程。仅重试被明确拒绝的恢复，不重放消息。
+  async function resumeCodexThreadAfterUnload(sendRequest, params, options, signal, beforeRetry) {
+    const closing = `thread ${params.threadId} is closing; retry thread/resume after the thread is closed`;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await sendRequest("thread/resume", params, options);
+      } catch (error) {
+        if (attempt >= 6 || !String(error?.message || error).includes(closing)) throw error;
+        await new Promise(resolve => setTimeout(resolve, 50 * 2 ** attempt));
+        signal?.throwIfAborted();
+        await beforeRetry?.();
+        signal?.throwIfAborted();
+      }
     }
   }
 
@@ -14175,7 +14202,8 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     // 已加载 resume 忽略连接覆盖，必须先卸载空闲会话再恢复。
     await sendRequest("thread/unsubscribe", { threadId }, recoveryOptions);
     assertCodexManagedSessionConnection(signature);
-    const result = await sendRequest("thread/resume", protectedParams, recoveryOptions);
+    const result = await resumeCodexThreadAfterUnload(sendRequest, protectedParams, recoveryOptions,
+      options?.signal, () => assertCodexManagedSessionConnection(signature));
     if (result?.modelProvider !== "codex_plus_managed") throw new Error("会话未采用受管连接配置");
     return result;
   }
@@ -39141,7 +39169,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
           throw unloadError;
         }
       }
-      const resumed = await originalSendRequest("thread/resume", resumeParams, recoveryOptions);
+      const resumed = await resumeCodexThreadAfterUnload(originalSendRequest, resumeParams, recoveryOptions, options?.signal);
       needsResubscribe = false;
       if (!["idle", "systemError"].includes(resumed.thread.status.type)) {
         if (!hasOverride) {

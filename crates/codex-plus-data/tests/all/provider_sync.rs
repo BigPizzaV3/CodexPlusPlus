@@ -277,6 +277,34 @@ fn thread_provider_prepare_rejects_identity_and_provider_conflicts_without_backu
 }
 
 #[test]
+fn thread_provider_prepare_managed_resume_only_changes_the_selected_index() {
+    let managed = "codex_plus_managed";
+    for source in ["custom", "openai", "retired-provider"] {
+        let temp = tempdir().unwrap();
+        let home = temp.path();
+        write_provider_config_with_tables(home, "custom", &[managed]);
+        let path = home.join("state_5.sqlite");
+        create_state_db_with_providers(&path, &[("thread-1", source, 0), ("other", source, 0)]);
+        create_local_thread_catalog_db(&path, &[("thread-1", source)]);
+        let mut request = thread_provider_prepare_request();
+        request["source_provider"] = json!(source);
+        request["target_provider"] = json!(managed);
+        assert_eq!(prepare_thread_provider(home, false, &request).unwrap()["status"], "disabled");
+        let result = prepare_thread_provider(home, true, &request).unwrap();
+        assert_eq!(result["sqlite_rows_updated"], 2);
+        let db = Connection::open(&path).unwrap();
+        let providers = db.prepare("SELECT model_provider FROM threads ORDER BY id").unwrap()
+            .query_map([], |row| row.get(0)).unwrap().collect::<rusqlite::Result<Vec<String>>>().unwrap();
+        assert_eq!(providers, [source, managed]);
+        request["source_provider"] = json!(managed);
+        request["target_provider"] = json!("openai");
+        assert!(prepare_thread_provider(home, true, &request).is_err());
+        request["target_provider"] = json!("custom");
+        assert_eq!(prepare_thread_provider(home, true, &request).unwrap()["sqlite_rows_updated"], 2);
+    }
+}
+
+#[test]
 fn thread_provider_prepare_disabled_and_already_aligned_do_not_write() {
     for enabled in [false, true] {
         let temp = tempdir().unwrap();

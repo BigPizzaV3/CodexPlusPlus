@@ -2534,6 +2534,12 @@ impl BackendSettings {
             .cloned()
     }
 
+    pub fn uses_managed_session_connection(&self) -> bool {
+        self.relay_profiles_enabled && self.active_aggregate_relay_profile().is_some_and(|profile| {
+            profile.session_provider == RelaySessionProvider::Custom && !profile.sync_default_member_login
+        })
+    }
+
     pub fn active_relay_session_provider(&self) -> RelaySessionProvider {
         if let Some(profile) = self.active_aggregate_relay_profile() {
             return profile.session_provider;
