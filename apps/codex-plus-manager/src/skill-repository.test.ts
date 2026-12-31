@@ -3,7 +3,7 @@ import test from "node:test";
 import { parseSkillRepository, resolveSkillSource } from "./skill-repository.ts";
 
 test("accepts GitHub URLs and repository names", () => {
-  for (const value of ["openai/skills", "https://github.com/openai/skills.git", "https://www.github.com/openai/skills/?tab=readme#top"]) {
+  for (const value of ["openai/skills", "https://github.com/openai/skills.git", "https://github.com/openai/skills.GIT", "https://www.github.com/openai/skills/?tab=readme#top"]) {
     assert.deepEqual(parseSkillRepository(value), { owner: "openai", name: "skills", branch: "main", subdir: "", enabled: true });
   }
 });

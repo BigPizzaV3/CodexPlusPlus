@@ -8,6 +8,7 @@ describe("GitHub repository homepage detection", () => {
       "https://github.com/0xTotoroX/codex-hide-usage-alert",
       "https://www.github.com/0xTotoroX/tux-toolbar-buddy/",
       "https://github.com/0xTotoroX/codex-hide-usage-alert.git",
+      "https://github.com/0xTotoroX/codex-hide-usage-alert.GIT",
       "https://github.com/BigPizzaV3/CodexPlusPlus?tab=readme-ov-file#readme",
     ];
 
