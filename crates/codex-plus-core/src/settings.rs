@@ -1491,6 +1491,8 @@ pub struct BackendSettings {
     pub codex_extra_args: Vec<String>,
     #[serde(rename = "codexLaunchProxy", default)]
     pub codex_launch_proxy: String,
+    #[serde(rename = "codexBrowserProxyEnabled", default)]
+    pub codex_browser_proxy_enabled: bool,
     #[serde(rename = "providerSyncEnabled", default)]
     pub provider_sync_enabled: bool,
     /// 「启动前修复会话索引」：扫描 rollout 补 `thread_items` 投影，纯增量、不改 provider。
@@ -2137,6 +2139,7 @@ impl Default for BackendSettings {
             codex_app_auto_takeover_when_active: default_auto_takeover_when_active(),
             codex_extra_args: Vec::new(),
             codex_launch_proxy: String::new(),
+            codex_browser_proxy_enabled: false,
             provider_sync_enabled: false,
             session_index_repair_enabled: default_session_index_repair_enabled(),
             session_source_rules: Vec::new(),
@@ -4581,6 +4584,7 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     merge_bool_setting(target, source, "codexAppStandaloneQuotaUnlock");
     merge_bool_setting(target, source, "codexAppDisableWorkView");
     merge_bool_setting(target, source, "codexAppSkipCloudSession");
+    merge_bool_setting(target, source, "codexBrowserProxyEnabled");
     merge_bool_setting(target, source, "codexAppPluginMarketplaceUnlock");
     merge_bool_setting(target, source, "codexAppModelWhitelistUnlock");
     merge_bool_setting(target, source, "codexAppSessionDelete");
@@ -8376,10 +8380,15 @@ goals = true
         let store = SettingsStore::new(path.clone());
         let mut settings = store.load().unwrap();
         assert!(settings.codex_launch_proxy.is_empty());
+        assert!(!settings.codex_browser_proxy_enabled);
+        store.update(json!({"codexBrowserProxyEnabled": true})).unwrap();
+        settings = store.load().unwrap();
+        assert!(settings.codex_browser_proxy_enabled);
         settings.codex_launch_proxy = " https://proxy.example:443/ ".into();
         store.save(&settings).unwrap();
         let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["codexLaunchProxy"], "https://proxy.example:443");
+        assert_eq!(saved["codexBrowserProxyEnabled"], true);
         for invalid in [
             "http://user:pass@proxy.example:80", "http://host:80/path", "http://host:80?key=x",
             "http://host:0", "http://host:65536", "http://host", "http://:80", "http://host:80;direct://",

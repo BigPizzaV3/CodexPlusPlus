@@ -1381,6 +1381,8 @@ export const EN_PLAIN: Record<string, string> = {
   "应用与入口": "App and entry",
   "已手动指定": "Set manually",
   "Codex 启动代理": "Codex launch proxy",
+  "浏览器工具代理增强": "Browser tool proxy support",
+  "让浏览器工具优先使用 Codex 启动代理，未填写时沿用环境或系统代理。完全退出 Codex 后从 Codex++ 重新启动生效。": "Use the Codex launch proxy for browser tools, or the environment or system proxy if blank. Quit Codex completely and relaunch it from Codex++.",
   "仅用于从 Codex++ 启动的 Codex 及其子进程。填写可用的 HTTP(S) 代理地址，留空沿用原网络设置。完全退出并重新启动 Codex 后生效。": "Applies only to Codex launched by Codex++ and its child processes. Enter a working HTTP(S) proxy or leave blank to keep your network settings. Fully quit and restart Codex to apply.",
   "代理未保存。请填写 http://主机:端口 或 https://主机:端口，不含账号、密码或路径。": "Proxy not saved. Enter http://host:port or https://host:port without credentials or a path.",
   "额外启动参数": "Extra launch arguments",

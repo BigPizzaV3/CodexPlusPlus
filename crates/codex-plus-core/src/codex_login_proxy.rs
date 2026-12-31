@@ -155,7 +155,7 @@ fn app_kernel(app_dir: &Path) -> Option<PathBuf> {
 }
 
 /// 代理入口就是本程序的另一个名字：Unix 用软链接；Windows 建软链接要管理员权限，用硬链接，跨盘时复制。
-fn install_entry(program: &Path, entry: &Path) -> anyhow::Result<()> {
+pub(crate) fn install_entry(program: &Path, entry: &Path) -> anyhow::Result<()> {
     let program = program.canonicalize().unwrap_or_else(|_| program.to_path_buf());
     #[cfg(unix)]
     {
