@@ -16,7 +16,7 @@ function runtime(firstRead?: Promise<any>, active = true) {
     turns: 1, ephemeral: false, failResume: false, changeDuringResume: false, changeDuringStart: false,
     readFailure: "", preflightFailure: "", pendingDuringRead: false, failUnsubscribe: false, missingMode: false,
     waitingRead: null as Promise<any> | null, failAfterResume: false,
-    perModelContext: false,
+    perModelContext: false, resumeErrors: [] as Error[], onReject: () => {}, delayedUnload: false,
   };
   const window = {} as any;
   const notices: string[] = [];
@@ -45,6 +45,7 @@ function runtime(firstRead?: Promise<any>, active = true) {
     }),
     (config: any, context: any) => ({ thread_unload_delay_secs: 0, ...config, ...context.config }));
   const baseline = api.baseline(active);
+  let notifyUnloaded: () => void;
   const client = {
     async getConversation() {
       if (state.preflightFailure === "cache") throw new Error("cache unavailable");
@@ -54,7 +55,8 @@ function runtime(firstRead?: Promise<any>, active = true) {
     async unsubscribeInactiveConversation() {
       calls.push({ method: "client/unsubscribe", params: {} });
     },
-    subscribe() {
+    subscribe({ listener }: { listener: (event: any) => void }) {
+      notifyUnloaded = () => listener({ params: { threadId: "thread", status: { type: "notLoaded" } } });
       if (state.preflightFailure === "subscribe") throw new Error("subscribe unavailable");
       const promise = Promise.resolve({ [Symbol.dispose]() {} }) as Promise<any> & { [Symbol.dispose]: () => void };
       promise[Symbol.dispose] = () => {};
@@ -84,12 +86,18 @@ function runtime(firstRead?: Promise<any>, active = true) {
       return { data: Array.from({ length: state.turns }) };
     }
     if (method === "thread/unsubscribe") {
-      state.status = "notLoaded";
+      if (!state.delayedUnload) state.status = "notLoaded";
       if (state.failUnsubscribe) throw new Error("unsubscribe failed");
       return {};
     }
     if (method === "thread/resume") {
+      const error = state.resumeErrors.shift();
+      if (error) {
+        state.onReject();
+        throw error;
+      }
       if (state.failResume) throw new Error("resume failed");
+      if (state.delayedUnload) notifyUnloaded();
       state.status = "idle";
       if (state.changeDuringResume) state.generation = "two";
       if (state.failAfterResume) state.readFailure = "post-resume read failed";
@@ -99,8 +107,8 @@ function runtime(firstRead?: Promise<any>, active = true) {
     if (method === "thread/settings/update") return {};
     throw new Error(`Unexpected method: ${method}`);
   };
-  const run = (params: any = { threadId: "thread", model: "chosen", effort: "high" }) =>
-    api.reconnect("turn/start", params, "local", send, client);
+  const run = (params: any = { threadId: "thread", model: "chosen", effort: "high" }, signal?: AbortSignal) =>
+    api.reconnect("turn/start", params, "local", send, client, signal);
   const start = async () => {
     const generation = await api.reconnect("thread/start", {}, "local", send, client);
     const result = await send("thread/start", {});
@@ -110,6 +118,61 @@ function runtime(firstRead?: Promise<any>, active = true) {
 }
 
 describe("gateway reconnect on the next turn", () => {
+  const closing = new Error("RPC: thread thread is closing; retry thread/resume after the thread is closed");
+
+  for (const delayed of [true, false]) {
+    it(`retries only the rejected resume when notLoaded arrives ${delayed ? "during" : "before"} resume`, async () => {
+      const env = runtime();
+      await env.baseline;
+      env.state.generation = "two";
+      env.state.delayedUnload = delayed;
+      env.state.resumeErrors.push(closing);
+      await env.run();
+      await env.run();
+      assert.deepEqual(env.calls.slice(-4).map(call => call.method),
+        ["thread/unsubscribe", "thread/read", "thread/resume", "thread/resume"]);
+      assert.equal(env.calls.at(-1)?.params, env.calls.at(-2)?.params);
+      assert.equal(env.calls.filter(call => call.method === "thread/unsubscribe").length, 1);
+    });
+  }
+
+  it("propagates a persistent close after a bounded wait", async () => {
+    const env = runtime();
+    await env.baseline;
+    env.state.generation = "two";
+    env.state.resumeErrors = Array(10).fill(closing);
+    await assert.rejects(env.run(), error => error === closing);
+    assert.equal(env.calls.filter(call => call.method === "thread/resume").length, 7);
+    assert.equal(env.window.__codexPlusConnectionRecoveryPending.size, 0);
+  });
+
+  it("does not retry unrelated closed errors or another thread's close", async () => {
+    for (const message of ["stream closed", closing.message.replace("thread thread", "thread other")]) {
+      const env = runtime();
+      await env.baseline;
+      env.state.generation = "two";
+      env.state.resumeErrors.push(new Error(message));
+      await assert.rejects(env.run(), { message });
+      assert.equal(env.calls.filter(call => call.method === "thread/resume").length, 1);
+    }
+  });
+
+  it("stops on cancellation or a changed gateway during close", async () => {
+    for (const abort of [true, false]) {
+      const env = runtime();
+      await env.baseline;
+      env.state.generation = "two";
+      const controller = new AbortController();
+      env.state.resumeErrors.push(closing);
+      env.state.onReject = () => {
+        if (abort) controller.abort();
+        else env.state.generation = "three";
+      };
+      await assert.rejects(env.run(undefined, controller.signal), abort ? /aborted/i : /连接已变化/);
+      assert.equal(env.calls.filter(call => call.method === "thread/resume").length, 1);
+    }
+  });
+
   it("establishes the page baseline without reloading unchanged existing sessions", async () => {
     const env = runtime();
     await env.run();

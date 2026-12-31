@@ -1911,13 +1911,7 @@ fn public_model_catalog_value(catalog: Value) -> Value {
 fn managed_session_connection(settings: &BackendSettings) -> Value {
     // 固定所有自定义会话聚合的本地传输，模型聚合与故障转移共用这一入口。
     // 不要把成员的真实认证信息下发给 renderer。
-    let Some(aggregate) = settings.active_aggregate_relay_profile() else {
-        return Value::Null;
-    };
-    if !settings.relay_profiles_enabled
-        || aggregate.session_provider != crate::settings::RelaySessionProvider::Custom
-        || aggregate.sync_default_member_login
-    {
+    if !settings.uses_managed_session_connection() {
         return Value::Null;
     }
     json!({

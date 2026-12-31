@@ -1929,7 +1929,7 @@
           throw unloadError;
         }
       }
-      const resumed = await originalSendRequest("thread/resume", resumeParams, recoveryOptions);
+      const resumed = await resumeCodexThreadAfterUnload(originalSendRequest, resumeParams, recoveryOptions, options?.signal);
       needsResubscribe = false;
       if (!["idle", "systemError"].includes(resumed.thread.status.type)) {
         if (!hasOverride) {
