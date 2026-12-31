@@ -9929,3 +9929,103 @@ fn loading_settings_collapses_duplicated_worktree_preferences() {
     let settings = codex_plus_core::settings::SettingsStore::new(path).load().unwrap();
     assert_eq!(worktree_preferences(&settings.relay_profiles[0].config_contents).len(), 2);
 }
+
+#[test]
+fn inline_table_merge_common_config_preserves_other_features_keys() {
+    let profile = "features = { goals = false, shell_tool = true }\n";
+    let common = "sandbox_mode = \"workspace-write\"\n";
+    let merged = merge_common_config_into_config(profile, common).unwrap();
+    let parsed: toml::Value = toml::from_str(&merged).unwrap();
+    let features = parsed
+        .get("features")
+        .and_then(toml::Value::as_table)
+        .expect("features table should exist");
+    assert_eq!(
+        features.get("goals").and_then(toml::Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        features.get("shell_tool").and_then(toml::Value::as_bool),
+        Some(true),
+        "merged config dropped sibling inline features key: {merged}"
+    );
+}
+
+#[test]
+fn inline_table_set_goals_preserves_siblings_and_clears_goals() {
+    let temp = tempfile::tempdir().unwrap();
+    let config_path = temp.path().join("config.toml");
+    std::fs::write(&config_path, "features = { shell_tool = true }\n").unwrap();
+
+    set_codex_goals_feature_in_home(temp.path(), true).unwrap();
+    let enabled_text = std::fs::read_to_string(&config_path).unwrap();
+    let enabled_doc: toml::Value = toml::from_str(&enabled_text).unwrap();
+    let enabled_features = enabled_doc["features"].as_table().unwrap();
+    assert_eq!(
+        enabled_features.get("goals").and_then(toml::Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        enabled_features
+            .get("shell_tool")
+            .and_then(toml::Value::as_bool),
+        Some(true),
+        "enabling goals wiped inline sibling feature: {enabled_text}"
+    );
+
+    // 写回内联表后再关闭 goals，应移除 goals 并保留 shell_tool。
+    std::fs::write(
+        &config_path,
+        "features = { goals = true, shell_tool = true }\n",
+    )
+    .unwrap();
+    set_codex_goals_feature_in_home(temp.path(), false).unwrap();
+    let disabled_text = std::fs::read_to_string(&config_path).unwrap();
+    let disabled_doc: toml::Value = toml::from_str(&disabled_text).unwrap();
+    let disabled_features = disabled_doc["features"].as_table().unwrap();
+    assert!(
+        disabled_features.get("goals").is_none(),
+        "disabling goals left goals key in inline features: {disabled_text}"
+    );
+    assert_eq!(
+        disabled_features
+            .get("shell_tool")
+            .and_then(toml::Value::as_bool),
+        Some(true)
+    );
+}
+
+#[test]
+fn inline_table_clear_relay_config_removes_managed_provider_and_keeps_custom_one() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("config.toml"),
+        r#"model = "gpt-5"
+model_provider = "custom"
+model_providers = { custom = { name = "custom", wire_api = "responses", base_url = "https://relay.example.test/v1", experimental_bearer_token = "sk-test-redacted" }, custom1 = { name = "custom1", wire_api = "responses", base_url = "https://keep.example.test/v1" } }
+"#,
+    )
+    .unwrap();
+
+    clear_relay_config_to_home(temp.path()).unwrap();
+    let updated = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
+    let parsed: toml::Value = toml::from_str(&updated).unwrap();
+    let providers = parsed
+        .get("model_providers")
+        .and_then(toml::Value::as_table)
+        .expect("custom1 provider should remain");
+    assert!(
+        providers.get("custom").is_none(),
+        "managed inline provider was not removed: {updated}"
+    );
+    assert!(!updated.contains("https://relay.example.test/v1"));
+    assert!(!updated.contains("sk-test-redacted"));
+    assert_eq!(
+        providers
+            .get("custom1")
+            .and_then(toml::Value::as_table)
+            .and_then(|t| t.get("base_url"))
+            .and_then(toml::Value::as_str),
+        Some("https://keep.example.test/v1")
+    );
+}
