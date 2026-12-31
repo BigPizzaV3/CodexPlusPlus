@@ -463,7 +463,18 @@ fn run(dir: &Path, args: Vec<std::ffi::OsString>) -> anyhow::Result<i32> {
     let input = child.stdin.take().context("内核没有标准输入")?;
     let output = child.stdout.take().context("内核没有标准输出")?;
     pump(std::io::stdin(), std::io::stdout(), input, output, |message| log(dir, message))?;
-    Ok(child.wait().unwrap_or(1))
+    #[cfg(target_os = "macos")]
+    {
+        Ok(child.wait().unwrap_or(1))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(child
+            .wait()
+            .context("等待 Codex 内核结束失败")?
+            .code()
+            .unwrap_or(1))
+    }
 }
 
 /// 不需要登录时只转发。Unix 直接换成真正的内核，不多留一个进程。
