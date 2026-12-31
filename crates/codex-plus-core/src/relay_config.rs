@@ -4546,16 +4546,48 @@ fn merge_duplicate_toml_blocks(contents: &str) -> Option<DocumentMut> {
     let mut merged = DocumentMut::new();
     for block in blocks {
         if let Ok(block_doc) = block.parse::<DocumentMut>() {
-            merge_toml_table_like(merged.as_table_mut(), block_doc.as_table());
+            merge_recovered_block(merged.as_table_mut(), block_doc.as_table());
             continue;
         }
         // 单块解析失败时只降级这一块（块内逐行去重后再试），而不是让整体退回
         // 全局逐行去重，避免一处坏块把其它块里已经解析好的字段一起丢掉。
         let repaired = dedupe_duplicate_headers_within_block(&block);
         let block_doc: DocumentMut = repaired.parse().ok()?;
-        merge_toml_table_like(merged.as_table_mut(), block_doc.as_table());
+        merge_recovered_block(merged.as_table_mut(), block_doc.as_table());
     }
+    // 各块独立解析，位置都从 1 开始。统一位置后按树序输出，避免子表排到父表之前。
+    struct TreeOrder;
+    impl toml_edit::visit_mut::VisitMut for TreeOrder {
+        fn visit_table_mut(&mut self, table: &mut toml_edit::Table) {
+            table.set_position(0);
+            toml_edit::visit_mut::visit_table_mut(self, table);
+        }
+    }
+    toml_edit::visit_mut::VisitMut::visit_document_mut(&mut TreeOrder, &mut merged);
     Some(merged)
+}
+
+// #4045: 父数组表和子表之间可能夹着其他表。单独解析子块会生成隐式父表，
+// 它指向前面最近一条数组元素，不能像独立配置那样覆盖整个数组。
+fn merge_recovered_block(target: &mut toml_edit::Table, block: &toml_edit::Table) {
+    for (key, item) in block.iter() {
+        let Some(existing) = target.get_mut(key) else {
+            target.insert(key, item.clone());
+            continue;
+        };
+        if let Some(child) = item.as_table().filter(|table| table.is_implicit()) {
+            let parent = match existing {
+                Item::ArrayOfTables(groups) => groups.iter_mut().last(),
+                Item::Table(table) => Some(table),
+                _ => None,
+            };
+            if let Some(parent) = parent {
+                merge_recovered_block(parent, child);
+                continue;
+            }
+        }
+        merge_toml_item(existing, item);
+    }
 }
 
 /// 单块级别的降级：在这一个块内部按整行表头字符串去重，保留首次出现的表头
@@ -4723,9 +4755,19 @@ fn validate_toml_config(config_text: &str, path: &Path) -> anyhow::Result<()> {
     if config_text.trim().is_empty() {
         return Ok(());
     }
-    config_text
+    let config = config_text
         .parse::<toml::Table>()
         .with_context(|| format!("{} 不是有效 TOML", path.display()))?;
+    // #4045: 孤立的 [[hooks.Event.hooks]] 仍是合法 TOML，但 Codex 要求事件为数组。
+    if let Some(hooks) = config.get("hooks").and_then(toml::Value::as_table) {
+        for &event in crate::user_scripts::EXTENSION_HOOK_EVENTS {
+            if hooks.get(event).and_then(toml::Value::as_table)
+                .is_some_and(|table| table.contains_key("hooks"))
+            {
+                anyhow::bail!("{} 中 hooks.{event} 必须是数组，请检查 [[hooks.{event}]] 表头", path.display());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -4738,33 +4780,39 @@ fn normalize_config_text_for_write(config_text: &str) -> String {
 /// TOML 允许直接声明 `[[hooks.Event.hooks]]`，这会把缺失的父级隐式建成普通表。
 /// Codex 的 hooks schema 要求事件本身是数组表，所以落盘前把这种可识别的残形
 /// 包回一个数组表。`hooks.state` 是普通表，保持原样。
-pub(crate) fn repair_flattened_hook_array_tables(doc: &mut DocumentMut) {
-    let Some(hooks) = doc.get_mut("hooks").and_then(Item::as_table_like_mut) else {
-        return;
+pub(crate) fn repair_flattened_hook_array_tables(doc: &mut DocumentMut) -> bool {
+    let Some(hooks) = doc.get_mut("hooks").and_then(Item::as_table_mut) else {
+        return false;
     };
-    let keys: Vec<String> = hooks
-        .iter()
-        .filter_map(|(key, item)| {
-            (key != "state"
-                && matches!(item, Item::Table(_))
-                && item
-                    .get("hooks")
-                    .is_some_and(|nested| nested.as_array_of_tables().is_some() || nested.as_array().is_some()))
-                .then_some(key.to_string())
-        })
-        .collect();
-    for key in keys {
-        let Some(item) = hooks.get_mut(&key) else {
+    let mut changed = false;
+    for (key, item) in hooks.iter_mut() {
+        let event = key.get();
+        let Item::Table(table) = item else { continue };
+        if event == "state" {
+            continue;
+        }
+        let Some(actions) = table.get("hooks").filter(|a| a.is_array_of_tables() || a.is_array()) else {
             continue;
         };
-        let old = std::mem::replace(item, Item::None);
-        let Item::Table(table) = old else {
-            continue;
-        };
+        if table.is_implicit() {
+            // 不为不完整的孤立动作猜测分组，留给写入前校验拒绝。
+            if table.len() != 1 || !crate::extension_hooks::can_restore_hook_actions(actions, event) {
+                continue;
+            }
+            if let Some(position) = actions.as_array_of_tables()
+                .and_then(|a| a.get(0))
+                .and_then(toml_edit::Table::position)
+            {
+                table.set_position(position);
+            }
+            table.set_implicit(false);
+        }
         let mut groups = toml_edit::ArrayOfTables::new();
-        groups.push(table);
+        groups.push(std::mem::take(table));
         *item = Item::ArrayOfTables(groups);
+        changed = true;
     }
+    changed
 }
 
 /// 用 live 的键补齐 target 里缺的键，不覆盖 target 已有的值。
@@ -5581,9 +5629,8 @@ fn preserve_live_hook_definitions(target_doc: &mut DocumentMut, live_doc: &Docum
         if key == "state" {
             continue;
         }
-        // 只搬运定义类子表（hooks.X 形式），不搬运 live 独有的标量键，
-        // 否则会把本机个性化设置带进 profile 模板。
-        if value.as_table_like().is_none() {
+        // 保留 [[hooks.Event]] 和内联数组，不能只复制子表，也不要搬运普通标量。
+        if !value.is_table_like() && !value.is_array_of_tables() && !value.is_array() {
             continue;
         }
         if target_hooks.get(key).is_none() {
@@ -10585,6 +10632,93 @@ cwd = \"/tmp\"
         let normalized = normalize_duplicate_toml_text(contents);
         let doc = normalized.parse::<DocumentMut>().expect("must stay valid TOML");
         assert_eq!(doc["model"].as_str(), Some("b"));
+    }
+
+    #[test]
+    fn relay_keeps_live_hook_arrays_and_trust_state() {
+        let live: DocumentMut = r#"[hooks.state.'example:0']
+trusted_hash = "keep"
+[[hooks.Stop]]
+[[hooks.Stop.hooks]]
+command = "first"
+[[hooks.Stop]]
+matcher = "only-this"
+[[hooks.Stop.hooks]]
+command = "second"
+[[hooks.PostModelRequest]]
+[[hooks.PostModelRequest.hooks]]
+command = "third"
+"#.parse().unwrap();
+        let mut target: DocumentMut = "[hooks]\n".parse().unwrap();
+        for _ in 0..2 {
+            preserve_live_hook_definitions(&mut target, &live);
+            preserve_live_hook_state(&mut target, &live);
+            let written = target.to_string();
+            validate_toml_config(&written, Path::new("config.toml")).unwrap();
+            target = written.parse().unwrap();
+            let hooks = &target["hooks"];
+            assert_eq!(hooks["Stop"].as_array_of_tables().unwrap().len(), 2);
+            assert_eq!(hooks["Stop"][1]["matcher"].as_str(), Some("only-this"));
+            assert_eq!(hooks["PostModelRequest"][0]["hooks"][0]["command"].as_str(), Some("third"));
+            assert_eq!(hooks["state"]["example:0"]["trusted_hash"].as_str(), Some("keep"));
+        }
+    }
+
+    #[test]
+    fn relay_preserves_inline_hooks_without_overwriting_explicit_groups() {
+        let live: DocumentMut = "[hooks]\nStop = [{ hooks = [] }]\nPostModelRequest = [{ hooks = [] }]\n".parse().unwrap();
+        let mut target: DocumentMut = "[[hooks.Stop]]\nmatcher = 'explicit'\n".parse().unwrap();
+        preserve_live_hook_definitions(&mut target, &live);
+        let doc: DocumentMut = target.to_string().parse().unwrap();
+        assert_eq!(doc["hooks"]["Stop"][0]["matcher"].as_str(), Some("explicit"));
+        assert_eq!(doc["hooks"]["PostModelRequest"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn relay_rejects_orphan_hook_actions_before_writing() {
+        let path = Path::new("config.toml");
+        for event in ["Stop", "PostModelRequest"] {
+            let broken = format!("[hooks]\n[[hooks.{event}.hooks]]\ncommand = 'private-command'\n");
+            let error = validate_toml_config(&broken, path).unwrap_err().to_string();
+            assert!(error.contains(event));
+            assert!(!error.contains("private-command"));
+        }
+        validate_toml_config("[hooks.state.'key']\ntrusted_hash = 'ok'\n", path).unwrap();
+        validate_toml_config("[hooks]\nStop = [{ hooks = [] }]\n", path).unwrap();
+    }
+
+    #[test]
+    fn relay_duplicate_recovery_keeps_interleaved_hook_groups() {
+        let contents = r#"
+model = "old"
+model = "new"
+[hooks]
+[[hooks.Stop]]
+matcher = "first"
+[[hooks.Stop.hooks]]
+command = "first"
+[[hooks.Stop]]
+[[hooks.PostModelRequest]]
+[features]
+goals = true
+[hooks.state.'stop:0']
+trusted_hash = "keep"
+[[hooks.Stop.hooks]]
+command = "stop"
+[hooks.state.'post:0']
+trusted_hash = "also-keep"
+[[hooks.PostModelRequest.hooks]]
+command = "post"
+"#;
+        let normalized = normalize_config_text(contents);
+        let config: toml::Table = normalized.parse().unwrap();
+        assert_eq!(config["model"].as_str(), Some("new"));
+        assert_eq!(config["hooks"]["Stop"][0]["hooks"][0]["command"].as_str(), Some("first"));
+        for (event, command, count) in [("Stop", "stop", 2), ("PostModelRequest", "post", 1)] {
+            let groups = config["hooks"][event].as_array().expect("lost hook parent");
+            assert_eq!(groups.len(), count);
+            assert_eq!(groups[count - 1]["hooks"][0]["command"].as_str(), Some(command));
+        }
     }
 
     /// 回归真实故障：数组表父表头与它的子表头被切块逻辑拆开后，子表片段单独解析
