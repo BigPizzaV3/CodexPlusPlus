@@ -61,8 +61,18 @@ test("只从自定义模型的 HTTPS 完整端点识别协议和基础地址，�
   for (const [suffix, protocol] of suffixes) {
     assert.deepEqual(externalApiEndpoint(baseUrl + "/" + suffix + "/"), { baseUrl, protocol });
   }
+  const geminiBase = "https://generativelanguage.googleapis.com/v1beta";
+  assert.deepEqual(
+    externalApiEndpoint(geminiBase + "/models/gemini-2.5-flash:generateContent"),
+    { baseUrl: geminiBase, protocol: "gemini" },
+  );
+  assert.deepEqual(
+    externalApiEndpoint(geminiBase + "/models/gemini-2.5-pro:streamGenerateContent/"),
+    { baseUrl: geminiBase, protocol: "gemini" },
+  );
   for (const invalid of [
     baseUrl, baseUrl + "/messages/list", baseUrl + "/responses?apiKey=test", baseUrl + "/responses#test",
+    geminiBase + "/models", geminiBase + "/models/gemini-2.5-flash", geminiBase + "/models/gemini-2.5-flash:countTokens",
     "https://user:password@api.example.com/v1/messages", "http://example.com/v1/responses",
     "https://127.0.0.1:57321/gw/claude/v1/messages", "https://localhost/v1/messages",
     "https://[::1]/v1/messages", "https://127.1/responses", "https://bad host/messages",
