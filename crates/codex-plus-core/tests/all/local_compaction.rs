@@ -210,12 +210,56 @@ async fn local_compaction_preserves_tools_without_enabling_calls_for_json_and_ss
             assert_eq!(requests.len(), 2);
             assert_eq!(requests[1]["tools"], requests[0]["tools"]);
             assert_eq!(requests[1]["tool_choice"], "none");
-            assert_eq!(requests[1]["parallel_tool_calls"], false);
+            assert_eq!(
+                requests[1]["parallel_tool_calls"],
+                if protocol == RelayProtocol::Responses { true } else { false }
+            );
             if protocol == RelayProtocol::Responses {
                 assert_eq!(requests[1]["input"], compact["input"]);
                 assert_eq!(requests[1]["max_output_tokens"], 4096);
                 assert_eq!(requests[1]["client_metadata"], compact["client_metadata"]);
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn local_compaction_restores_parallel_tool_calls_state_or_removes_missing_field() {
+    for original in [Some(true), Some(false), None] {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let settings = settings(
+            format!("http://{}/v1", listener.local_addr().unwrap()),
+            RelayProtocol::Responses,
+            true,
+        );
+        let reply = success(RelayProtocol::Responses, false);
+        let server = tokio::spawn(capture(listener, vec![reply.clone(), reply]));
+        let mut normal = normal(false);
+        match original {
+            Some(value) => normal["parallel_tool_calls"] = json!(value),
+            None => {
+                normal
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("parallel_tool_calls");
+            }
+        }
+        send(&normal, &settings, Some("parallel-state"))
+            .await
+            .read_body()
+            .await
+            .unwrap();
+        send(&compact(&normal), &settings, Some("parallel-state"))
+            .await
+            .read_body()
+            .await
+            .unwrap();
+        let requests = server.await.unwrap();
+        match original {
+            Some(value) => assert_eq!(requests[1]["parallel_tool_calls"], value),
+            None => assert!(!requests[1].as_object().unwrap().contains_key("parallel_tool_calls")),
         }
     }
 }
@@ -393,6 +437,7 @@ async fn local_compaction_and_search_history_compatibility_remain_independent() 
         let mut expected_compact = compact.clone();
         if local {
             expected_compact["tools"] = normal["tools"].clone();
+            expected_compact["parallel_tool_calls"] = normal["parallel_tool_calls"].clone();
         }
         if search {
             let tool = json!({"type":"web_search","external_web_access":false});
@@ -484,6 +529,7 @@ async fn local_compaction_keeps_current_context_when_history_instructions_and_ca
     let requests = server.await.unwrap();
     let mut expected = compact;
     expected["tools"] = requests[0]["tools"].clone();
+    expected["parallel_tool_calls"] = normal["parallel_tool_calls"].clone();
     assert_eq!(requests[1], expected);
 }
 
@@ -849,7 +895,7 @@ async fn local_compaction_forwards_tool_calls_from_upstreams_ignoring_none_witho
             assert_eq!(requests.len(), 2, "no second summary request");
             assert_eq!(requests[1]["tools"], normal["tools"]);
             assert_eq!(requests[1]["tool_choice"], "none");
-            assert_eq!(requests[1]["parallel_tool_calls"], false);
+            assert_eq!(requests[1]["parallel_tool_calls"], true);
             assert_eq!(requests[1]["input"], compact["input"]);
         }
     }

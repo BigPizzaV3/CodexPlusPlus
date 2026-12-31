@@ -635,9 +635,25 @@ fn resolve_builtin_metadata_at(slug: &str, stage: LookupStage) -> Option<Resolve
         // Compatibility metadata is an overlay. Keep the same runtime/bundled
         // base that the catalog builder uses, then apply its product/vendor
         // fields on top. This keeps UI lookup and generated catalogs identical.
-        let mut base = runtime_models_cache_entry(slug, stage)
-            .or_else(|| bundled_template_entry(slug, stage))
+        let exact_base = runtime_models_cache_entry(slug, stage)
+            .or_else(|| bundled_template_entry(slug, stage));
+        let mut base = exact_base.clone()
             .unwrap_or_else(|| fallback_template_entry(slug));
+        // 兼容层只声明能力字段时，家族底板只能用于能力/窗口的保守默认值。
+        // 不能把另一个型号的整套消息模板伪装成当前型号的官方消息，尤其是
+        // gpt-6.3-astra 在没有同名 models_cache 条目时会落到 gpt-6-astra。
+        // 等同名运行时或 bundled 条目出现后，exact_base 分支仍完整保留其消息。
+        let compatibility_has_messages = metadata.entry.get("base_instructions").is_some()
+            || metadata.entry.get("model_messages").is_some();
+        if exact_base.is_none()
+            && !compatibility_has_messages
+            && slug.eq_ignore_ascii_case("gpt-6.3-astra")
+        {
+            if let Some(object) = base.as_object_mut() {
+                object.remove("base_instructions");
+                object.remove("model_messages");
+            }
+        }
         if let (Some(target), Some(source)) = (base.as_object_mut(), metadata.entry.as_object()) {
             for (key, value) in source {
                 target.insert(key.clone(), value.clone());

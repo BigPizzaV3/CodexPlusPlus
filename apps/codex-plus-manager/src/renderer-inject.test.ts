@@ -35,6 +35,18 @@ function rendererSource(...names: string[]) {
   return [...new Set(nodes)].sort((a, b) => a.pos - b.pos).map((node) => node.getText()).join("\n");
 }
 
+describe("composer slash skills placement", () => {
+  it("places the skill bar below the composer when there is room and falls back above", async () => {
+    const source = await readFile(
+      new URL("../../../assets/inject/renderer-inject/96-composer-helpers.js", import.meta.url), "utf8",
+    );
+    assert.match(source, /bar\.style\.top = `\$\{Math\.max\(12, Math\.round\(rect\.bottom \+ 8\)\)\}px`/);
+    assert.match(source, /bar\.style\.bottom = "auto"/);
+    assert.match(source, /bar\.style\.overflowY = "auto"/);
+    assert.match(source, /bar\.style\.bottom = `\$\{Math\.max\(12, Math\.round\(viewportHeight - rect\.top \+ 8\)\)\}px`/);
+  });
+});
+
 describe("session more menu lifecycle", () => {
   async function runtime() {
     const source = await readFile(

@@ -8302,8 +8302,10 @@ fn gateway_catalog_uses_upstream_instructions_for_prefixed_api_models() {
             assert_eq!(slug.starts_with("cpx-route-"), !id.is_ascii());
             let entry = find(&slug);
             for pointer in ["/base_instructions", "/model_messages/instructions_template"] {
-                let expected = bare.pointer(pointer).and_then(Value::as_str).unwrap();
-                assert!(expected.contains("based on GPT-6"), "{model} {pointer}");
+                if model != "gpt-6.3-astra" {
+                    let expected = bare.pointer(pointer).and_then(Value::as_str).unwrap();
+                    assert!(expected.contains("based on GPT-6"), "{model} {pointer}");
+                }
                 assert!(entry.pointer(pointer) == bare.pointer(pointer), "{slug} {pointer}");
             }
             assert_eq!(entry["codex_plus_group_id"], *id);

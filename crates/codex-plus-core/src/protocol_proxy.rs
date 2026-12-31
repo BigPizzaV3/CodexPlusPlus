@@ -6851,6 +6851,16 @@ async fn open_responses_proxy_request_once(
             .is_some_and(|candidate| candidate.exec_adapted);
         if let Some(candidate) = local_candidate {
             logical_body = candidate.body;
+            // Chat Completions 的工具投影依赖摘要请求携带 false 才会保留工具声明。
+            // #4066 只修复原生 Responses 的缓存前缀，保持 Chat 转换的既有兼容行为。
+            if relay.protocol == RelayProtocol::ChatCompletions
+                && logical_body
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .is_some_and(|tools| !tools.is_empty())
+            {
+                logical_body["parallel_tool_calls"] = json!(false);
+            }
         }
         // Resolve provider-specific checkpoints on the actual bridge hop.
         // The original request remains available to native Responses candidates.

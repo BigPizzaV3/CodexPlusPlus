@@ -30,6 +30,9 @@ const CONTEXT_FIELDS: &[&str] = &[
 
 pub(super) struct RequestContext {
     fields: Map<String, Value>,
+    // 保留字段缺失、显式 false、显式 true 三种状态。摘要请求会带着自己的
+    // 工具控制字段，不能只在字段缺失时合并，否则会把普通请求的 true 留成 false。
+    parallel_tool_calls: Option<Value>,
     input_prefix: Option<(usize, [u8; 32])>,
     bytes: usize,
 }
@@ -46,6 +49,7 @@ impl RequestContext {
         let bytes = serde_json::to_vec(&fields).ok()?.len();
         (bytes <= MAX_CONTEXT_BYTES).then(|| Self {
             fields,
+            parallel_tool_calls: body.get("parallel_tool_calls").cloned(),
             input_prefix: body
                 .get("input")
                 .and_then(Value::as_array)
@@ -225,7 +229,14 @@ impl RequestCache {
         }
         if restored_tools {
             object.insert("tool_choice".into(), json!("none"));
-            object.insert("parallel_tool_calls".into(), json!(false));
+            match &entry.context.parallel_tool_calls {
+                Some(value) => {
+                    object.insert("parallel_tool_calls".into(), value.clone());
+                }
+                None => {
+                    object.remove("parallel_tool_calls");
+                }
+            }
         }
         let context_fields_match = entry
             .context
@@ -398,7 +409,7 @@ mod tests {
         let mut expected = current.clone();
         expected["tools"] = old["tools"].clone();
         expected["tool_choice"] = json!("none");
-        expected["parallel_tool_calls"] = json!(false);
+        expected["parallel_tool_calls"] = json!(true);
         assert_eq!(candidate.body, expected);
         assert!(candidate.exec_adapted);
         assert!(!candidate.context_fields_match);
@@ -577,6 +588,7 @@ mod tests {
         assert!(cache.candidate("1", &json!({})).is_none());
         let context = RequestContext {
             fields: Map::new(),
+            parallel_tool_calls: None,
             input_prefix: None,
             bytes: MAX_CACHE_BYTES + 1,
         };

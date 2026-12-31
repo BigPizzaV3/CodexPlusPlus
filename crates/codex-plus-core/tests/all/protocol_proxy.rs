@@ -6242,6 +6242,7 @@ async fn official_local_compaction_repairs_cached_tools_across_two_proxy_hops_fo
         let mut expected = compact;
         if local {
             expected["tools"] = normal["tools"].clone();
+            expected["parallel_tool_calls"] = normal["parallel_tool_calls"].clone();
         }
         if search {
             expected["tools"].as_array_mut().unwrap().push(

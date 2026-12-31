@@ -1698,6 +1698,18 @@ fn gpt63_astra_exposes_persistent_reasoning_level_without_official_fast_tiers() 
     let catalog = build_catalog_for("gpt-6.3-astra");
     let model = catalog_model(&catalog, "gpt-6.3-astra");
     let ui = model_ui_metadata("gpt-6.3-astra").expect("gpt-6.3-astra 应命中内置兼容元数据");
+    assert_eq!(model["base_instructions"], "");
+    assert!(
+        model.get("model_messages").is_none(),
+        "没有同名官方条目时不能借用 gpt-6-astra 的整套消息"
+    );
+    assert!(
+        builtin_model_metadata("gpt-6.3-astra")
+            .unwrap()
+            .entry
+            .get("model_messages")
+            .is_none()
+    );
 
     let expected = vec!["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
     for (levels, key) in [

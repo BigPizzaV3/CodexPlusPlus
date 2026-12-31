@@ -239,9 +239,24 @@
     }
     const rect = editor.getBoundingClientRect?.();
     if (rect && rect.width > 0) {
-      bar.style.left = `${Math.max(12, Math.round(rect.left))}px`;
-      bar.style.bottom = `${Math.max(12, Math.round(window.innerHeight - rect.top + 8))}px`;
-      bar.style.maxWidth = `${Math.min(560, Math.max(260, Math.round(rect.width)))}px`;
+      const viewportWidth = Math.max(0, Number(window.innerWidth) || 0);
+      const viewportHeight = Math.max(0, Number(window.innerHeight) || 0);
+      const width = Math.min(560, Math.max(260, Math.round(rect.width)));
+      const left = Math.min(Math.max(12, Math.round(rect.left)), Math.max(12, viewportWidth - width - 12));
+      bar.style.left = `${left}px`;
+      bar.style.top = `${Math.max(12, Math.round(rect.bottom + 8))}px`;
+      bar.style.bottom = "auto";
+      bar.style.maxWidth = `${width}px`;
+      bar.style.maxHeight = `${Math.max(96, Math.round(viewportHeight - rect.bottom - 20))}px`;
+      bar.style.overflowY = "auto";
+      // 输入框靠近窗口底部时，优先放到下方，空间不足才回到上方。
+      // 这样不会和 Codex 原生的 / 菜单共用同一块上方空间。
+      const barHeight = bar.getBoundingClientRect?.().height || 0;
+      if (rect.bottom + 8 + barHeight > viewportHeight - 12) {
+        bar.style.top = "auto";
+        bar.style.bottom = `${Math.max(12, Math.round(viewportHeight - rect.top + 8))}px`;
+        bar.style.maxHeight = `${Math.max(96, Math.round(rect.top - 20))}px`;
+      }
     }
     bar.textContent = "";
     const tag = document.createElement("span");

@@ -236,7 +236,12 @@ async fn gateway_local_compaction_restores_only_the_same_actual_provider_key_mod
     for index in [1, 6] {
         assert_eq!(calls[index]["tools"][0]["name"], "read_example");
         assert_eq!(calls[index]["tool_choice"], "none");
-        assert_eq!(calls[index]["parallel_tool_calls"], false);
+        assert!(
+            !calls[index]
+                .as_object()
+                .unwrap()
+                .contains_key("parallel_tool_calls")
+        );
         assert_eq!(calls[index]["instructions"], "only this session");
         assert_eq!(calls[index]["model"], "reuse-big");
     }
