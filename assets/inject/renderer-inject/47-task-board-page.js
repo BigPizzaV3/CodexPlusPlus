@@ -555,6 +555,7 @@
     const excerpt = codexPlusTaskExcerpt(task.body);
     const meta = [
       `<code>${codexPlusTaskKey(task.id)}</code>`,
+      `<span data-queue-status="${task.id}"></span>`,
       task.project ? `<span class="codex-plus-task-meta-item" title="${escapeHtml(task.project)}">${codexPlusTaskIcons.folder}<span>${escapeHtml(codexPlusTaskProjectName(task.project))}</span></span>` : "",
       checklist.total ? `<span class="codex-plus-task-meta-item" data-complete="${String(checklist.done === checklist.total)}" title="清单完成 ${checklist.done} / ${checklist.total}">${codexPlusTaskIcons.check}<span>${checklist.done}/${checklist.total}</span></span>` : "",
       running
@@ -668,6 +669,7 @@
           </div>
         </div>
         ${codexPlusTaskStartSection(task, runs)}
+        ${typeof verifiedQueuePanel === "function" ? verifiedQueuePanel(task, runs) : ""}
         ${codexPlusTaskRunList(runs, task)}
         <div class="codex-plus-task-section-head"><label for="codex-plus-task-body">描述</label>${checklist.total ? `<span title="正文里的 - [ ] 清单">清单 ${checklist.done}/${checklist.total}</span>` : ""}</div>
         <textarea id="codex-plus-task-body" class="codex-plus-task-body-input" data-codex-task-field="body" placeholder="要做什么、为什么、做到什么程度算完。支持 Markdown，- [ ] 写清单。"></textarea>
@@ -815,6 +817,7 @@
     renderCodexPlusTaskBanner();
     renderCodexPlusTaskSidebar();
     renderCodexPlusTaskMain();
+    if (typeof verifiedQueueBadges === "function") verifiedQueueBadges();
     const aside = document.querySelector("[data-codex-task-detail]");
     const editing = aside?.contains(document.activeElement) && document.activeElement?.matches("input, textarea");
     const switched = aside && aside.dataset.taskId !== String(codexPlusTaskBoardState.selectedId ?? "");
@@ -1047,6 +1050,9 @@
     const button = target?.closest("[data-codex-task-action]");
     if (!button) return;
     switch (button.getAttribute("data-codex-task-action")) {
+      case "verifiedQueue":
+        await verifiedQueueAction(button);
+        return;
       case "retryEdit":
         await codexPlusTaskRetryEdit(button.dataset.draft);
         return;
@@ -1142,6 +1148,10 @@
       case "delete": {
         const task = codexPlusTasks().find((item) => item.id === state.selectedId);
         if (!task) return;
+        if (typeof verifiedQueueRead === "function" && verifiedQueueRead().some(job => job.id === task.id)) {
+          showToast("请先移出自动队列或清除验收记录，再删除任务");
+          return;
+        }
         const answer = await codexPlusAsk({
           title: `删除 ${codexPlusTaskKey(task.id)}「${task.title}」？`,
           message: "任务文件会被删掉，编号不会再用。不想做了可以改成「已取消」，记录会保留。",

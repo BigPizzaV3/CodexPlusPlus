@@ -323,7 +323,8 @@
       return;
     }
     const context = capacityAutoRetryContext();
-    if (!context || document.hidden) {
+    if (!context || document.hidden || (typeof verifiedQueueOwns === "function"
+        && verifiedQueueOwns(JSON.parse(context.session)[1]))) {
       capacityAutoRetryRenderChip("");
       capacityAutoRetrySchedule(capacityAutoRetryIdlePollMs);
       return;
