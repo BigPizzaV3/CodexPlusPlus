@@ -26590,7 +26590,7 @@ ${count + 1}`;
     return Math.max(0, counts.inputTokens - counts.cachedTokens - (counts.cacheWriteTokens ?? 0));
   }
   function cacheWriteKnown(counts) {
-    return counts.cacheWriteKnownCalls === void 0 ? (counts.cacheWriteTokens ?? 0) > 0 : counts.cacheWriteKnownCalls > 0;
+    return counts.cacheWriteKnownCalls === void 0 ? (counts.cacheWriteTokens ?? 0) > 0 : counts.calls > 0 && counts.cacheWriteKnownCalls === counts.calls;
   }
   function averageDuration(counts) {
     return counts.timedCalls ? (counts.durationMs ?? 0) / counts.timedCalls : null;
