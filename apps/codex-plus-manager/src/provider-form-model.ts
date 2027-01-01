@@ -23,6 +23,9 @@ export function externalApiEndpoint(address: string): Pick<ProviderDraft, "baseU
   for (const [suffix, protocol] of suffixes) {
     if (path.endsWith(suffix)) return { baseUrl: url.origin + path.slice(0, -suffix.length), protocol };
   }
+  // Gemini 完整地址把模型和动作写在路径里，基础地址停在 /models 之前。
+  const gemini = /^(.*)\/models\/[^/]+:(?:streamGenerateContent|generateContent)$/i.exec(path);
+  if (gemini) return { baseUrl: url.origin + gemini[1], protocol: "gemini" };
   return null;
 }
 
