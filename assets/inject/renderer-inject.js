@@ -65895,6 +65895,18 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
   let codexPlusSlashBarSyncToken = 0;
   let codexPlusSlashBarEditor = null;
   let codexPlusSlashBarHref = "";
+  // 命中缓存时，Codex 可能稍后才把原生 / 菜单关联到编辑器。
+  const codexPlusSlashMenuObserver = typeof MutationObserver === "undefined" ? null : new MutationObserver(() => {
+    const editor = codexPlusSlashBarEditor;
+    if (!editor) return;
+    const listId = editor.getAttribute("aria-controls");
+    const list = listId ? document.getElementById(listId) : null;
+    const inline = list?.getAttribute("data-mention-list-scroll-area") != null;
+    const host = inline ? list : document.body;
+    const bar = document.getElementById(codexPlusComposerSlashPanelId);
+    if (host && bar?.parentElement === host && bar.isConnected) return;
+    void codexPlusSyncSlashSkillsBar(editor);
+  });
 
   const _composerHelperL = (zh, en) => (typeof codexPlusL === "function" ? codexPlusL(zh, en) : zh);
 
@@ -66030,6 +66042,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
   }
 
   function codexPlusHideSlashSkillsBar() {
+    codexPlusSlashMenuObserver?.disconnect();
     codexPlusSlashBarSyncToken += 1;
     codexPlusSlashBarEditor = null;
     codexPlusSlashBarHref = "";
@@ -66101,50 +66114,50 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       codexPlusHideSlashSkillsBar();
       return;
     }
+    if (codexPlusSlashBarEditor !== editor) {
+      codexPlusSlashMenuObserver?.disconnect();
+      const root = document.body || document.documentElement;
+      if (root) codexPlusSlashMenuObserver?.observe(root, {
+        attributes: true,
+        attributeFilter: ["aria-controls", "data-mention-list-scroll-area"],
+        childList: true,
+        subtree: true,
+      });
+    }
     codexPlusSlashBarEditor = editor;
     codexPlusSlashBarHref = startHref;
+    // Skills 跟在原生命令后面一起滚动，避免浮条向上展开时盖住 Codex 的 / 菜单。
+    const listId = editor.getAttribute("aria-controls");
+    const list = listId ? document.getElementById(listId) : null;
+    const inline = list?.getAttribute("data-mention-list-scroll-area") != null;
+    const host = inline ? list : document.body;
+    const minBarHeight = 34; // 一行按钮高 22px，上下内边距各 6px。
     let bar = document.getElementById(codexPlusComposerSlashPanelId);
-    if (!bar) {
+    if (bar?.parentElement !== host) {
+      bar?.remove();
       bar = document.createElement("div");
       bar.id = codexPlusComposerSlashPanelId;
       bar.setAttribute("data-codex-plus-ext", "composer-slash-skills");
       bar.style.cssText = [
-        "position:fixed",
-        "z-index:2147483590",
+        ...(inline ? ["flex-shrink:0"] : [
+          "position:fixed",
+          "z-index:2147483590",
+          "background:var(--color-surface-elevated-secondary,#242428)",
+          "box-shadow:var(--shadow-dropdown-overlay,0 8px 24px rgba(0,0,0,.35))",
+        ]),
+        "box-sizing:border-box",
         "display:flex",
         "align-items:center",
         "flex-wrap:wrap",
         "gap:6px",
         "padding:6px 10px",
         "border-radius:10px",
-        "background:var(--color-surface-elevated-secondary,#242428)",
-        "box-shadow:var(--shadow-dropdown-overlay,0 8px 24px rgba(0,0,0,.35))",
         "color:var(--color-text-primary,#f2f2f2)",
         "font:12px/16px ui-sans-serif,system-ui,-apple-system,sans-serif",
       ].join(";");
-      document.body.appendChild(bar);
+      host.appendChild(bar);
     }
-    const rect = editor.getBoundingClientRect?.();
-    if (rect && rect.width > 0) {
-      const viewportWidth = Math.max(0, Number(window.innerWidth) || 0);
-      const viewportHeight = Math.max(0, Number(window.innerHeight) || 0);
-      const width = Math.min(560, Math.max(260, Math.round(rect.width)));
-      const left = Math.min(Math.max(12, Math.round(rect.left)), Math.max(12, viewportWidth - width - 12));
-      bar.style.left = `${left}px`;
-      bar.style.top = `${Math.max(12, Math.round(rect.bottom + 8))}px`;
-      bar.style.bottom = "auto";
-      bar.style.maxWidth = `${width}px`;
-      bar.style.maxHeight = `${Math.max(96, Math.round(viewportHeight - rect.bottom - 20))}px`;
-      bar.style.overflowY = "auto";
-      // 输入框靠近窗口底部时，优先放到下方，空间不足才回到上方。
-      // 这样不会和 Codex 原生的 / 菜单共用同一块上方空间。
-      const barHeight = bar.getBoundingClientRect?.().height || 0;
-      if (rect.bottom + 8 + barHeight > viewportHeight - 12) {
-        bar.style.top = "auto";
-        bar.style.bottom = `${Math.max(12, Math.round(viewportHeight - rect.top + 8))}px`;
-        bar.style.maxHeight = `${Math.max(96, Math.round(rect.top - 20))}px`;
-      }
-    }
+    if (inline && bar.nextElementSibling) host.appendChild(bar);
     bar.textContent = "";
     const tag = document.createElement("span");
     tag.style.cssText = "color:var(--color-text-tertiary,#9aa0a6);font-size:11px;margin-right:2px";
@@ -66161,6 +66174,31 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
         codexPlusInsertSkillTrigger(editor, skill.id, latestFound, token);
       });
       bar.appendChild(btn);
+    }
+    if (inline) return;
+    const rect = editor.getBoundingClientRect?.();
+    if (rect && rect.width > 0) {
+      const viewportWidth = Math.max(0, Number(window.innerWidth) || 0);
+      const viewportHeight = Math.max(0, Number(window.innerHeight) || 0);
+      const width = Math.min(viewportWidth - 24, 560, Math.max(260, Math.round(rect.width)));
+      const left = Math.min(Math.max(12, Math.round(rect.left)), Math.max(12, viewportWidth - width - 12));
+      bar.style.left = `${left}px`;
+      bar.style.maxWidth = `${width}px`;
+      bar.style.overflowY = "auto";
+      // 清除上次筛选的高度限制，按当前候选换行后的高度判断能否放在输入框下方。
+      bar.style.maxHeight = "none";
+      const top = Math.max(12, Math.round(rect.bottom + 8));
+      const bottom = Math.max(12, Math.round(viewportHeight - rect.top + 8));
+      const spaceBelow = Math.max(0, viewportHeight - top - 12);
+      const spaceAbove = Math.max(0, viewportHeight - bottom - 12);
+      if (Math.max(spaceAbove, spaceBelow) < minBarHeight) {
+        codexPlusHideSlashSkillsBar();
+        return;
+      }
+      const placeAbove = bar.getBoundingClientRect().height > spaceBelow && spaceAbove > spaceBelow;
+      bar.style.top = placeAbove ? "auto" : `${top}px`;
+      bar.style.bottom = placeAbove ? `${bottom}px` : "auto";
+      bar.style.maxHeight = `${placeAbove ? spaceAbove : spaceBelow}px`;
     }
   }
 
@@ -66213,8 +66251,13 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       }
       void codexPlusSyncSlashSkillsBar(editor);
     };
+    // 内嵌时移除 Skills 会改变列表高度，原生命令在按下和抬起之间不能移位。
+    const slashMenu = () => {
+      const bar = document.getElementById(codexPlusComposerSlashPanelId);
+      return bar?.parentElement === document.body ? bar : bar?.parentElement;
+    };
     const onFocusIn = (event) => {
-      if (!codexPlusSlashBarEditor) return;
+      if (!codexPlusSlashBarEditor || slashMenu()?.contains(event.target)) return;
       if (codexPlusFindComposerEditor(event.target) !== codexPlusSlashBarEditor) {
         codexPlusHideSlashSkillsBar();
       }
@@ -66231,6 +66274,8 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       }
       focusOutTimer = window.setTimeout(() => {
         focusOutTimer = null;
+        const menu = slashMenu();
+        if (menu?.contains(document.activeElement) || menu?.matches?.(":active")) return;
         const stillSameEditor = !!codexPlusSlashBarEditor
           && codexPlusSlashBarEditor.isConnected
           && String(window.location?.href || "") === codexPlusSlashBarHref
@@ -66242,12 +66287,8 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       }, 150);
     };
     const onPointerDown = (event) => {
-      const bar = document.getElementById(codexPlusComposerSlashPanelId);
-      if (!bar && !codexPlusSlashBarEditor) return;
-      const target = event.target;
-      const inBar = !!(bar && target && bar.contains?.(target));
-      const inEditor = !!(codexPlusSlashBarEditor && target && codexPlusSlashBarEditor.contains?.(target));
-      if (!inBar && !inEditor) {
+      if (!codexPlusSlashBarEditor) return;
+      if (!codexPlusSlashBarEditor.contains(event.target) && !slashMenu()?.contains(event.target)) {
         codexPlusHideSlashSkillsBar();
       }
     };

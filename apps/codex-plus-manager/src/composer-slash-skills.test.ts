@@ -26,16 +26,21 @@ interface FakeNode {
   contains(target: any): boolean;
   closest(selector: string): FakeNode | null;
   addEventListener(type: string, fn: (event: any) => void): void;
-  getBoundingClientRect(): { left: number; top: number; width: number; height: number };
+  getBoundingClientRect(): { left: number; top: number; bottom: number; width: number; height: number };
   focus(): void;
 }
 
 function createFakeElement(tag: string, attrs: Record<string, string> = {}): FakeNode {
+  let text = "";
   const node: FakeNode = {
     nodeType: 1,
     tagName: tag.toUpperCase(),
     id: attrs.id || "",
-    textContent: "",
+    get textContent() { return text; },
+    set textContent(value) {
+      text = value;
+      this.children.length = 0;
+    },
     style: { cssText: "" },
     attrs: { ...attrs },
     children: [],
@@ -91,7 +96,13 @@ function createFakeElement(tag: string, attrs: Record<string, string> = {}): Fak
       this.listeners.set(type, list);
     },
     getBoundingClientRect() {
-      return { left: 40, top: 400, width: 500, height: 48 };
+      if (this.id === "codex-plus-slash-skills-bar") {
+        // 按每个按钮都换行的最坏情况估算，实际短名称可以共用一行。
+        const rows = this.children.filter((child) => child.tagName === "BUTTON").length;
+        const height = Math.min(rows ? 6 + rows * 28 : 12, parseFloat(this.style.maxHeight) || Infinity);
+        return { left: 40, top: 0, bottom: height, width: 260, height };
+      }
+      return { left: 40, top: 400, bottom: 448, width: 500, height: 48 };
     },
     focus() {},
   };
@@ -117,6 +128,17 @@ function createHarness(options: {
   const docListeners = new Map<string, Array<(event: any) => void>>();
   const winListeners = new Map<string, Array<(event: any) => void>>();
   const timers: Array<() => void> = [];
+  const mutationObservers: Array<{ callback: () => void }> = [];
+
+  class FakeMutationObserver {
+    callback: () => void;
+    constructor(callback: () => void) {
+      this.callback = callback;
+      mutationObservers.push(this);
+    }
+    observe() {}
+    disconnect() {}
+  }
 
   let activeSelection: any = null;
   const documentObj: any = {
@@ -154,6 +176,7 @@ function createHarness(options: {
   };
 
   const windowObj: any = {
+    innerWidth: 1000,
     innerHeight: 800,
     location: { href: "http://localhost/threads/a" },
     history: historyObj,
@@ -198,6 +221,7 @@ function createHarness(options: {
     Map,
     Promise,
     Error,
+    MutationObserver: FakeMutationObserver,
   });
 
   vm.runInContext(composerSource, context, { filename: "96-composer-helpers.js" });
@@ -236,10 +260,127 @@ function createHarness(options: {
     dispatchWin,
     emitExt,
     flushTimers,
+    triggerMutations() {
+      for (const observer of mutationObservers) observer.callback();
+    },
   };
 }
 
 const flushAsync = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+test("原生菜单在 aria-controls 已存在后挂载时，Skills 迁移到新滚动列表", async () => {
+  const h = createHarness();
+  const editor = createFakeElement("div", { contenteditable: "true", "aria-controls": "commands" });
+  h.body.appendChild(editor);
+  h.document.activeElement = editor;
+  h.setSelection(createTextNode("/", editor), 1);
+  h.dispatchDoc("input", { target: editor });
+  await flushAsync();
+
+  const bar = h.document.getElementById("codex-plus-slash-skills-bar");
+  assert.ok(bar);
+  assert.equal(bar.parentElement, h.body);
+
+  const list = createFakeElement("div", { id: "commands", "data-mention-list-scroll-area": "" });
+  h.body.appendChild(list);
+  h.triggerMutations();
+  await flushAsync();
+  const inlineBar = h.document.getElementById("codex-plus-slash-skills-bar");
+  assert.ok(inlineBar);
+  assert.equal(inlineBar.parentElement, list);
+
+  list.remove();
+  const replacement = createFakeElement("div", { id: "commands", "data-mention-list-scroll-area": "" });
+  h.body.appendChild(replacement);
+  h.triggerMutations();
+  await flushAsync();
+  assert.equal(h.document.getElementById("codex-plus-slash-skills-bar")?.parentElement, replacement);
+});
+
+test("输入框贴底时 Skills 跟随原生 / 命令滚动，按下命令时保持列表布局", async () => {
+  const h = createHarness();
+  const editor = createFakeElement("div", { contenteditable: "true", "aria-controls": "commands" });
+  editor.getBoundingClientRect = () => ({ left: 40, top: 730, bottom: 778, width: 500, height: 48 });
+  h.body.appendChild(editor);
+  const list = createFakeElement("div", { id: "commands", "data-mention-list-scroll-area": "" });
+  list.getBoundingClientRect = () => ({ left: 40, top: 222, bottom: 722, width: 500, height: 500 });
+  h.body.appendChild(list);
+  const commands = list.appendChild(createFakeElement("div"));
+  const status = commands.appendChild(createFakeElement("div", { role: "option" }));
+  h.document.activeElement = editor;
+  h.setSelection(createTextNode("/", editor), 1);
+  h.dispatchDoc("input", { target: editor });
+  await flushAsync();
+
+  const bar = h.document.getElementById("codex-plus-slash-skills-bar");
+  assert.ok(bar);
+  assert.equal(list.children[0], commands);
+  assert.ok(list.children[1] === bar, "Skills 应在原生列表末尾随命令滚动");
+  assert.doesNotMatch(bar.style.cssText, /position:fixed/);
+  assert.notEqual(bar.style.position, "fixed");
+  h.dispatchWin("pointerdown", { target: list });
+  assert.ok(list.contains(bar));
+  h.dispatchWin("pointerdown", { target: status });
+  assert.ok(list.contains(bar), "不能在原生命令收到 click 前移除 Skills");
+  h.document.activeElement = status;
+  h.dispatchDoc("focusout", { target: editor });
+  h.dispatchDoc("focusin", { target: status });
+  h.flushTimers();
+  assert.ok(list.contains(bar), "焦点移入原生命令时列表也应保持原位");
+  h.setSelection(null);
+  h.dispatchDoc("input", { target: editor });
+  assert.ok(!list.contains(bar));
+});
+
+test("输入框上下都放不下一行 Skills 时不留空条", async () => {
+  const h = createHarness();
+  h.window.innerHeight = 108;
+  const editor = createFakeElement("div", { contenteditable: "true" });
+  editor.getBoundingClientRect = () => ({ left: 40, top: 30, bottom: 78, width: 260, height: 48 });
+  h.body.appendChild(editor);
+  h.document.activeElement = editor;
+  h.setSelection(createTextNode("/", editor), 1);
+  h.dispatchDoc("input", { target: editor });
+  await flushAsync();
+  assert.ok(!h.document.getElementById("codex-plus-slash-skills-bar"));
+});
+
+test("没有原生菜单时按当前 Skills 候选换行后的高度选择上下位置", async () => {
+  const h = createHarness();
+  const editor = createFakeElement("div", { contenteditable: "true" });
+  editor.getBoundingClientRect = () => ({ left: 40, top: 687, bottom: 735, width: 260, height: 48 });
+  h.body.appendChild(editor);
+  h.document.activeElement = editor;
+  const text = createTextNode("/", editor);
+  for (const query of ["/", "/p", "/"]) {
+    text.textContent = query;
+    h.setSelection(text, query.length);
+    h.dispatchDoc("input", { target: editor });
+    await flushAsync();
+    const bar = h.document.getElementById("codex-plus-slash-skills-bar");
+    assert.equal(bar.style.top, query === "/" ? "auto" : "743px");
+    assert.equal(bar.style.bottom, query === "/" ? "121px" : "auto");
+  }
+});
+
+test("输入框上下都放不下 Skills 时在空间较大的一侧滚动并保留窗口边距", async () => {
+  for (const top of [60, 72]) {
+    const h = createHarness();
+    h.window.innerHeight = 180;
+    const editor = createFakeElement("div", { contenteditable: "true" });
+    editor.getBoundingClientRect = () => ({ left: 40, top, bottom: top + 48, width: 260, height: 48 });
+    h.body.appendChild(editor);
+    h.document.activeElement = editor;
+    h.setSelection(createTextNode("/", editor), 1);
+    h.dispatchDoc("input", { target: editor });
+    await flushAsync();
+    const bar = h.document.getElementById("codex-plus-slash-skills-bar");
+    assert.equal(bar.style.top, top === 60 ? "116px" : "auto");
+    assert.equal(bar.style.bottom, top === 60 ? "auto" : "116px");
+    assert.equal(bar.style.maxHeight, "52px");
+    assert.equal(bar.style.overflowY, "auto");
+  }
+});
 
 test("选择 Skills 时只替换生成候选的斜杠词，移动光标或换词后保留正文", async () => {
   for (const stage of ["same", "moved", "repeated", "replaced", "redrawn"]) {
