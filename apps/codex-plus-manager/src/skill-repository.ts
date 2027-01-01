@@ -12,7 +12,7 @@ export function parseSkillRepository(value: string): SkillRepository | null {
     const [owner, rawName, marker, branch, ...subdir] = parts;
     const name = rawName?.replace(/\.git$/i, "");
     if (!owner || !name || !isGitHubRepositoryHomepage(`https://github.com/${owner}/${name}`)) return null;
-    if (marker === "blob" && branch && subdir.at(-1) === "SKILL.md") subdir.pop();
+    if (marker === "blob" && branch && subdir.at(-1)?.toLowerCase() === "skill.md") subdir.pop();
     else if (parts.length > 2 && (marker !== "tree" || !branch)) return null;
     if (branch && /[:\\\x00-\x1f]/.test(branch)) return null;
     if (subdir.some((part) => !part || /[\\/\x00-\x1f]/.test(part))) return null;
@@ -31,6 +31,6 @@ export function resolveSkillSource(value: string, repos: SkillRepository[]) {
       && repo.name.toLowerCase() === parsed.name.toLowerCase() && repo.branch === parsed.branch
       && (!repo.subdir || repo.subdir === parsed.subdir || parsed.subdir.startsWith(`${repo.subdir}/`)))
     .sort((a, b) => b.subdir.length - a.subdir.length)[0];
-  const manifest = /\/blob\/[^/]+\/(?:.*\/)?SKILL\.md\/?$/.test(value.trim().split(/[?#]/, 1)[0]);
+  const manifest = /\/blob\/[^/]+\/(?:.*\/)?skill\.md\/?$/i.test(value.trim().split(/[?#]/, 1)[0]);
   return { repo: existing || parsed, existing: !!existing, path: parsed.subdir || (manifest ? "." : ""), manifest };
 }

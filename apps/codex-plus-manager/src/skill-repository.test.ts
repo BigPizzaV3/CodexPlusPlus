@@ -19,6 +19,9 @@ test("a direct manifest link preserves a hidden Skill directory and its branch",
   assert.deepEqual(parseSkillRepository("https://github.com/morluto/rea/blob/main/.agents/skills/reverse-engineer-anything/SKILL.md"), {
     owner: "morluto", name: "rea", branch: "main", subdir: ".agents/skills/reverse-engineer-anything", enabled: true,
   });
+  assert.deepEqual(parseSkillRepository("https://github.com/morluto/rea/blob/main/.agents/skills/reverse-engineer-anything/skill.md"), {
+    owner: "morluto", name: "rea", branch: "main", subdir: ".agents/skills/reverse-engineer-anything", enabled: true,
+  });
   assert.equal(parseSkillRepository("https://github.com/acme/repo/blob/main/README.md"), null);
 });
 
@@ -38,4 +41,5 @@ test("a direct Skill link reuses the narrowest matching repository without chang
   assert.equal(resolveSkillSource(link, [{ ...repo, branch: "Main" }])?.existing, false);
   assert.equal(resolveSkillSource(link, [{ ...repo, subdir: ".agents/skill" }])?.existing, false);
   assert.deepEqual(resolveSkillSource("morluto/rea/blob/main/SKILL.md", [repo]), { repo, existing: true, path: ".", manifest: true });
+  assert.deepEqual(resolveSkillSource("https://github.com/morluto/rea/blob/main/skill.md?plain=1", [repo]), { repo, existing: true, path: ".", manifest: true });
 });
