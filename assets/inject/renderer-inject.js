@@ -20066,11 +20066,10 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     openCodexPlusModal({ page: true, tab: codexPlusSponsorTab });
   }
 
-  const codexPlusNativeActivePage = '[data-app-shell-active-page="true"][data-rail-home-visit]';
+  const codexPlusNativeActivePage = '[data-app-shell-active-page="true"]';
   const codexPlusPageVisitHook = Symbol.for("codex-plus.native-page-visit");
 
-  // Codex 使用内存路由而非浏览器 URL；活动页标记提供已提交的 location key，
-  // 通过它匹配 React 路由上下文，避免读到被保留的旧页面。
+  // 宽侧栏只有一份可订阅的内存历史，活动页不再带 visit。旧图标栏仍按 visit 匹配。
   function codexPlusNativePageContext(includeHistory = false) {
     const page = document.querySelector(codexPlusNativeActivePage);
     if (!page) return {};
@@ -20079,7 +20078,11 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     for (let fiber = page[key]; fiber; fiber = fiber.return) {
       for (const current of [fiber, fiber.alternate]) {
         const value = current?.memoizedProps?.value;
-        if (value?.location?.key === page.dataset.railHomeVisit && typeof value.location.pathname === "string") {
+        if (!page.dataset.railHomeVisit && value?.active?.history && typeof value.subscribe === "function"
+            && typeof value.navigationOptions === "function") {
+          return { location: value.location, history: value };
+        }
+        if (page.dataset.railHomeVisit && value?.location?.key === page.dataset.railHomeVisit && typeof value.location.pathname === "string") {
           location = value.location;
         }
         if (includeHistory && typeof value?.visit === "function" && typeof value.navigationOptions === "function") {
@@ -20243,8 +20246,20 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
 
   function installCodexPlusPageNavigationCloseHandler() {
     const { location, history } = codexPlusNativePageContext(true);
+    // 同一个工作区内前进/后退不会再触发 DOM 标记变化。按历史提交同步，重注入时释放旧闭包。
+    const subscription = window.__codexPlusPageSubscription;
+    if (subscription && (subscription.history !== history || subscription.sync !== syncCodexPlusPageRoute)) {
+      subscription.unsubscribe();
+      window.__codexPlusPageSubscription = null;
+    }
     if (location) {
-      installCodexPlusRailHistory(history);
+      if (history?.selection) installCodexPlusRailHistory(history);
+      else if (history?.subscribe && !window.__codexPlusPageSubscription) {
+        window.__codexPlusPageSubscription = {
+          history, sync: syncCodexPlusPageRoute,
+          unsubscribe: history.subscribe(() => runScanStep(() => syncCodexPlusPageRoute(history.location))),
+        };
+      }
       restoreCodexPlusPageBackButton();
       window.removeEventListener("click", window.__codexPlusPageNavigationCloseHandler, true);
       document.removeEventListener("click", window.__codexPlusPageNavigationCloseHandler, true);

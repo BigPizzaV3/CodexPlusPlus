@@ -357,6 +357,50 @@ test("the active native memory route is the single source of truth for pages", (
   assert.match(source, /attributeFilter: \[[^\]]*"data-rail-home-visit", "data-app-shell-active-page", "data-tab-id"\]/);
 });
 
+test("宽侧栏无 visit 标记时订阅原生历史，连续前进后退不依赖 DOM 变化", () => {
+  const listeners = new Set<() => void>();
+  const history = {
+    active: { history: {} }, navigationOptions() {},
+    location: { pathname: "/local/example", search: "" },
+    subscribe(callback: () => void) { listeners.add(callback); return () => listeners.delete(callback); },
+  };
+  const page = { dataset: {}, "__reactFiber$test": { memoizedProps: { value: history } } };
+  let overlay: { dataset: { codexPlusRoute: string } } | null = null;
+  const current = () => overlay?.dataset.codexPlusRoute ?? null;
+  const context = vm.createContext({
+    URLSearchParams, codexPlusPageClass: "page", codexPlusExtensionsTab: "extensions",
+    document: { querySelector: (s: string) => s === ".page" ? overlay : s === '[data-app-shell-active-page="true"]' ? page : null,
+      documentElement: { matches: () => false }, removeEventListener() {} },
+    window: { removeEventListener() {} }, runScanStep: (step: () => void) => step(),
+    restoreCodexPlusPageBackButton() {},
+    closeCodexPlusPage() { overlay = null; },
+    openCodexPlusPage() { overlay = { dataset: { codexPlusRoute: "home" } }; },
+    openCodexPlusModal() { overlay = { dataset: { codexPlusRoute: "extensions" } }; },
+  });
+  vm.runInContext([...routeConstants, ...["codexPlusNativePageContext", "codexPlusPageRoute",
+    "syncCodexPlusPageRoute", "installCodexPlusPageNavigationCloseHandler"].map(extract)].join("\n"), context);
+  context.installCodexPlusPageNavigationCloseHandler();
+  context.installCodexPlusPageNavigationCloseHandler();
+  assert.equal(listeners.size, 1);
+  for (const [path, expected] of [
+    ["/?codexPlusPage=home", "home"], ["/local/example", null],
+    ["/?codexPlusPage=home", "home"], ["/plugins", null],
+    ["/?codexPlusPage=extensions", "extensions"], ["/plugins", null],
+    ["/?codexPlusPage=home", "home"], ["/local/example", null],
+  ]) {
+    const { pathname, search } = new URL(path!, "https://example.org");
+    history.location = { pathname, search };
+    listeners.forEach(fn => fn());
+    assert.equal(current(), expected);
+  }
+  const next = new Set<() => void>();
+  page.__reactFiber$test.memoizedProps.value = { ...history,
+    subscribe(callback: () => void) { next.add(callback); return () => next.delete(callback); } };
+  context.installCodexPlusPageNavigationCloseHandler();
+  assert.equal(listeners.size, 0);
+  assert.equal(next.size, 1);
+});
+
 test("原生入口与功能页共用访问顺序，恢复入口不会带回旧的前进分支", () => {
   const entry = (pathname: string, search = "") => ({ pathname, search, key: crypto.randomUUID() });
   const root = (destinationId: string, pathname: string) => ({
