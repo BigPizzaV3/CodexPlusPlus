@@ -123,6 +123,35 @@ fn safety_undo_restores_exact_source_originator_rollout_and_sidebar_snapshot() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn safety_delete_allows_a_linked_codex_home_entry() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("moved-codex-home");
+    fs::create_dir(&target).unwrap();
+    let home = temp.path().join(".codex");
+    std::os::unix::fs::symlink(&target, &home).unwrap();
+
+    let rollout = target.join("rollout.jsonl");
+    fs::write(&rollout, b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"t\"}}\n").unwrap();
+    let db = target.join("state.db");
+    database(&db, &rollout);
+    sidebar(&home);
+    let lock_dir = target.join("thread-writer-locks");
+    fs::create_dir(&lock_dir).unwrap();
+    fs::File::create(lock_dir.join(".coordination.lock")).unwrap();
+
+    let adapter = SQLiteStorageAdapter::new(&db, BackupStore::new(temp.path().join("backups")))
+        .with_codex_home(&home);
+    let deleted = adapter.delete_local(&session());
+    assert_eq!(
+        deleted.status,
+        DeleteStatus::LocalDeleted,
+        "{}",
+        deleted.message
+    );
+}
+
 #[test]
 fn safety_fork_reference_refuses_delete_without_touching_rows_or_rollouts() {
     let temp = tempfile::tempdir().unwrap();

@@ -65,7 +65,7 @@ pub fn native_writer_lock_protocol_status(codex_home: &Path) -> NativeWriterLock
 }
 
 fn open_coordination_file(codex_home: &Path) -> Result<File, GuardDeferReason> {
-    validate_local_directory(codex_home)
+    let codex_home = canonical_local_directory(codex_home)
         .map_err(|err| GuardDeferReason::UnsupportedEnvironment(err.to_string()))?;
     let directory = codex_home.join(LOCK_DIRECTORY);
     let open = || {
@@ -111,7 +111,9 @@ impl SessionWriterLocks {
 }
 
 fn acquire_coordination_lock(home: &Path) -> Result<RetentionMaintenanceLock, GuardDeferReason> {
-    let coordination = open_coordination_file(home)?;
+    let home = canonical_local_directory(home)
+        .map_err(|err| GuardDeferReason::UnsupportedEnvironment(err.to_string()))?;
+    let coordination = open_coordination_file(&home)?;
     coordination
         .try_lock()
         .map_err(|err| GuardDeferReason::WriterLockBusy(format!("{COORDINATION_FILE}: {err}")))?;
@@ -228,7 +230,7 @@ pub fn check_global_codex_idle(
     codex_home: &Path,
     in_process_tasks_active: impl FnOnce() -> anyhow::Result<bool>,
 ) -> Result<(), GuardDeferReason> {
-    validate_local_directory(codex_home)
+    canonical_local_directory(codex_home)
         .map_err(|err| GuardDeferReason::UnsupportedEnvironment(err.to_string()))?;
     check_activity(
         checked_process_snapshot,
@@ -378,6 +380,23 @@ pub(crate) fn validate_local_directory(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 将 CODEX_HOME 这类用户配置的入口解析为真实目录，再执行本地文件系统校验。
+///
+/// Windows 上用户常把 `%USERPROFILE%\\.codex` 保留为 NTFS junction，并把实际目录
+/// 放到另一块固定磁盘。入口本身是受信任的路径锚点，解析后再检查整条真实祖先链，
+/// 这样不会放行实际目录内部的链接或重解析点。
+pub(crate) fn canonical_local_directory(path: &Path) -> anyhow::Result<PathBuf> {
+    ensure!(
+        path.is_absolute() && !path.components().any(|part| part == Component::ParentDir),
+        "expected an absolute native directory"
+    );
+    let canonical = fs::canonicalize(path)
+        .with_context(|| format!("cannot resolve native directory {}", path.display()))?;
+    let canonical = crate::paths::strip_verbatim_prefix(&canonical);
+    validate_local_directory(&canonical)?;
+    Ok(canonical)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,6 +405,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = fs::canonicalize(dir.path()).unwrap();
         (dir, home)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_codex_home_is_resolved_before_retention_validation() {
+        let temp = tempfile::tempdir().unwrap();
+        let moved = temp.path().join("moved");
+        fs::create_dir(&moved).unwrap();
+        let target = fs::canonicalize(&moved).unwrap();
+        let link = temp.path().join("codex");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let resolved = canonical_local_directory(&link).unwrap();
+        assert_eq!(resolved, target);
+
+        let lock_dir = target.join(LOCK_DIRECTORY);
+        fs::create_dir(&lock_dir).unwrap();
+        File::create(lock_dir.join(COORDINATION_FILE)).unwrap();
+        assert_eq!(
+            native_writer_lock_protocol_status(&link),
+            NativeWriterLockProtocolStatus::Verified
+        );
+        let guard = acquire_retention_maintenance_lock(&link, "thread-1").unwrap();
+        drop(guard);
     }
 
     fn native_lock_dir(home: &Path) -> std::path::PathBuf {
