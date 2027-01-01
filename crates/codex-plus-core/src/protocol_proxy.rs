@@ -10126,7 +10126,11 @@ fn project_strict_reasoning_history(body: &mut Value) -> anyhow::Result<()> {
 const IMAGE_GENERATION_TOOL_TYPE: &str = "image_generation";
 
 fn is_image_generation_tool(tool: &Value) -> bool {
-    tool.get("type").and_then(Value::as_str) == Some(IMAGE_GENERATION_TOOL_TYPE)
+    match tool.get("type").and_then(Value::as_str) {
+        Some(IMAGE_GENERATION_TOOL_TYPE) => true,
+        Some("namespace") => tool.get("name").and_then(Value::as_str) == Some("image_gen"),
+        _ => false,
+    }
 }
 
 /// 从 Responses 请求里移除托管生图工具：顶层 `tools`、以输入项形式交来的
@@ -25894,15 +25898,17 @@ mod parallel_tool_call_pairing_tests {
             api_key: "sk-test".into(),
             ..Default::default()
         };
+        let image_ns = json!({"type": "namespace", "name": "image_gen", "tools": [{"type": "function", "name": "text2im"}]});
         let body = || json!({
             "model": "gpt-5.5",
             "input": [
                 {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
-                {"type": "additional_tools", "tools": [{"type": "image_generation"}, {"type": "function", "name": "mcp_x"}]}
+                {"type": "additional_tools", "tools": [{"type": "image_generation"}, image_ns, {"type": "function", "name": "mcp_x"}]}
             ],
             "tools": [
                 {"type": "function", "name": "exec"},
                 {"type": "image_generation", "output_format": "png"},
+                image_ns,
                 {"type": "web_search"}
             ],
             "tool_choice": {"type": "image_generation"}
@@ -25915,7 +25921,8 @@ mod parallel_tool_call_pairing_tests {
         };
 
         let out = run(relay.clone(), body()).await;
-        assert!(out["tools"].as_array().unwrap().iter().any(is_image_generation_tool));
+        assert_eq!(out["tools"], body()["tools"]);
+        assert_eq!(out["input"], body()["input"]);
         assert_eq!(out["tool_choice"]["type"], "image_generation");
 
         relay.strip_image_generation_tool = true;
@@ -25936,6 +25943,23 @@ mod parallel_tool_call_pairing_tests {
         // Chat 上游不认这个开关（协议转换本来就不带托管工具），判定函数为假。
         relay.protocol = RelayProtocol::ChatCompletions;
         assert!(!relay.strips_image_generation_tool());
+    }
+
+    #[test]
+    fn strip_image_generation_tool_matches_only_the_image_gen_namespace() {
+        let image = json!({"type": "namespace", "name": "image_gen"});
+        let keep = json!([
+            {"type": "function", "name": "image_gen"},
+            {"type": "namespace", "name": "image_gen_extra", "tools": [{"type": "function", "name": "text2im"}]}
+        ]);
+        let mut body = json!({"tools": [image, keep[0], keep[1]], "tool_choice": image});
+        assert!(strip_image_generation_tool(&mut body));
+        assert_eq!(body, json!({"tools": keep}));
+
+        body["tool_choice"] = json!({"type": "allowed_tools", "mode": "required", "tools": [image, keep[0]]});
+        assert!(strip_image_generation_tool(&mut body));
+        assert_eq!(body["tool_choice"], json!({"type": "allowed_tools", "mode": "required", "tools": [keep[0]]}));
+        assert!(!strip_image_generation_tool(&mut body));
     }
 
     #[test]
