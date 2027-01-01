@@ -41,7 +41,23 @@ const refreshResetCredits = createResetCreditsAutoRefresh(
   publishGatewayPayload,
 );
 
-export function ProviderRowQuota({ entry }: { entry: GatewayPoolEntry }) {
+export function providerResetVoucher(entry: GatewayPoolEntry, onClick?: () => void) {
+  if (entry.account !== "chatgpt") return null;
+  const cards = usableResetCardCount(entry);
+  const expiry = cards ? soonestResetCardExpiry(entry) : null;
+  const title = expiry ? tf("最近到期 {0}", [new Date(expiry).toLocaleString()]) : undefined;
+  if (onClick) {
+    return (
+      <button className="cx-secondary gw-reset-button" onClick={onClick} title={title} type="button">
+        {t("重置券")}
+        {cards !== null && <span data-tone={cards ? "ok" : "none"}>{cards}</span>}
+      </button>
+    );
+  }
+  return cards === null ? null : <span className="gw-reset-chip" data-tone={cards ? "ok" : "none"} title={title}>{tf("重置券 {0}", [String(cards)])}</span>;
+}
+
+function ProviderRowQuota({ entry, separateVoucher }: { entry: GatewayPoolEntry; separateVoucher?: boolean }) {
   const chatgpt = entry.account === "chatgpt";
   const hasCards = Boolean(entry.resetCredits);
   useEffect(() => {
@@ -49,18 +65,14 @@ export function ProviderRowQuota({ entry }: { entry: GatewayPoolEntry }) {
       refreshResetCredits(entry.id);
     }
   }, [chatgpt, hasCards, entry.id, entry.enabled]);
-  const cards = chatgpt ? usableResetCardCount(entry) : null;
-  const expiry = cards ? soonestResetCardExpiry(entry) : null;
   const rows = codexProviderQuotaRows(entry);
   const multi = rows.length > 1;
   return rows.map(({ id, label, quota, primary }) => {
-    const voucher = primary && cards !== null
-      ? <span className="gw-reset-chip" data-tone={cards ? "ok" : "none"} title={expiry ? tf("最近到期 {0}", [new Date(expiry).toLocaleString()]) : undefined}>{tf("重置券 {0}", [String(cards)])}</span> : null;
     return (
-      <span className="gw-provider-reading-line" data-multi={multi ? "" : undefined} key={id}>
+      <span className="gw-provider-reading-line gw-provider-quota" data-multi={multi ? "" : undefined} key={id}>
         {label ? <span>{maskAccountName(label)}</span> : null}
-        {quota ? <QuotaWindows compact maxAgeSeconds={entry.subscriptionPolicy?.maxAgeSeconds} quota={quota} trailing={voucher} />
-          : <span className="gw-provider-quota-tail">{t("额度待刷新")}{voucher}</span>}
+        {quota ? <QuotaWindows compact maxAgeSeconds={entry.subscriptionPolicy?.maxAgeSeconds} quota={quota} /> : t("额度待刷新")}
+        {primary && !separateVoucher && providerResetVoucher(entry)}
       </span>
     );
   });
@@ -113,11 +125,11 @@ function ProviderRowBilling({ entry, profile, keys }: { entry: GatewayPoolEntry 
   );
 }
 
-export function ProviderRowReadings({ entry = null, profile = null }: { entry?: GatewayPoolEntry | null; profile?: RelayProfile | null }) {
+export function ProviderRowReadings({ entry = null, profile = null, separateVoucher }: { entry?: GatewayPoolEntry | null; profile?: RelayProfile | null; separateVoucher?: boolean }) {
   const keys = providerKeyCount(entry, profile);
   return (
     <>
-      {entry ? <ProviderRowQuota entry={entry} /> : null}
+      {entry ? <ProviderRowQuota entry={entry} separateVoucher={separateVoucher} /> : null}
       {!entry?.account && (keys > 0 || entry?.balanceApi) ? <ProviderRowBilling entry={entry} keys={keys} profile={profile} /> : null}
     </>
   );

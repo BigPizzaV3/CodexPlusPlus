@@ -1246,8 +1246,7 @@
       const count = primary && entry.account === "chatgpt" ? api.usableResetCardCount(entry, now) : null;
       const expiry = count ? api.soonestResetCardExpiry(entry, now) : null;
       const voucher = count === null ? "" : `<span class="codex-plus-provider-reset-chip" title="${expiry ? escapeHtml(`最近到期 ${new Date(expiry).toLocaleString()}`) : ""}">重置券 ${count}</span>`;
-      const withVoucher = (text) => voucher ? `<span class="codex-plus-provider-quota-tail">${text}${voucher}</span>` : text;
-      const windows = (quota?.windows ?? []).map((window, index, source) => {
+      const windows = (quota?.windows ?? []).map((window) => {
         const named = codexPlusGatewayModel.quotaWindowLabel(window);
         const label = window.windowMinutes === 300 ? "5h" : window.windowMinutes === 10080 ? "7d"
           : named.text.replace("{0}", String(named.args[0] ?? ""));
@@ -1255,12 +1254,12 @@
         const used = known ? Math.round(window.usedPercent) : 0;
         const reset = window.resetsAtMs > now ? `${new Date(window.resetsAtMs).toLocaleString()} 重置` : "";
         const tone = !known ? "unknown" : used >= 90 ? "low" : used >= 70 ? "mid" : "ok";
-        const reading = `<span class="codex-plus-provider-quota" data-tone="${tone}" title="${escapeHtml(reset)}">${label}<progress aria-hidden="true" max="100" value="${used}"></progress>${known ? `已用 ${used}%` : "待刷新"}</span>`;
-        return index === source.length - 1 ? withVoucher(reading) : reading;
+        const remaining = reset ? codexPlusGatewayModel.formatRemaining(window.resetsAtMs - now) : "";
+        return `<span class="codex-plus-provider-quota" data-tone="${tone}" title="${escapeHtml(reset)}">${label}<progress aria-hidden="true" max="100" value="${used}"></progress>${known ? `已用 ${used}%` : "待刷新"}<span>${remaining}</span></span>`;
       }).join("");
       const empty = fresh && quota.officialAllowed === false ? "订阅额度受限"
         : fresh && quota.windowsComplete && quota.officialAllowed === true ? "官方未返回时间窗口" : "额度待刷新";
-      return `<div class="codex-plus-provider-readings">${label ? `<span>${escapeHtml(codexPlusGatewayModel.maskAccountName(label))}</span>` : ""}${windows || withVoucher(`<span>${empty}</span>`)}</div>`;
+      return `<div class="codex-plus-provider-readings">${label ? `<span>${escapeHtml(codexPlusGatewayModel.maskAccountName(label))}</span>` : ""}${windows ? `<span class="codex-plus-provider-windows">${windows}</span>` : `<span>${empty}</span>`}${voucher}</div>`;
     }).join("");
   }
 

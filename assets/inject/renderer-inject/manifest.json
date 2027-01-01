@@ -33,7 +33,7 @@
     {
       "name": "10-style.js",
       "description": "样式注入、默认设置、后端设置映射、梦皮主题变量与持久化",
-      "lines": 3624
+      "lines": 3630
     },
     {
       "name": "20-menu.js",
@@ -108,7 +108,7 @@
     {
       "name": "43-provider-page.js",
       "description": "左侧图标栏「供应商」页：在 Codex 里增删改切供应商，经 /providers/* 走管理器的保存与切换",
-      "lines": 1995
+      "lines": 1994
     },
     {
       "name": "44-provider-gateway.js",

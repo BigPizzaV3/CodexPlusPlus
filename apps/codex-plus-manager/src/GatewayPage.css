@@ -913,6 +913,7 @@
 
 .gw-select-provider-info {
   display: block;
+  flex: 1;
   min-width: 0;
   overflow-wrap: anywhere;
 }
@@ -1025,7 +1026,7 @@
   font-weight: 500;
 }
 
-.gw-pool-main small {
+.gw-pool-main > small {
   overflow: hidden;
   color: var(--gw-mute);
   font-size: var(--fs-body);
@@ -2644,30 +2645,69 @@ body.gw-sorting * {
 }
 
 :is(.shell, .gw-portal) .gw-quota-windows[data-compact] {
-  gap: 5px 16px;
+  display: inline-grid;
+  grid-template-columns: minmax(19px, max-content) 48px minmax(5.5em, max-content) minmax(7.5em, max-content);
+  gap: 2px 6px;
+  text-align: left;
+  font-size: var(--fs-small);
   margin-top: 4px;
-  min-width: 0;
+  max-width: 100%;
 }
 
 :is(.shell, .gw-portal) .gw-quota-windows[data-compact] .gw-quota-window {
-  gap: 6px;
-  font-size: var(--fs-small);
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  column-gap: inherit;
+  line-height: 1.4;
   white-space: nowrap;
 }
 
-:is(.shell, .gw-portal) .gw-quota-windows[data-compact] .gw-quota-window b {
-  min-width: 19px;
+:is(.shell, .gw-portal) .gw-quota-windows[data-compact] .gw-quota-window i {
+  width: 100%;
 }
 
-:is(.shell, .gw-portal) .gw-quota-windows[data-compact] .gw-quota-window i {
-  width: 48px;
+:is(.shell, .gw-portal) .gw-quota-window small.gw-reset-time {
+  display: none;
+}
+
+/* 按实际可用空间收起描述文字，不改变百分比、倒计时和时间标记。 */
+:is(.shell, .gw-portal) :is(.gw-select-provider-info, .pcd-copy, .hub-provider-readings, .gw-pool-summary),
+.shell .gw-pool-lists .cx-row-main:has(.gw-provider-quota) {
+  container: gw-readings / inline-size;
+}
+
+@container gw-readings (max-width: 510px) {
+  :is(.shell, .gw-portal) .gw-quota-windows[data-compact] {
+    grid-template-columns: minmax(18px, max-content) 48px minmax(5.5em, max-content) minmax(3.5em, max-content);
+    column-gap: 4px;
+  }
+
+  :is(.shell, .gw-portal) .gw-quota-windows[data-compact] small:has(+ .gw-reset-time) {
+    display: none;
+  }
+
+  :is(.shell, .gw-portal) .gw-quota-windows[data-compact] small.gw-reset-time {
+    display: inline;
+  }
+}
+
+@container gw-readings (max-width: 200px) {
+  :is(.shell, .gw-portal) .gw-quota-windows[data-compact] {
+    grid-template-columns: max-content minmax(0, 1fr) max-content;
+    width: 100%;
+  }
+
+  :is(.shell, .gw-portal) .gw-quota-windows[data-compact] small.gw-reset-time {
+    grid-column: 2 / -1;
+  }
 }
 
 .shell .gw-quota-window i {
   width: 56px;
 }
 
-.shell .gw-quota-window small {
+:is(.shell, .gw-portal) .gw-quota-window small {
   color: var(--gw-mute);
   font-size: var(--fs-small);
 }
@@ -3931,16 +3971,18 @@ body:has(.gw-modal-backdrop) .app-select-menu-portal {
   margin-top: 0;
 }
 
-:is(.shell, .gw-portal) .gw-provider-quota-tail {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
+:root .shell .cx-secondary.gw-reset-button {
+  min-width: 7em;
+  font-variant-numeric: tabular-nums;
+}
+
+.shell .gw-reset-button [data-tone="ok"] {
+  color: hsl(var(--status-success));
 }
 
 :is(.shell, .gw-portal) .gw-reset-chip {
   display: inline-flex;
   align-items: center;
-  margin-left: 8px;
   padding: 0 7px;
   border: 1px solid var(--gw-line);
   border-radius: var(--radius-full);
@@ -3957,6 +3999,7 @@ body:has(.gw-modal-backdrop) .app-select-menu-portal {
   color: var(--gw-ok, hsl(var(--status-success)));
 }
 
+.shell .gw-reset-button [data-tone="none"],
 :is(.shell, .gw-portal) .gw-reset-chip[data-tone="none"] {
   opacity: 0.7;
 }

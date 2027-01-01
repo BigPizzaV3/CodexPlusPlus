@@ -206,7 +206,7 @@
   white-space: nowrap;
 }
 
-.hub-provider-readings .gw-provider-reading-line {
+.hub-provider-readings .gw-provider-reading-line:not(.gw-provider-quota) {
   flex-wrap: nowrap;
   gap: 6px;
   margin-top: 2px;
@@ -216,7 +216,7 @@
   white-space: nowrap;
 }
 
-.hub-provider-readings .gw-provider-reading-line > * {
+.hub-provider-readings .gw-provider-reading-line:not(.gw-provider-quota) > * {
   overflow: hidden;
   text-overflow: ellipsis;
 }

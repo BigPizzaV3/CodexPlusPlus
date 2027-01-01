@@ -12,7 +12,7 @@ import { TopbarActions } from "./TopbarActions";
 import { poolProviderDeleteConfirmMessage, ProviderAdder } from "./GatewayProviders";
 import { publishGatewayPayload, useGatewayPayload } from "./gateway-store";
 import { Avatar, MemberStatusLabel, Switch, makeRun, type Notify, type Run } from "./gateway-ui";
-import { ProviderRowReadings, providerRowSubtitle } from "./ProviderRowReadings";
+import { ProviderRowReadings, providerResetVoucher, providerRowSubtitle } from "./ProviderRowReadings";
 import { enabledProvidersFirst, poolProviderOn } from "./codex-unified-providers";
 import {
   agentModels,
@@ -302,7 +302,7 @@ export function ClaudeProviders({
             {status && (status.state !== "idle" || hasHealthIssue) ? <CxBadge tone={status.state === "busy" ? "ok" : status.state === "answered" ? "neutral" : "warn"}><MemberStatusLabel status={status} /></CxBadge> : null}
           </>
         )}
-        aside={<ProviderRowReadings entry={entry} />}
+        aside={<ProviderRowReadings entry={entry} separateVoucher={!!onRowClick} />}
         detail={providerRowSubtitle(entry, payload)}
         icon={<Avatar baseUrl={entry.baseUrl} name={entry.name} size="sm" />}
         key={entry.id}
@@ -311,6 +311,7 @@ export function ClaudeProviders({
         title={maskAccountName(entry.name)}
         {...sortProps}
       >
+        {onRowClick && providerResetVoucher(entry, onRowClick)}
         {hasHealthIssue ? (
           <button
             className="cx-secondary"
