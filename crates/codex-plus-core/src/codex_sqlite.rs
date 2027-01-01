@@ -8,7 +8,9 @@ use std::time::Duration;
 use anyhow::{Context, ensure};
 use rusqlite::{Connection, OpenFlags};
 
-use crate::session_retention_guard::{metadata_is_link, validate_local_directory};
+use crate::session_retention_guard::{
+    canonical_local_directory, metadata_is_link, validate_local_directory,
+};
 
 /// 常规读写/探测连接的默认锁等待上限，避免 Codex 活跃写 WAL 时瞬间报 SQLITE_BUSY。
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
@@ -160,8 +162,8 @@ pub fn codex_thread_history_db_path_from_home(home: &Path) -> PathBuf {
 
 /// 保留原有 UI 发现逻辑；自动维护使用此完整、失败即退出的只读探测。
 pub fn checked_session_db_paths_from_home(home: &Path) -> anyhow::Result<Vec<PathBuf>> {
-    validate_local_directory(home)?;
-    let mut homes = vec![home.to_path_buf()];
+    let home = canonical_local_directory(home)?;
+    let mut homes = vec![home.clone()];
     if let Some(path) = std::env::var_os("CODEX_SQLITE_HOME") {
         let path = path.to_str().context("invalid CODEX_SQLITE_HOME")?.trim();
         if !path.is_empty() {

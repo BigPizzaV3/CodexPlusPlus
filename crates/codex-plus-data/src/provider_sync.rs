@@ -4025,6 +4025,7 @@ pub fn snapshot_thread_sidebar_references(
 // The checked core discovery probes all SQLite files, but returns only session DBs.
 // Catalog-only DBs in the same roots must also participate in the host veto.
 pub(crate) fn retention_sidebar_paths(home: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let home = fs::canonicalize(home)?;
     use crate::retention_state::checked_entry;
     let mut roots = vec![home.to_path_buf()];
     if let Some(value) = std::env::var_os("CODEX_SQLITE_HOME") {

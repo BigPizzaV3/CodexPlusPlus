@@ -260,13 +260,14 @@ pub fn run_retention_sweep(
     limits: RetentionSweepLimits,
     in_process_tasks_active: impl Fn() -> anyhow::Result<bool>,
 ) -> anyhow::Result<SweepSummary> {
+    let codex_home = fs::canonicalize(codex_home)?;
     run_sweep(
-        codex_home,
+        &codex_home,
         settings,
         state_store,
         limits,
         || {
-            check_global_codex_idle(codex_home, &in_process_tasks_active)
+            check_global_codex_idle(&codex_home, &in_process_tasks_active)
                 .map_err(anyhow::Error::from)
         },
         || Ok(()),
@@ -610,13 +611,14 @@ fn defer(summary: &mut SweepSummary, reason: &str) {
 }
 
 fn retention_lifecycle(home: &Path) -> anyhow::Result<crate::ProviderSyncLifecycleGuard> {
+    let home = fs::canonicalize(home)?;
     let dir = home.join("tmp");
     checked_entry(&dir, true)?;
     checked_entry(&dir.join("provider-sync.lifecycle.lock"), false)?;
     let legacy = dir.join("provider-sync.lock");
     checked_entry(&legacy, true)?;
     checked_entry(&legacy.join("owner.json"), false)?;
-    session_mutation_guard(home)
+    session_mutation_guard(&home)
 }
 
 fn fail(summary: &mut SweepSummary, reason: &str) {
@@ -1536,7 +1538,8 @@ pub fn reconcile_pending_retention_records(
     codex_home: &Path,
     store: &RetentionStateStore,
 ) -> anyhow::Result<RetentionState> {
-    store.check_home(codex_home)?;
+    let codex_home = fs::canonicalize(codex_home)?;
+    store.check_home(&codex_home)?;
     if !store
         .load()?
         .records
@@ -1545,9 +1548,9 @@ pub fn reconcile_pending_retention_records(
     {
         return store.load();
     }
-    let protocol = native_writer_lock_protocol_status(codex_home);
+    let protocol = native_writer_lock_protocol_status(&codex_home);
     let _lifecycle = if protocol == NativeWriterLockProtocolStatus::Verified {
-        Some(retention_lifecycle(codex_home)?)
+        Some(retention_lifecycle(&codex_home)?)
     } else {
         None
     };
@@ -1556,13 +1559,13 @@ pub fn reconcile_pending_retention_records(
     let discovery = (|| {
         ensure!(_lifecycle.is_some(), "native writer protocol unverified");
         Ok((
-            checked_session_db_paths_from_home(codex_home)?,
-            retention_sidebar_paths(codex_home)?,
+            checked_session_db_paths_from_home(&codex_home)?,
+            retention_sidebar_paths(&codex_home)?,
         ))
     })();
     match discovery {
         Ok((databases, sidebar)) => {
-            reconcile_locked(codex_home, store, &backups, &databases, &sidebar)?
+            reconcile_locked(&codex_home, store, &backups, &databases, &sidebar)?
         }
         Err(_) => store.update(|state| {
             for record in &mut state.records {
@@ -1626,11 +1629,12 @@ pub fn inspect_retention_undo(
     store: &RetentionStateStore,
     operation_id: &str,
 ) -> anyhow::Result<UndoInspection> {
-    store.check_home(codex_home)?;
+    let codex_home = fs::canonicalize(codex_home)?;
+    store.check_home(&codex_home)?;
     let record = find_record(store, operation_id)?;
     // A bad DB must not prevent displaying every token (including intact manifests).
-    let discovery = checked_session_db_paths_from_home(codex_home);
-    Ok(inspect_record(codex_home, store, &record, discovery.as_deref()).inspection)
+    let discovery = checked_session_db_paths_from_home(&codex_home);
+    Ok(inspect_record(&codex_home, store, &record, discovery.as_deref()).inspection)
 }
 
 struct InspectedRecord {
@@ -1917,23 +1921,24 @@ pub fn undo_retention_record(
     store: &RetentionStateStore,
     operation_id: &str,
 ) -> anyhow::Result<UndoInspection> {
-    store.check_home(codex_home)?;
+    let codex_home = fs::canonicalize(codex_home)?;
+    store.check_home(&codex_home)?;
     ensure!(
-        native_writer_lock_protocol_status(codex_home) == NativeWriterLockProtocolStatus::Verified,
+        native_writer_lock_protocol_status(&codex_home) == NativeWriterLockProtocolStatus::Verified,
         "native writer protocol unverified"
     );
-    let _lifecycle = retention_lifecycle(codex_home)?;
+    let _lifecycle = retention_lifecycle(&codex_home)?;
     let record = find_record(store, operation_id)?;
-    let _native = acquire_retention_maintenance_lock(codex_home, &record.thread_id)?;
-    let databases = checked_session_db_paths_from_home(codex_home)?;
-    let sidebar = retention_sidebar_paths(codex_home)?;
+    let _native = acquire_retention_maintenance_lock(&codex_home, &record.thread_id)?;
+    let databases = checked_session_db_paths_from_home(&codex_home)?;
+    let sidebar = retention_sidebar_paths(&codex_home)?;
     let backups = BackupStore::new(store.backup_root());
     let _backup_lock = backups.lock_writes()?;
     let InspectedRecord {
         inspection,
         manifests,
         missing,
-    } = inspect_record(codex_home, store, &record, Ok(&databases));
+    } = inspect_record(&codex_home, store, &record, Ok(&databases));
     if !inspection.can_undo {
         return Ok(inspection);
     }
@@ -1943,13 +1948,13 @@ pub fn undo_retention_record(
             &manifests,
             &databases[0],
             &databases,
-            Some(codex_home),
+            Some(&codex_home),
             &backups,
             missing.as_deref(),
         )?;
         ensure!(
             record_presence(
-                codex_home, &databases, &sidebar, &record, &backups, &manifests
+                &codex_home, &databases, &sidebar, &record, &backups, &manifests
             )? == Presence::Original,
             "retention undo postconditions could not be verified"
         );
@@ -1960,7 +1965,7 @@ pub fn undo_retention_record(
         return Err(error.context("retention restore did not complete"));
     }
     finish_undo_protection(store, &manifests, &ids)?;
-    inspect_retention_undo(codex_home, store, operation_id)
+    inspect_retention_undo(&codex_home, store, operation_id)
 }
 
 pub(super) fn begin_undo_protection(
