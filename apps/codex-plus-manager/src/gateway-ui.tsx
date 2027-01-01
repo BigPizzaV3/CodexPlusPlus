@@ -262,7 +262,7 @@ export function quotaWindowTitle(progress: number | null, reset: string): string
 }
 
 /** 官方实际返回的窗口；卡片与详情共用，未知读数不显示为恢复。 */
-export function QuotaWindows({ quota, compact = false, maxAgeSeconds = 600, trailing }: { quota: ProviderQuota; compact?: boolean; maxAgeSeconds?: number; trailing?: ReactNode }) {
+export function QuotaWindows({ quota, compact = false, maxAgeSeconds = 600 }: { quota: ProviderQuota; compact?: boolean; maxAgeSeconds?: number }) {
   const [, tick] = useState(0);
   useEffect(() => {
     const timer = window.setInterval(() => tick(n => n + 1), 60000);
@@ -271,8 +271,7 @@ export function QuotaWindows({ quota, compact = false, maxAgeSeconds = 600, trai
   const now = Date.now();
   const fresh = quota.updatedAtMs <= now && now - quota.updatedAtMs <= maxAgeSeconds * 1000;
   if (!quota.windows.length) {
-    const message = <span className="gw-muted">{fresh && quota.officialAllowed === false ? t("订阅额度受限") : fresh && quota.windowsComplete && quota.officialAllowed === true ? t("官方未返回时间窗口") : t("额度待刷新")}</span>;
-    return trailing ? <span className="gw-provider-quota-tail">{message}{trailing}</span> : message;
+    return <span className="gw-muted">{fresh && quota.officialAllowed === false ? t("订阅额度受限") : fresh && quota.windowsComplete && quota.officialAllowed === true ? t("官方未返回时间窗口") : t("额度待刷新")}</span>;
   }
   return (
     <span className="gw-quota-windows" data-compact={compact || undefined}>
@@ -283,7 +282,7 @@ export function QuotaWindows({ quota, compact = false, maxAgeSeconds = 600, trai
         const used = Math.round(window.usedPercent);
         const progress = resetProgress(window, now);
         const name = window.windowMinutes === 300 ? "5h" : window.windowMinutes === 10080 ? "7d" : label.args.length ? tf(label.text, label.args) : t(label.text);
-        const reading = (
+        return (
           <span className="gw-quota-window" data-tone={!known ? "unknown" : used >= 90 ? "low" : used >= 70 ? "mid" : "ok"} key={index} title={quotaWindowTitle(progress, reset)}>
             <b>{name}</b>
             <i aria-hidden="true" style={{ "--gw-quota": known ? `${Math.max(0, Math.min(100, used))}%` : "0%" } as CSSProperties}>
@@ -291,11 +290,9 @@ export function QuotaWindows({ quota, compact = false, maxAgeSeconds = 600, trai
             </i>
             <span>{known ? tf("已用 {0}%", [used]) : t("待刷新")}</span>
             {reset ? <small>{tf("{0} 后重置", [reset])}</small> : null}
+            {compact && reset ? <small className="gw-reset-time">{reset}</small> : null}
           </span>
         );
-        return trailing && index === quota.windows.length - 1
-          ? <span className="gw-provider-quota-tail" key={index}>{reading}{trailing}</span>
-          : reading;
       })}
     </span>
   );

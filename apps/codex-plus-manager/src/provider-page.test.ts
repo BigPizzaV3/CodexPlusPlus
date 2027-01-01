@@ -925,7 +925,7 @@ describe("供应商页的网关页签（44 分片）", () => {
     assert.match(html, /官方订阅 · ChatGPT Team/);
     assert.match(html, /官方订阅 · ChatGPT Pro/);
     assert.match(html, /<progress aria-hidden="true" max="100" value="100">/);
-    assert.match(html, /codex-plus-provider-readings"><span class="codex-plus-provider-quota" data-tone="low"[^>]*>5h.*codex-plus-provider-quota-tail"><span class="codex-plus-provider-quota" data-tone="mid"[^>]*>7d.*codex-plus-provider-reset-chip[^>]*>重置券 2<\/span><\/span><\/div>/);
+    assert.match(html, /codex-plus-provider-windows"><span class="codex-plus-provider-quota" data-tone="low"[^>]*>5h.*data-tone="mid"[^>]*>7d.*已用 75%<span>10m<\/span><\/span><\/span><span class="codex-plus-provider-reset-chip"[^>]*>重置券 2<\/span><\/div>/);
     assert.equal(html.match(/>5h/g)?.length, 1);
     assert.match(html, /data-tone="unknown"[^>]*>7d.*待刷新/);
     assert.doesNotMatch(html, /sk-…4321/);

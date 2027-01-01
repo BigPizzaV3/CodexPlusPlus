@@ -1227,6 +1227,22 @@ test("侧栏只有桌面 Agent 能启停，Claude 残留本地进程可停止，
   assert.deepEqual(memo.status, calls.at(-1));
 });
 
+test("Claude Code 和 Desktop 的订阅券数只在管理按钮显示，点击打开该账号", () => {
+  for (const agent of ["claude", "claude-desktop"]) {
+    const ui = gatewayUI();
+    const account = poolEntry("subscription", {
+      account: "chatgpt", resetCredits: { applicableAvailableCount: 2, credits: [], observedAtMs: Date.now() },
+    });
+    ui.publishGatewayPayload({ ...gatewayData(account), agents: [{ agent, enabled: true }] });
+    const screen = ui.mount(ui.ClaudeProviders, { agent, notify: noop });
+    const { items, renderRow } = find(screen(), p => p.renderRow).props;
+    const row = renderRow(items[0]);
+    assert.ok(find(row, p => p.aside).props.aside.props.separateVoucher);
+    action(row, "重置券2").onClick();
+    assert.deepEqual(find(screen(), p => p.dialog).props.dialog, { kind: "edit", id: account.id, scope: "full" });
+  }
+});
+
 test("Claude 聚合列表在标题行放默认模型，开关只修改当前 Agent", async () => {
   for (const agent of ["claude", "claude-desktop"]) {
     const calls: unknown[] = [];
@@ -1383,7 +1399,13 @@ test("Codex 池开关不更改其他 Agent，保留账号重置券和就地测�
   find(row("mine"), (props) => props.onToggle && props.label?.includes("Codex")).props.onToggle();
   assert.deepEqual(calls, [["set_gateway_pool_member", { agents: ["codex"], id: "mine", used: false }]]);
   assert.ok(!words(row("mine")).includes("重置券"));
+  assert.ok(find(row("account"), p => p.aside).props.aside.props.separateVoucher);
   action(row("account"), "重置券").onClick();
+  for (const count of [0, 2]) {
+    const item = items.find((item: Props) => item.poolEntry?.id === "account");
+    const poolEntry = { ...item.poolEntry, resetCredits: { availableCount: count, credits: [], observedAtMs: Date.now() } };
+    action(renderRow({ ...item, poolEntry }), "重置券" + count).onClick();
+  }
   assert.deepEqual(find(render(), (p) => p.dialog).props.dialog, { kind: "edit", id: "account", scope: "full" });
   action(row("account"), "测试").onClick();
   assert.deepEqual(find(render(), (p) => p.dialog).props.dialog, { kind: "test", id: "account" });

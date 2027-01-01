@@ -1026,9 +1026,12 @@ function PoolRow({
           <GripVertical className="h-4 w-4" />
         </span>
         <Avatar baseUrl={entry.baseUrl} name={entry.name} size="lg" />
-        <div className="gw-pool-main">
-          <strong>{maskAccountName(entry.name)}</strong>
-          <small>{sub}<ProviderRowReadings entry={entry} /></small>
+        <div className="gw-pool-summary">
+          <div className="gw-pool-main">
+            <strong>{maskAccountName(entry.name)}</strong>
+            <small>{sub}{!hasQuota && <ProviderRowReadings entry={entry} />}</small>
+          </div>
+          {hasQuota && <div className="gw-pool-readings"><ProviderRowReadings entry={entry} /></div>}
         </div>
         <span className="gw-pool-status">
           {newModels && !linked ? (

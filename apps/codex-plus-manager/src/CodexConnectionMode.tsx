@@ -7,8 +7,7 @@ import { localProxyReasons } from "./relay-local-proxy";
 import { Cable, ChevronRight, Layers3, Loader2, Waypoints } from "lucide-react";
 import { Avatar, MemberStatusLabel, Switch, type Notify, type Run } from "./gateway-ui";
 import { AppSelect } from "./AppSelect";
-import { ProviderBillingRefresh } from "./ProviderRowReadings";
-import { ProviderRowReadings, providerRowSubtitle } from "./ProviderRowReadings";
+import { ProviderBillingRefresh, ProviderRowReadings, providerResetVoucher, providerRowSubtitle } from "./ProviderRowReadings";
 import { GraceBadge, SubscriptionName } from "./SubscriptionExpiry";
 import {
   bindingFromDraft,
@@ -429,7 +428,7 @@ export function CodexProviderList({
             {status && (status.state !== "idle" || hasHealthIssue) ? <CxBadge tone={status.state === "busy" ? "ok" : status.state === "answered" ? "neutral" : "warn"}><MemberStatusLabel status={status} /></CxBadge> : null}
           </>
         )}
-        aside={<ProviderRowReadings entry={entry} profile={profile} />}
+        aside={<ProviderRowReadings entry={entry} profile={profile} separateVoucher={isChatgptAccount} />}
         detail={[reasonText, detail].filter(Boolean).join(" · ")}
         icon={<Avatar baseUrl={item.baseUrl} name={item.name} size="sm" />}
         key={item.key}
@@ -439,15 +438,7 @@ export function CodexProviderList({
         {...sortProps}
       >
         {!entry?.account && enabled ? <ProviderBillingRefresh entry={entry} profile={profile} /> : null}
-        {isChatgptAccount && entry ? (
-          <button
-            className="cx-secondary"
-            onClick={() => openPoolDialog({ kind: "edit", id: entry.id, scope: "full" })}
-            type="button"
-          >
-            {t("重置券")}
-          </button>
-        ) : null}
+        {isChatgptAccount && entry && providerResetVoucher(entry, () => openPoolDialog({ kind: "edit", id: entry.id, scope: "full" }))}
         {entry && hasHealthIssue ? (
           <button
             className="cx-secondary"
