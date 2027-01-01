@@ -1026,22 +1026,29 @@ impl Jiajia {
         let mut config = serde_json::Map::new();
         // MCP 工具直接给模型（不折叠到 tool_search 后面），调用不弹审批。
         config.insert("features.tool_search".into(), json!(false));
-        let server = |key: &str| format!("mcp_servers.{MCP_SERVER_ID}.{key}");
-        config.insert(server("command"), json!(exe.to_string_lossy()));
-        config.insert(server("args"), json!([MCP_FLAG]));
-        config.insert(
-            server("env"),
-            json!({ ENV_URL: format!("http://127.0.0.1:{port}/api/jiajia/tool"), ENV_TOKEN: self.tool_token }),
+        let mut servers = serde_json::Map::new();
+        servers.insert(
+            MCP_SERVER_ID.to_string(),
+            json!({
+                "command": exe.to_string_lossy(),
+                "args": [MCP_FLAG],
+                "env": { ENV_URL: format!("http://127.0.0.1:{port}/api/jiajia/tool"), ENV_TOKEN: self.tool_token },
+                "enabled": true,
+                "default_tools_approval_mode": "approve",
+                "startup_timeout_sec": 20,
+                "tool_timeout_sec": 150,
+            }),
         );
-        config.insert(server("default_tools_approval_mode"), json!("approve"));
-        config.insert(server("startup_timeout_sec"), json!(20));
-        config.insert(server("tool_timeout_sec"), json!(150));
         // 用户自己配的 MCP 不给加加（省上下文，也免得它去碰别的工具）。
         for id in configured_mcp_servers(&service.codex_home().join("config.toml")) {
             if id != MCP_SERVER_ID {
-                config.insert(format!("mcp_servers.{id}.enabled"), json!(false));
+                servers.insert(id, json!({ "enabled": false }));
             }
         }
+        // app-server 的 thread/start config 是 TOML 覆盖层。整棵表一次性传入，
+        // 可以保留 env/args 等嵌套字段，避免新版对点号键的合并顺序导致 MCP
+        // 只出现在状态列表里却没有进入工具路由（#4078）。
+        config.insert("mcp_servers".into(), Value::Object(servers));
         let mut params = json!({
             "cwd": workspace.to_string_lossy(),
             "ephemeral": true,
@@ -1481,6 +1488,32 @@ mod tests {
             store.settings.configured = true;
         }
         (dir, jiajia)
+    }
+
+    #[test]
+    fn thread_start_injects_a_nested_enabled_jiajia_mcp_server() {
+        let (dir, jiajia) = test_jiajia();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[mcp_servers.other]\ncommand = 'other-mcp'\n",
+        )
+        .unwrap();
+        let service = super::super::service::RemoteService::new(
+            super::super::service::ServiceConfig {
+                codex_home: dir.path().to_path_buf(),
+                app_dir: None,
+                debug_port: None,
+            },
+        );
+
+        let params = jiajia.thread_start_params(&service, 43123).unwrap();
+        let server = &params["config"]["mcp_servers"][MCP_SERVER_ID];
+        assert_eq!(server["enabled"], true);
+        assert_eq!(server["args"], json!([MCP_FLAG]));
+        assert_eq!(server["env"][ENV_URL], "http://127.0.0.1:43123/api/jiajia/tool");
+        assert_eq!(server["default_tools_approval_mode"], "approve");
+        assert_eq!(params["config"]["mcp_servers"]["other"]["enabled"], false);
+        assert!(params["config"].get("mcp_servers.jiajia.command").is_none());
     }
 
     #[tokio::test]

@@ -733,6 +733,7 @@ it("重注入复用并更新已有样式，包含三栏壳、左侧图标栏、�
   }, "picker-style", "builtin-model-picker-groups", "native-label", "own-label", "favorite");
   install();
   assert.match(style.textContent, /--model-picker-content-width:min\(540px,calc\(100vw - 24px\)\)!important/);
+  assert.match(style.textContent, /\[role="menu"\]\[data-side="bottom"\].*translate:0 calc\(-100% - 8px\)!important/);
   assert.match(style.textContent, /\[data-codex-plus-model-shell="true"\]\{display:grid!important/);
   assert.match(style.textContent, /\.codex-plus-model-rail\{display:flex/);
   assert.match(style.textContent, /\.codex-plus-model-search:focus-within\{border-bottom-color:var\(--color-text-link,/);

@@ -813,6 +813,17 @@ pub fn ensure_active_protocol_proxy_config_in_home(
     }
 
     if transport_uses_proxy {
+        // 启动器可能拿着网关恢复前的直连设置快照进入这里。若磁盘上的活动配置
+        // 已经恢复成 Codex++ 网关入口，保留它，避免把 `/gw/codex/v1` 再覆盖成
+        // 旧直连配置需要的本地协议代理 `/v1`（#4077）。只在同时带有托管网关
+        // 模型目录时保护，用户手写的其它本地地址仍按原规则处理。
+        let has_live_gateway_catalog = doc
+            .get("model_catalog_json")
+            .and_then(Item::as_str)
+            .is_some_and(|path| {
+                path.replace('\\', "/")
+                    .ends_with("model-catalogs/codex-plus-gateway.json")
+            });
         let provider = doc
             .get_mut("model_providers")
             .and_then(Item::as_table_mut)
@@ -825,7 +836,9 @@ pub fn ensure_active_protocol_proxy_config_in_home(
             .get("base_url")
             .and_then(Item::as_str)
             .map(str::trim);
-        if current != Some(managed.as_str()) {
+        let live_gateway_config = current.is_some_and(is_managed_codex_gateway_url)
+            && has_live_gateway_catalog;
+        if current != Some(managed.as_str()) && !live_gateway_config {
             provider["base_url"] = toml_edit::value(managed.as_str());
             changed = true;
         }
@@ -10399,6 +10412,39 @@ requires_openai_auth = false
         profile.relay_mode = RelayMode::Official;
         profile.official_mix_api_key = false;
         assert!(!profile.uses_independent_proxy());
+    }
+
+    #[test]
+    fn launcher_keeps_a_restored_gateway_endpoint_when_using_a_stale_proxy_snapshot() {
+        let home = tempfile::tempdir().unwrap();
+        let gateway_url = "http://127.0.0.1:57321/gw/codex/v1";
+        std::fs::write(
+            home.path().join("config.toml"),
+            format!(
+                "model_provider = 'custom'\nmodel_catalog_json = 'model-catalogs/codex-plus-gateway.json'\n\n[model_providers.custom]\nbase_url = '{gateway_url}'\nrequires_openai_auth = false\n"
+            ),
+        )
+        .unwrap();
+        let profile = RelayProfile {
+            id: "stale-direct-profile".to_string(),
+            relay_mode: RelayMode::PureApi,
+            protocol: RelayProtocol::ChatCompletions,
+            base_url: "https://direct.example.test/v1".to_string(),
+            api_key: "fixture-key".to_string(),
+            ..RelayProfile::default()
+        };
+        let settings = BackendSettings {
+            relay_profiles_enabled: true,
+            active_relay_id: profile.id.clone(),
+            relay_profiles: vec![profile],
+            ..BackendSettings::default()
+        };
+
+        assert!(settings.active_relay_transport_uses_protocol_proxy());
+        assert!(!ensure_active_protocol_proxy_config_in_home(home.path(), &settings).unwrap());
+        let live = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+        assert!(live.contains(gateway_url), "恢复后的网关入口不能被旧快照覆盖：{live}");
+        assert!(!live.contains("http://127.0.0.1:57321/v1"));
     }
 
     #[test]

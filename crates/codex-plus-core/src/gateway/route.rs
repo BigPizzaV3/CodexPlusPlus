@@ -1547,6 +1547,27 @@ fn has_codex_title_turn_metadata(request: &serde_json::Value) -> bool {
         )
 }
 
+fn has_codex_title_output_schema(request: &serde_json::Value) -> bool {
+    let Some(format) = request.pointer("/text/format").and_then(serde_json::Value::as_object)
+    else {
+        return false;
+    };
+    if format.get("type").and_then(serde_json::Value::as_str) != Some("json_schema")
+        || format.get("name").and_then(serde_json::Value::as_str) != Some("codex_output_schema")
+    {
+        return false;
+    }
+    let Some(schema) = format.get("schema").and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    let Some(properties) = schema.get("properties").and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    // Codex 0.180 的临时标题线程把 title 放在结构化输出 schema 中。summary /
+    // description 是同一类线程的兼容形态，只有 Codex 自己的 schema 名称才命中。
+    properties.keys().any(|key| matches!(key.as_str(), "title" | "summary" | "description"))
+}
+
 /// 是否是 Codex 自己发起的起名请求：命中结构化 `client_metadata` 起名来源标记，
 /// 或最后一条用户消息以起名提示词开头。
 ///
@@ -1554,7 +1575,7 @@ fn has_codex_title_turn_metadata(request: &serde_json::Value) -> bool {
 /// 优先认 Codex 0.177+ 附带的 `thread_source`/`turn_trigger`，再按最后一条用户消息前缀兜底，
 /// 用户正常对话里提到这些字不会误判。
 pub fn is_codex_title_request(request: &serde_json::Value) -> bool {
-    if has_codex_title_turn_metadata(request) {
+    if has_codex_title_turn_metadata(request) || has_codex_title_output_schema(request) {
         return true;
     }
     let Some(items) = request.get("input").and_then(serde_json::Value::as_array) else {
@@ -4455,6 +4476,40 @@ mod tests {
                 { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "修一下登录" }] }
             ]
         })));
+    }
+
+    #[test]
+    fn codex_0180_title_requests_are_recognized_by_output_schema() {
+        let request = serde_json::json!({
+            "model": "chatgpt/gpt-6.3-astra",
+            "input": [{ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "Fix the login timeout" }] }],
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "codex_output_schema",
+                    "strict": true,
+                    "schema": {
+                        "type": "object",
+                        "properties": { "title": { "type": "string" } },
+                        "required": ["title"],
+                        "additionalProperties": false
+                    }
+                }
+            }
+        });
+        assert!(is_codex_title_request(&request));
+
+        let normal = serde_json::json!({
+            "input": [{ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "Fix the login timeout" }] }],
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "other_schema",
+                    "schema": { "type": "object", "properties": { "title": { "type": "string" } } }
+                }
+            }
+        });
+        assert!(!is_codex_title_request(&normal));
     }
 
     /// 绑定指定了起名模型时，起名请求改发到它；没指定、或不是起名请求时不改。

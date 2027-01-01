@@ -456,8 +456,8 @@ fn bot_thread_is_ephemeral_sandboxed_and_tools_are_loopback_only() {
         r#""approvalPolicy": "never""#,
         r#""baseInstructions": prompt::BASE_INSTRUCTIONS"#,
         r#"config.insert("features.tool_search".into(), json!(false));"#,
-        r#"config.insert(server("default_tools_approval_mode"), json!("approve"));"#,
-        r#"config.insert(format!("mcp_servers.{id}.enabled"), json!(false));"#,
+        r#""enabled": true,"#,
+        r#"config.insert("mcp_servers".into(), Value::Object(servers));"#,
         r#"item.get("phase").and_then(Value::as_str) == Some("commentary")"#,
         // 加加自己读过的那一轮，跑完 / 出错不再唤醒它（实测：派完活马上读到结果，一分钟后又被事件唤醒一次）
         "if self.already_seen(event) {",

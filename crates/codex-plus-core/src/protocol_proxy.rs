@@ -3787,21 +3787,16 @@ pub struct ProxySessionHeaders<'a> {
 pub const CODEX_CLIENT_IDENTITY_HEADERS: &[&str] = &[
     "originator",
     "x-codex-beta-features",
-    "x-codex-window-id",
     "x-codex-turn-metadata",
-    "x-codex-installation-id",
     "x-codex-parent-thread-id",
     "x-openai-subagent",
-    "x-client-request-id",
 ];
 
 /// 每轮甚至每个请求都会变的身份头：不参与 exec 适配协商缓存的键，否则缓存每轮都失效。
 pub(crate) fn is_volatile_client_identity_header(name: &str) -> bool {
     [
-        "x-codex-window-id",
         "x-codex-turn-metadata",
         "x-codex-parent-thread-id",
-        "x-client-request-id",
     ]
     .iter()
     .any(|volatile| name.eq_ignore_ascii_case(volatile))

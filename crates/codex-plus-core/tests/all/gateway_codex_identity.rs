@@ -179,9 +179,7 @@ fn identity_whitelist_keeps_codex_identity_and_drops_credentials() {
     for expected in [
         "originator",
         "x-codex-beta-features",
-        "x-codex-window-id",
         "x-codex-turn-metadata",
-        "x-client-request-id",
     ] {
         assert!(names.contains(&expected), "应当透传 {expected}：{names:?}");
     }
@@ -192,6 +190,9 @@ fn identity_whitelist_keeps_codex_identity_and_drops_credentials() {
         "content-length",
         "user-agent",
         "x-codex-turn-state",
+        "x-codex-window-id",
+        "x-codex-installation-id",
+        "x-client-request-id",
         "session-id",
         "accept",
     ] {
@@ -221,17 +222,11 @@ async fn codex_identity_reaches_upstream_through_gateway() {
     assert_eq!(header(&headers, "user-agent"), Some(CODEX_UA));
     assert_eq!(header(&headers, "originator"), Some("codex_exec"));
     assert_eq!(
-        header(&headers, "x-codex-window-id"),
-        Some("01a188b8-86ec-7480-afef-515fd89327ba:0")
-    );
-    assert_eq!(
         header(&headers, "x-codex-turn-metadata"),
         Some(r#"{"session_id":"01a188b8","turn_id":"t1"}"#)
     );
-    assert_eq!(
-        header(&headers, "x-client-request-id"),
-        Some("01a188b8-86ec-7480-afef-515fd89327ba")
-    );
+    assert_eq!(header(&headers, "x-codex-window-id"), None);
+    assert_eq!(header(&headers, "x-client-request-id"), None);
     assert_eq!(
         header(&headers, "x-codex-beta-features"),
         Some("remote_compaction_v2")
@@ -247,7 +242,7 @@ async fn codex_identity_reaches_upstream_through_gateway() {
     );
     assert!(headers.get("cookie").is_none());
     assert!(headers.get("x-codex-turn-state").is_none());
-    for name in ["originator", "x-codex-window-id", "user-agent"] {
+    for name in ["originator", "user-agent"] {
         assert_eq!(headers.get_all(name).iter().count(), 1, "{name} 只能有一个");
     }
 }
@@ -271,11 +266,8 @@ async fn configured_user_agent_and_custom_headers_win_over_codex_identity() {
         Some("configured-originator")
     );
     assert_eq!(headers.get_all("originator").iter().count(), 1);
-    // 供应商没配的身份头照常透传。
-    assert_eq!(
-        header(&headers, "x-codex-window-id"),
-        Some("01a188b8-86ec-7480-afef-515fd89327ba:0")
-    );
+    // 供应商没配的允许身份头照常透传，易被中转站拒绝的本地窗口头已被过滤。
+    assert!(headers.get("x-codex-window-id").is_none());
     assert_eq!(
         header(&headers, "authorization"),
         Some("Bearer sk-id2783-b")
