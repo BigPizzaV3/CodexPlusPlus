@@ -59,6 +59,17 @@ test("quota bar hover tooltip explains elapsed white vertical line and keeps fal
   assert.match(html, /title="时间已过 50%（白线） · .* 后重置"/);
   assert.match(html, /title="[^"]* 后重置"/);
 
+  const compactHtml = renderToStaticMarkup(createElement(QuotaWindows, {
+    compact: true,
+    quota: {
+      updatedAtMs: realNow,
+      officialAllowed: true,
+      windowsComplete: true,
+      windows: [{ windowMinutes: 300, usedPercent: 28, resetsAtMs: realNow + 150 * 60000 }],
+    },
+  }));
+  assert.match(compactHtml, /<small>[^<]+ 后重置<\/small>/, "compact 行应显示额度重置倒计时");
+
   for (const key of ["时间已过 {0}%（白线） · {1} 后重置", "时间已过 {0}%（白线）"]) {
     assert.ok(EN_TEMPLATE[key], `i18n-en.ts 缺少 EN_TEMPLATE["${key}"]`);
     assert.ok(TW_TEMPLATE[key], `i18n-zh-tw.ts 缺少 TW_TEMPLATE["${key}"]`);
