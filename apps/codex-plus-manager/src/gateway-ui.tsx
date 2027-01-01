@@ -290,7 +290,7 @@ export function QuotaWindows({ quota, compact = false, maxAgeSeconds = 600, trai
               {progress !== null && <span className="quota-time-marker" style={{ left: `${progress}%` }} />}
             </i>
             <span>{known ? tf("已用 {0}%", [used]) : t("待刷新")}</span>
-            {!compact && reset ? <small>{tf("{0} 后重置", [reset])}</small> : null}
+            {reset ? <small>{tf("{0} 后重置", [reset])}</small> : null}
           </span>
         );
         return trailing && index === quota.windows.length - 1
