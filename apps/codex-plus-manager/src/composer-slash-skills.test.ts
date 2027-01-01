@@ -128,6 +128,17 @@ function createHarness(options: {
   const docListeners = new Map<string, Array<(event: any) => void>>();
   const winListeners = new Map<string, Array<(event: any) => void>>();
   const timers: Array<() => void> = [];
+  const mutationObservers: Array<{ callback: () => void }> = [];
+
+  class FakeMutationObserver {
+    callback: () => void;
+    constructor(callback: () => void) {
+      this.callback = callback;
+      mutationObservers.push(this);
+    }
+    observe() {}
+    disconnect() {}
+  }
 
   let activeSelection: any = null;
   const documentObj: any = {
@@ -210,6 +221,7 @@ function createHarness(options: {
     Map,
     Promise,
     Error,
+    MutationObserver: FakeMutationObserver,
   });
 
   vm.runInContext(composerSource, context, { filename: "96-composer-helpers.js" });
@@ -248,10 +260,42 @@ function createHarness(options: {
     dispatchWin,
     emitExt,
     flushTimers,
+    triggerMutations() {
+      for (const observer of mutationObservers) observer.callback();
+    },
   };
 }
 
 const flushAsync = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+test("原生菜单在 aria-controls 已存在后挂载时，Skills 迁移到新滚动列表", async () => {
+  const h = createHarness();
+  const editor = createFakeElement("div", { contenteditable: "true", "aria-controls": "commands" });
+  h.body.appendChild(editor);
+  h.document.activeElement = editor;
+  h.setSelection(createTextNode("/", editor), 1);
+  h.dispatchDoc("input", { target: editor });
+  await flushAsync();
+
+  const bar = h.document.getElementById("codex-plus-slash-skills-bar");
+  assert.ok(bar);
+  assert.equal(bar.parentElement, h.body);
+
+  const list = createFakeElement("div", { id: "commands", "data-mention-list-scroll-area": "" });
+  h.body.appendChild(list);
+  h.triggerMutations();
+  await flushAsync();
+  const inlineBar = h.document.getElementById("codex-plus-slash-skills-bar");
+  assert.ok(inlineBar);
+  assert.equal(inlineBar.parentElement, list);
+
+  list.remove();
+  const replacement = createFakeElement("div", { id: "commands", "data-mention-list-scroll-area": "" });
+  h.body.appendChild(replacement);
+  h.triggerMutations();
+  await flushAsync();
+  assert.equal(h.document.getElementById("codex-plus-slash-skills-bar")?.parentElement, replacement);
+});
 
 test("输入框贴底时 Skills 跟随原生 / 命令滚动，按下命令时保持列表布局", async () => {
   const h = createHarness();

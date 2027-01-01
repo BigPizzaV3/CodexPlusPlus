@@ -10,7 +10,15 @@
   let codexPlusSlashBarHref = "";
   // 命中缓存时，Codex 可能稍后才把原生 / 菜单关联到编辑器。
   const codexPlusSlashMenuObserver = typeof MutationObserver === "undefined" ? null : new MutationObserver(() => {
-    if (codexPlusSlashBarEditor) void codexPlusSyncSlashSkillsBar(codexPlusSlashBarEditor);
+    const editor = codexPlusSlashBarEditor;
+    if (!editor) return;
+    const listId = editor.getAttribute("aria-controls");
+    const list = listId ? document.getElementById(listId) : null;
+    const inline = list?.getAttribute("data-mention-list-scroll-area") != null;
+    const host = inline ? list : document.body;
+    const bar = document.getElementById(codexPlusComposerSlashPanelId);
+    if (host && bar?.parentElement === host && bar.isConnected) return;
+    void codexPlusSyncSlashSkillsBar(editor);
   });
 
   const _composerHelperL = (zh, en) => (typeof codexPlusL === "function" ? codexPlusL(zh, en) : zh);
@@ -221,7 +229,13 @@
     }
     if (codexPlusSlashBarEditor !== editor) {
       codexPlusSlashMenuObserver?.disconnect();
-      codexPlusSlashMenuObserver?.observe(editor, { attributeFilter: ["aria-controls"] });
+      const root = document.body || document.documentElement;
+      if (root) codexPlusSlashMenuObserver?.observe(root, {
+        attributes: true,
+        attributeFilter: ["aria-controls", "data-mention-list-scroll-area"],
+        childList: true,
+        subtree: true,
+      });
     }
     codexPlusSlashBarEditor = editor;
     codexPlusSlashBarHref = startHref;

@@ -323,7 +323,7 @@
     {
       "name": "96-composer-helpers.js",
       "description": "提示词增强快捷键（Mod+Shift+E，#3381）与斜杠命令触发 Skills（#3232）",
-      "lines": 468
+      "lines": 482
     },
     {
       "name": "96-dsh-client.js",
