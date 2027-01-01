@@ -441,13 +441,14 @@ pub fn run() {
                 let _ = remote_app.emit_to(MAIN_WINDOW_LABEL, "codex-plus-remote-control-changed", ());
             });
             remote_control_commands::start_from_saved_state_in_background();
-            commands::resume_existing_codex_background(
-                app.handle().clone(),
-                start_codex_at_login || start_codex_on_open,
-            );
+            let start_codex = start_codex_at_login || start_codex_on_open;
+            commands::resume_existing_codex_background(app.handle().clone(), start_codex);
             // 网关模式：有 Agent 走网关时常驻 helper 必须在线。后台线程里跑，
-            // WSL 网卡查询与监听绑定不拖慢窗口出现。
-            gateway_commands::start_from_saved_state_in_background();
+            // WSL 网卡查询与监听绑定不拖慢窗口出现。自动启动路径已在同一后台任务中
+            // 先完成网关恢复和 live 配置同步，避免它晚于 Codex app-server 写配置。
+            if !start_codex {
+                gateway_commands::start_from_saved_state_in_background();
+            }
             gateway_commands::start_model_watch();
             session_retention::start_scheduler();
             // 自动接管官方 App（默认关闭）：设置里开着才起守护线程。

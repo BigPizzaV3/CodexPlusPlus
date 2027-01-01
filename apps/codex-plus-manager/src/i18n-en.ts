@@ -3844,6 +3844,8 @@ export const EN_PLAIN: Record<string, string> = {
   "未命名": "Unnamed",
   "默认": "Default",
   "官方 GPT 上下文": "Official GPT context",
+  "官方 ChatGPT 订阅使用提示": "Official ChatGPT subscription guidance",
+  "请仅使用你有权使用的 ChatGPT 账号并遵守 OpenAI 使用条款。不要共享 refresh_token，也不要通过多账号自动切换、逐请求轮换或重置额度规避官方限制；额度和接口可能随时变化，出现限制时请停止相关操作。": "Use only ChatGPT accounts you are authorized to use and follow OpenAI's Terms of Use. Do not share refresh_token values or use account switching, per-request rotation, or quota resets to bypass official limits. Quotas and APIs may change at any time. Stop the related operation if the account is restricted.",
   "原生模型 ID": "Native model IDs",
   "按模型固定供应商或账号，保留带前缀的入口。固定目标不可用时请求会报错。": "Pin a provider or account for each model and keep the prefixed options. Requests fail if the pinned target is unavailable.",
   "保存原生模型设置": "Save native model settings",

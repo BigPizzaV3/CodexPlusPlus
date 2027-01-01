@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use tauri::Emitter;
 
 use crate::install::{self, InstallActionResult};
+use crate::gateway_commands;
 use crate::session_retention::{self, SessionRetentionStatusPayload};
 
 // 扫描快照仅驻留后端内存，不接受前端指定磁盘路径，不开放给扩展路由。
@@ -5549,9 +5550,6 @@ pub fn resume_existing_codex_background(app: tauri::AppHandle, start_if_missing:
         if crate::app_is_exiting() {
             return;
         }
-        // 必须先于 resume：resume 会走 launch_and_inject，如果它先 bind 了 helper，
-        // Codex 退出时就把端口带走了；这里先托管常驻实例，会话会复用同一监听。
-        sync_resident_helper();
         let settings = SettingsStore::default().load().unwrap_or_default();
         let latest = StatusStore::default().load_latest().unwrap_or(None);
         let options = codex_plus_launcher::LaunchOptions {
@@ -5573,20 +5571,51 @@ pub fn resume_existing_codex_background(app: tauri::AppHandle, start_if_missing:
             status_store: StatusStore::default(),
             ..Default::default()
         };
-        match codex_plus_launcher::resume_if_running(options.clone()) {
+        // 自动启动时，网关恢复、供应商配置同步和 launcher 必须保持顺序，
+        // 先完成所有可能改写 live 配置的工作，再让 app-server 第一次读取它。
+        let resume = if start_if_missing {
+            with_relay_switch_lock(|| {
+                gateway_commands::start_from_saved_state_without_lock();
+                // 必须先于 resume：resume 会走 launch_and_inject，如果它先 bind 了 helper，
+                // Codex 退出时就把端口带走了；这里先托管常驻实例，会话会复用同一监听。
+                sync_resident_helper();
+                if settings.relay_profiles_enabled {
+                    if let Err(error) = sync_active_relay_to_home(
+                        &settings,
+                        &codex_plus_core::relay_config::default_codex_home_dir(),
+                    ) {
+                        let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                            "manager.autostart_config_sync_failed",
+                            json!({ "message": format!("{error:#}") }),
+                        );
+                        return Err(error);
+                    }
+                }
+                let resumed = codex_plus_launcher::resume_if_running(options.clone())?;
+                if !resumed {
+                    if let Err(error) = codex_plus_launcher::start(options.clone()) {
+                        let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                            "manager.autostart_codex_failed",
+                            json!({ "message": error.to_string() }),
+                        );
+                        return Err(error);
+                    }
+                }
+                Ok(resumed)
+            })
+        } else {
+            // 非自动启动只恢复已有会话，网关启动由 setup 中的后台任务负责。
+            sync_resident_helper();
+            codex_plus_launcher::resume_if_running(options.clone())
+        };
+
+        match resume {
             Ok(true) => {}
             Ok(false) if start_if_missing => {
-                if let Err(error) = codex_plus_launcher::start(options) {
-                    let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
-                        "manager.autostart_codex_failed",
-                        json!({ "message": error.to_string() }),
-                    );
-                } else {
-                    let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
-                        "manager.autostart_codex_started",
-                        json!({}),
-                    );
-                }
+                let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                    "manager.autostart_codex_started",
+                    json!({}),
+                );
             }
             Ok(false) => {}
             Err(error) => {
@@ -14228,6 +14257,19 @@ fn relay_switch_payload(
 fn relay_switch_mutex() -> &'static Mutex<()> {
     static RELAY_SWITCH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     RELAY_SWITCH_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// 串行化会改写 Codex live 配置的后台启动流程与用户发起的切换 / 重启。
+///
+/// 管理器启动时网关恢复和 Codex 自动启动可能同时进行。两条路径都可能写
+/// `config.toml`，若没有同一把锁，app-server 可能在配置落盘前已经读取旧配置。
+pub(crate) fn with_relay_switch_lock<T>(action: impl FnOnce() -> T) -> T {
+    let guard = relay_switch_mutex()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let result = action();
+    drop(guard);
+    result
 }
 
 fn empty_context_entries() -> codex_plus_core::relay_config::CodexContextEntries {

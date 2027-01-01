@@ -5263,19 +5263,23 @@ pub fn set_gateway_key_temporarily_disabled(
 pub fn start_from_saved_state_in_background() {
     let spawned = std::thread::Builder::new()
         .name("codex-plus-gateway-startup".to_string())
-        .spawn(start_from_saved_state);
+        .spawn(|| crate::commands::with_relay_switch_lock(start_from_saved_state_inner));
     if let Err(error) = spawned {
         let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
             "gateway.startup_thread_failed",
             serde_json::json!({ "message": error.to_string() }),
         );
         // 起不了线程时退回同步执行：宁可启动慢，也不能让走网关的 Agent 没有 helper。
-        start_from_saved_state();
+        crate::commands::with_relay_switch_lock(start_from_saved_state_inner);
     }
 }
 
-/// 管理器启动时：有 Agent 开着网关就拉起常驻 helper，并在端口变化或退出 / 更新前恢复过直连的情况下重写配置。
-pub fn start_from_saved_state() {
+/// 在调用方已经持有 live 配置锁时执行启动恢复。
+pub(crate) fn start_from_saved_state_without_lock() {
+    start_from_saved_state_inner();
+}
+
+fn start_from_saved_state_inner() {
     // Codex 在 WSL 里运行时（仅 Windows）定期核对网关的 WSL 网卡地址：WSL 往往比 Codex++ 晚启动（#2773）。
     codex_plus_core::wsl_network::start_codex_gateway_wsl_watch();
     // 「工作位置：WSL」配置同步（#3235，仅 Windows、默认关闭）：开着时把 Windows 侧配置的变化带到 WSL 侧。

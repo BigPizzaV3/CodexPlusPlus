@@ -257,6 +257,7 @@ export function CodexProviderList({
   const resetPriority = payload?.gateway.bindings?.codex?.subscriptionResetPriority === true;
   const showResetPriority = mode === "aggregate" && Boolean(payload) && (resetPriority
     || entries.filter((entry) => entry.account === "chatgpt" && poolProviderOn(entry, exclude)).length > 1);
+  const showOfficialSubscriptionGuidance = activeOfficialDirect || entries.some((entry) => entry.account === "chatgpt");
   const [quotaTick, setQuotaTick] = useState(0);
   useEffect(() => {
     if (!showResetPriority || !resetPriority) return;
@@ -632,6 +633,13 @@ export function CodexProviderList({
             </button>
           ) : null}
         </CxBanner>
+      ) : null}
+      {showOfficialSubscriptionGuidance ? (
+        <CxBanner
+          detail={t("请仅使用你有权使用的 ChatGPT 账号并遵守 OpenAI 使用条款。不要共享 refresh_token，也不要通过多账号自动切换、逐请求轮换或重置额度规避官方限制；额度和接口可能随时变化，出现限制时请停止相关操作。")}
+          title={t("官方 ChatGPT 订阅使用提示")}
+          tone="warn"
+        />
       ) : null}
       {mode === "aggregate" && entries.some((entry) => entry.account === "chatgpt") ? (
         <CxCard>
