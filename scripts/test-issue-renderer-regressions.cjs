@@ -38,6 +38,72 @@ async function diagnostics() {
   console.log('diagnostic bridge/fallback: 6 cases passed');
 }
 
+async function slashSkills(page) {
+  await page.setViewportSize({ width: 520, height: 360 });
+  await page.setContent(`<!doctype html><style>
+    body { background:#242428; color:white; font:14px/36px system-ui }
+    #commands, #editor { position:fixed; left:20px; width:480px; background:#323236; border-radius:10px }
+    #commands { bottom:68px; display:flex; flex-direction:column; max-height:260px; overflow-y:auto }
+    #items { padding-inline:12px }
+    #editor { bottom:12px; height:48px }
+  </style><div id="editor" contenteditable="true"></div>`);
+  await page.evaluate(() => {
+    window.postJson = async () => ({ status: 'ok', skills: [{ id: 'pdf' }, { id: 'review' }] });
+  });
+  await page.addScriptTag({ content: shard('96-composer-helpers.js') });
+  await page.locator('#editor').press('/');
+  const bar = page.locator('#codex-plus-slash-skills-bar');
+  await bar.waitFor();
+  // 命中 Skills 缓存时，原生浮层可能要等下一次渲染才挂载。
+  await page.evaluate(() => {
+    document.body.insertAdjacentHTML('beforeend', `<div data-composer-overlay-floating-ui="true">
+      <div id="commands" role="listbox" data-mention-list-scroll-area>
+        <div id="items"></div>
+      </div></div>`);
+    const editor = document.querySelector('#editor');
+    const items = document.querySelector('#items');
+    for (const name of ['Archive', 'Branch', 'Compact', 'Feedback', 'Model', 'Permissions', 'Review', 'Status']) {
+      const command = document.createElement('div');
+      command.setAttribute('role', 'option');
+      command.textContent = name;
+      command.addEventListener('click', () => {
+        editor.textContent = name;
+        editor.dispatchEvent(new InputEvent('input', { bubbles: true }));
+      });
+      items.appendChild(command);
+    }
+    editor.setAttribute('aria-controls', 'commands');
+  });
+  const list = page.locator('#commands');
+  await list.evaluate(node => { node.scrollTop = node.scrollHeight; });
+  assert.ok(await list.evaluate(node => node.scrollTop > 0));
+  const items = await page.locator('#items').boundingBox();
+  const skills = await bar.boundingBox();
+  const menu = await list.boundingBox();
+  if (output) await page.screenshot({ path: path.join(output, 'slash-skills.png') });
+  assert.ok(items.y + items.height <= skills.y, 'Skills must follow the last command');
+  assert.ok(skills.y >= menu.y && skills.y + skills.height <= menu.y + menu.height);
+  assert.ok(menu.y >= 0 && menu.y + menu.height <= page.viewportSize().height);
+  console.log('slash skills after scroll:', { items, skills, menu });
+  const editor = page.locator('#editor');
+  // 按住鼠标跨过编辑器的延迟失焦检查。
+  await list.getByRole('option', { name: 'Status' }).click({ delay: 200 });
+  assert.equal(await editor.textContent(), 'Status', 'last command receives click after scrolling');
+  assert.equal(await bar.count(), 0);
+  await page.locator('#items').evaluate(node => {
+    node.replaceChildren(...Array.from(node.children).slice(0, 3));
+    node.children[1].tabIndex = -1;
+  });
+  await editor.fill('/');
+  await bar.waitFor();
+  await list.getByRole('option', { name: 'Branch' }).click();
+  assert.equal(await editor.textContent(), 'Branch', 'focusable command receives click in a short menu');
+  assert.equal(await bar.count(), 0);
+  await editor.fill('/');
+  await bar.getByText('$pdf').click();
+  assert.match(await editor.textContent(), /^\$pdf\s$/);
+}
+
 async function browserChecks() {
   const { chromium } = require('playwright');
   const browser = await chromium.launch({ headless: true, executablePath: process.env.CODEX_TEST_BROWSER_PATH });
@@ -68,6 +134,7 @@ async function browserChecks() {
       count++;
     }
     console.log(`real computed-style layer matrix with PNG decode: ${count} cases passed`);
+    await slashSkills(page);
     if (output) fs.writeFileSync(path.join(output, 'results.json'), JSON.stringify({ browser: browser.version(),
       themeCascadeCases: count, fixturePngDecoded: true, diagnosticsCases: 6,
       scope: 'Synthetic DOM with repository base CSS and important native utility fixture; not real Windows MSIX acceptance.' }, null, 2));
