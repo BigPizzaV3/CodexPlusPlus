@@ -141,15 +141,16 @@ async fn execute_web_search_at(
     let result_limit = settings.result_limit.clamp(1, 20) as usize;
     let timeout = Duration::from_secs(settings.timeout_seconds.clamp(1, 60));
     let connect_timeout = Duration::from_secs(5).min(timeout);
-    let client = reqwest::Client::builder()
+    let client = crate::http_client::finish_proxied_client(reqwest::Client::builder()
         .user_agent(format!(
             "CodexPlusPlus-WebSearch/{}",
             env!("CARGO_PKG_VERSION")
         ))
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(connect_timeout)
-        .timeout(timeout)
-        .build()
+        .timeout(timeout),
+        Some(endpoint),
+    )
         .context("创建 Web 搜索 HTTP client 失败")?;
 
     let request = match settings.provider {

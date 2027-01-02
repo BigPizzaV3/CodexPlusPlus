@@ -400,7 +400,7 @@
     "仓库名": "Repository name",
     "仓库名只能包含字母、数字、- _ .": "Use only letters, numbers, hyphens, underscores and periods in repository names.",
     "代理可在回合之外主动给用户发消息。": "Allow agents to message the user asynchronously outside an active turn.",
-    "代理地址要写成 http://主机:端口（也支持 https:// 与 socks5://）": "Write the proxy as http://host:port (https:// and socks5:// work too)",
+    "代理地址要写成 http://主机:端口（也支持 https://、SOCKS4/4A 与 SOCKS5/5H）": "Write the proxy address as http://host:port; https://, SOCKS4/4A and SOCKS5/5H are also supported",
     "代理收到消息时唤醒休眠中的会话。": "Wake sleeping sessions when an agent receives a message.",
     "代理留言板": "Agent Message Board",
     "代理留言板（MCP）": "Agent Message Board (MCP)",

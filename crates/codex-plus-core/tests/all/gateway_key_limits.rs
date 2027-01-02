@@ -93,7 +93,7 @@ fn provider(id: &str, base_url: &str, keys: &[&str], limits: KeyLimits) -> Gatew
         context_window: None,
         max_output_tokens: None,
         model_max_output_tokens: Default::default(),
-        proxy: String::new(),
+        proxy: String::new(), proxy_profile_id: String::new(),
         key_rpm: limits.rpm,
         key_concurrency: limits.concurrency,
         upstream_new: Vec::new(),

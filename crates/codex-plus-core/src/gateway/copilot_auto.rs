@@ -81,7 +81,7 @@ async fn send(builder: reqwest::RequestBuilder, token: &str, meta: bool) -> anyh
 
 pub(super) async fn discover(
     token: &accounts::CopilotToken,
-    proxy: Option<&str>,
+    proxy: crate::http_client::RelayProxy<'_>,
 ) -> anyhow::Result<Option<&'static str>> {
     if !eligible_base(&token.api_base) {
         return Ok(None);

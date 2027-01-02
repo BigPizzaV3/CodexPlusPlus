@@ -14804,7 +14804,10 @@ async fn test_vlm_impl(request: TestVlmRequest) -> CommandResult<TestVlmResult> 
         std::time::Duration::from_secs(5),
         std::time::Duration::from_secs(30),
         user_agent,
-        config.proxy.as_deref(),
+        codex_plus_core::http_client::RelayProxy::Address {
+            url: config.proxy.as_deref(),
+            no_proxy: config.proxy_no_proxy.as_deref(),
+        },
     ) {
         Ok(c) => c,
         Err(e) => {

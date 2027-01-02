@@ -117,6 +117,24 @@ export type GatewaySettings = {
     rules?: unknown[];
     intent?: unknown;
   };
+  proxyProfiles?: GatewayProxyProfile[];
+  showProxyMiddleware?: boolean;
+  outboundProxy?: GatewayOutboundProxySettings;
+};
+
+export type GatewayProxyProfile = {
+  id: string;
+  name: string;
+  url: string;
+  noProxy: string;
+};
+
+export type GatewayOutboundProxyPolicy = { profileId?: string };
+
+export type GatewayOutboundProxySettings = {
+  dreamSkinCommunity?: GatewayOutboundProxyPolicy;
+  pluginGit?: GatewayOutboundProxyPolicy;
+  pluginGitToken?: "privateOnly" | "always" | "never";
 };
 
 export type GatewayPoolEntry = {
@@ -152,6 +170,10 @@ export type GatewayPoolEntry = {
   autoCompact?: { models?: Record<string, number>; fallback?: number | null } | null;
   /** 网关供应商单独走的 HTTP 代理，空串表示不单独走代理。 */
   proxy?: string;
+  /** 应用代理档案之后的地址，不能用作独立代理的编辑值。 */
+  effectiveProxy?: string;
+  /** 总览代理接线：`direct`、档案 id 或未接管。 */
+  proxyProfileId?: string;
   /** 主动限速：每个 Key 每分钟最多请求数；没有或 null 表示不限。旧版后端没有。 */
   keyRpm?: number | null;
   /** 主动限速：每个 Key 同时进行的最多请求数；没有或 null 表示不限。旧版后端没有。 */
@@ -734,6 +756,9 @@ export type GatewayPayload = {
   codexWebsocketStatus?: CodexWebsocketStatus | null;
   /** 网关自己的共享供应商（不含 Key）。 */
   pool: GatewayPoolEntry[];
+  proxyProfiles?: GatewayProxyProfile[];
+  showProxyMiddleware?: boolean;
+  outboundProxy?: GatewayOutboundProxySettings;
   /** 共用的那份路由组（还没单独配置的 Agent 沿用它）；换成某个 Agent 的视角后是它自己的（见 `payloadForAgent`）。 */
   groups: GatewayGroupEntry[];
   /** 各 Agent 自己的路由组（#2972），已接入的在前；旧版后端没有。 */
@@ -2244,12 +2269,25 @@ export function isDirectProxy(proxy: string | undefined): boolean {
   return (proxy ?? "").trim().toLowerCase() === DIRECT_PROXY;
 }
 
+/** 只显示地址，无法解析的旧配置也不能把认证信息带到界面。 */
+export function proxyDisplayAddress(value: string): string {
+  try {
+    const url = new URL(value);
+    if (url.host && /^(https?|socks4a?|socks5h?):$/.test(url.protocol)) {
+      return `${url.protocol}//${url.host}`;
+    }
+  } catch {
+    // 无效地址不回显。
+  }
+  return "—";
+}
+
 /** 代理地址格式错误时返回中文错误原文；留空或直连都合法。 */
 export function proxyAddressError(proxy: string): string | null {
   const value = proxy.trim();
   if (!value || isDirectProxy(value)) return null;
-  const error = "代理地址要写成 http://主机:端口（也支持 https:// 与 socks5://）";
-  if (!/^(https?|socks5h?):\/\/\S+$/i.test(value)) return error;
+  const error = "代理地址要写成 http://主机:端口（也支持 https://、SOCKS4/4A 与 SOCKS5/5H）";
+  if (!/^(https?|socks4a?|socks5h?):\/\/\S+$/i.test(value)) return error;
   try {
     return new URL(value).hostname ? null : error;
   } catch {

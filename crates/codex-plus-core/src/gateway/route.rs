@@ -3457,9 +3457,9 @@ fn resolve_plan_with(
                 .into_iter()
                 .map(|(relay, _)| (relay, model.clone()))
                 .collect();
-            }
-            if relays.is_empty() {
-                bail!("共享供应商里没有供应商提供模型 {model}");
+                if relays.is_empty() {
+                    bail!("共享供应商里没有供应商提供模型 {model}");
+                }
             }
             (model, mapped_to_default, group, group_id, image_group, sticky_ttl, relays)
         };
@@ -3844,7 +3844,7 @@ mod tests {
             context_window: None,
             max_output_tokens: None,
             model_max_output_tokens: Default::default(),
-            proxy: String::new(),
+            proxy: String::new(), proxy_profile_id: String::new(),
             key_rpm: None,
             key_concurrency: None,
             upstream_new: Vec::new(),
@@ -4290,6 +4290,12 @@ mod tests {
         .unwrap();
         assert!(excluded.candidates.iter().all(|candidate| candidate.relay.id != "ds"));
         assert_eq!(excluded.candidates[0].relay.id, "mirror");
+
+        gateway.bindings.get_mut("claude").unwrap().pool_exclude.push("mirror".into());
+        let error = resolve_plan(&gateway, &ToolId::Claude, "group/disabled-member", None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("模型组「disabled-member」没有可用成员"), "{error}");
     }
 
     #[test]

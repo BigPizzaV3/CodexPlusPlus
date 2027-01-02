@@ -489,9 +489,7 @@ pub async fn replay_direct_to_provider(
         .provider(relay_id)
         .with_context(|| format!("供应商不存在：{relay_id}"))?;
     let mut relay = provider.relay.clone();
-    if relay.gateway_proxy.is_none() && !provider.proxy.trim().is_empty() {
-        relay.gateway_proxy = Some(provider.proxy.clone());
-    }
+    relay.gateway_proxy = gateway.effective_proxy_for_provider(provider);
     let key_id = select_first_key(&mut relay);
     let model = resolve_direct_model(&relay, capture, upstream_model)?;
 

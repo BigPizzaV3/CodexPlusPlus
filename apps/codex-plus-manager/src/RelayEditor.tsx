@@ -806,7 +806,7 @@ export function RelayProfileDetail({
           id: poolEntry.id,
           price: serializedPrice ? serializedPrice.price : (poolEntry.price ?? null),
           modelPrices: serializedPrice ? serializedPrice.modelPrices : null,
-          proxy: gatewayProxyChanged && !linkedProxy ? gatewayProxyValue : (poolEntry.proxy ?? ""),
+          ...(gatewayProxyChanged && !linkedProxy ? { proxy: gatewayProxyValue } : {}),
         });
         if (result.status !== "ok") {
           void actions.showMessage(gatewayProxyChanged && !gatewayPriceChanged ? t("保存代理") : t("保存价格"), t(result.message), "failed");

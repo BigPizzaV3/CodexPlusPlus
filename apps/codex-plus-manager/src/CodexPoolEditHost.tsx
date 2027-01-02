@@ -183,9 +183,15 @@ export function PoolProviderEditHost({
     closeAll();
   };
 
-  const saveExtras = async (nextPrice: ProviderPrice | null, modelPrices: Record<string, ProviderPrice> | null, proxy: string) => {
+  const saveExtras = async (nextPrice: ProviderPrice | null, modelPrices: Record<string, ProviderPrice> | null, proxy?: string) => {
     const title = dialog.kind === "proxy" ? t("保存代理") : t("保存价格");
-    if (await run(`extras:${entry.id}`, "save_gateway_provider_extras", { id: entry.id, price: nextPrice, modelPrices, proxy }, title)) {
+    const args = { id: entry.id, price: nextPrice, modelPrices, ...(proxy !== undefined ? { proxy } : {}) };
+    if (await run(`extras:${entry.id}`, "save_gateway_provider_extras", args, title)) {
+      closeAll();
+    }
+  };
+  const saveProxyProfile = async (profileId: string) => {
+    if (await run(`proxy-wire:${entry.id}`, "set_gateway_provider_proxy_profile", { id: entry.id, profileId }, t("保存代理接线"))) {
       closeAll();
     }
   };
@@ -298,9 +304,11 @@ export function PoolProviderEditHost({
           accessField={dialog.kind === "price" && tabScope === "gateway" ? accessField("section") : undefined}
           busy={busy !== null}
           entry={entry}
+          proxyProfiles={(payload?.proxyProfiles ?? payload?.gateway.proxyProfiles ?? []).map((profile) => ({ id: profile.id, name: profile.name }))}
           key={`${entry.id}:${dialog.kind}`}
           noEnterAnimation={tabSwitched}
           onCancel={closeAll}
+          onSaveProxyProfile={(profileId) => void saveProxyProfile(profileId)}
           onSave={(nextPrice, modelPrices, proxy) => void saveExtras(nextPrice, modelPrices, proxy)}
           renderTabs={renderTabs}
           section={dialog.kind}

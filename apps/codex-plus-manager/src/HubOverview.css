@@ -43,6 +43,99 @@
   padding: 20px 22px;
 }
 
+/* 代理中间件：显示时多一列，不显示时保持原来的三列拓扑。 */
+.hub-topology.hub-topology-proxy {
+  grid-template-columns: minmax(200px, 270px) minmax(220px, 1fr) minmax(210px, 260px) minmax(200px, 290px);
+}
+
+.hub-proxy-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 18px 0;
+  color: hsl(var(--muted-foreground));
+  font-size: var(--fs-small);
+}
+
+.hub-proxy-toolbar > span:first-child {
+  margin-right: auto;
+  color: hsl(var(--foreground));
+  font-weight: 600;
+}
+
+.hub-proxy-col {
+  min-width: 190px;
+  padding: 0 4px;
+  border-left: 1px solid hsl(var(--border) / 0.65);
+}
+
+.hub-topology-with-proxy .hub-topology {
+  grid-template-columns: minmax(170px, 0.8fr) minmax(210px, 1fr) minmax(190px, 0.9fr) minmax(190px, 1fr);
+}
+
+.hub-topology-with-proxy .hub-core {
+  max-width: 280px;
+}
+
+.hub-proxy-node {
+  cursor: default;
+  background: hsl(var(--surface-raised) / 0.72);
+}
+
+.hub-proxy-wire {
+  display: grid;
+  gap: 4px;
+  padding: 6px 8px;
+  border: 1px dashed hsl(var(--border));
+  border-radius: var(--radius-md);
+  color: hsl(var(--muted-foreground));
+  font-size: var(--fs-micro);
+}
+
+.hub-proxy-wire .app-select-trigger {
+  min-width: 0;
+  width: 100%;
+}
+
+.hub-proxy-dialog {
+  width: min(760px, calc(100vw - 32px));
+  max-height: min(760px, calc(100vh - 48px));
+}
+
+.hub-proxy-profile-row {
+  padding: 10px 0;
+  border-bottom: 1px solid hsl(var(--border));
+}
+
+.hub-proxy-profile-grid {
+  display: grid;
+  grid-template-columns: 0.75fr 1.2fr 1fr auto;
+  gap: 8px;
+  align-items: end;
+}
+
+.hub-proxy-remove {
+  color: hsl(var(--status-error));
+}
+
+@media (max-width: 1100px) {
+  .hub-topology.hub-topology-proxy {
+    grid-template-columns: minmax(180px, 220px) minmax(190px, 1fr) minmax(180px, 220px);
+  }
+
+  .hub-topology.hub-topology-proxy .hub-core {
+    grid-column: 1 / -1;
+    order: -1;
+    max-width: 520px;
+  }
+
+  .hub-topology.hub-topology-proxy .hub-col:first-child,
+  .hub-topology.hub-topology-proxy .hub-proxy-col,
+  .hub-topology.hub-topology-proxy .hub-col:last-child {
+    order: 1;
+  }
+}
+
 .hub-topology > :not(svg) {
   position: relative;
   z-index: 1;

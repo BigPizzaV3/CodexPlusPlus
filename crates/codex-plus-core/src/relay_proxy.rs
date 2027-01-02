@@ -104,6 +104,33 @@ pub fn proxy_for_relay(relay: &crate::settings::RelayProfile) -> Option<String> 
     }
 }
 
+/// 供应商所属代理档案的运行时排除项；没有档案或未配置时沿用旧规则。
+pub fn proxy_no_proxy_for_relay(
+    relay: &crate::settings::RelayProfile,
+    system: bool,
+) -> String {
+    proxy_exclusions(relay.gateway_proxy_no_proxy.as_deref().unwrap_or_default(), system)
+}
+
+pub(crate) fn proxy_exclusions(configured: &str, system: bool) -> String {
+    let inherited = if cfg!(windows) && system {
+        crate::proxy::codex_launch_no_proxy()
+    } else {
+        crate::proxy::codex_launch_no_proxy_from(
+            &std::env::var("NO_PROXY")
+                .or_else(|_| std::env::var("no_proxy"))
+                .unwrap_or_default(),
+            None,
+        )
+    };
+    let merged = if configured.trim().is_empty() {
+        inherited
+    } else {
+        format!("{configured},{inherited}")
+    };
+    format!("{merged},127.0.0.0/8")
+}
+
 fn non_empty_proxy(value: Option<String>) -> Option<String> {
     value.map(|value| value.trim().to_string()).filter(|value| !value.is_empty())
 }

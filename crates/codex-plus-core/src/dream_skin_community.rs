@@ -418,15 +418,26 @@ fn append_warning(warning: &mut String, message: String) {
 }
 
 fn community_http_client(timeout: Duration) -> anyhow::Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+    build_community_client(reqwest::Client::builder(), timeout)
+}
+
+fn build_community_client(
+    builder: reqwest::ClientBuilder,
+    timeout: Duration,
+) -> anyhow::Result<reqwest::Client> {
+    let gateway = crate::gateway::store::GatewayStore::default().load().ok();
+    let override_proxy = gateway.as_ref().and_then(|settings| {
+        settings.effective_outbound_proxy(&settings.outbound_proxy.dream_skin_community)
+    });
+    let builder = builder
         .user_agent(format!(
             "CodexPlusPlus/{} DreamSkin",
             env!("CARGO_PKG_VERSION")
         ))
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(8))
-        .timeout(timeout)
-        .build()?)
+        .timeout(timeout);
+    crate::http_client::finish_client_with_proxy_override(builder, None, override_proxy)
 }
 
 async fn download_limited(
@@ -478,6 +489,39 @@ async fn download_limited(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn community_profile_exclusions_apply_to_catalog_and_theme_downloads() {
+        use crate::gateway::store::{GatewayPathTestScope, GatewayProxyProfile, GatewaySettings, GatewayStore};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let temp = tempfile::tempdir().unwrap();
+        let _scope = GatewayPathTestScope::new(temp.path());
+        let upstream = MockServer::start().await;
+        let proxy = MockServer::start().await;
+        for (server, body) in [(&upstream, "direct"), (&proxy, "proxied")] {
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/json"))
+                .mount(server).await;
+        }
+        let mut gateway = GatewaySettings::default();
+        gateway.proxy_profiles.push(GatewayProxyProfile {
+            id: "community".into(), name: "Community".into(), url: proxy.uri(),
+            no_proxy: ".internal.test".into(),
+        });
+        gateway.outbound_proxy.dream_skin_community.profile_id = "community".into();
+        GatewayStore::default().save(&gateway).unwrap();
+        let client = build_community_client(
+            reqwest::Client::builder()
+                .resolve("catalog.internal.test", *upstream.address())
+                .resolve("themes.external.test", *upstream.address()),
+            Duration::from_secs(5),
+        ).unwrap();
+        for (host, expected) in [("catalog.internal.test", "direct"), ("themes.external.test", "proxied")] {
+            let body = download_limited(&client, &format!("http://{host}/"), 100, "application/json").await.unwrap();
+            assert_eq!(body, expected.as_bytes());
+        }
+        assert_eq!(proxy.received_requests().await.unwrap().len(), 1);
+    }
 
     fn valid_theme(id: &str) -> DreamSkinCommunityTheme {
         DreamSkinCommunityTheme {

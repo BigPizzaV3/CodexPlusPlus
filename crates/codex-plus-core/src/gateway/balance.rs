@@ -131,7 +131,7 @@ pub fn balance_revision(provider: &GatewayProvider) -> String {
         &provider.linked_codex_relay,
         relay.base_url.trim(),
         relay.upstream_base_url.trim(),
-        &relay.gateway_proxy,
+        (&relay.gateway_proxy, &relay.gateway_proxy_no_proxy),
         &relay.active_api_key_id,
         relay.api_key.trim(),
         crate::relay_config::relay_profile_api_key(relay),
@@ -290,6 +290,9 @@ mod tests {
         assert_ne!(moved, configured);
         provider.newapi_access.as_mut().unwrap().user_id = "two".into();
         assert_ne!(configured, balance_revision(&provider));
+        let previous = balance_revision(&provider);
+        provider.relay.gateway_proxy_no_proxy = Some(".example.test".into());
+        assert_ne!(previous, balance_revision(&provider));
     }
 
     #[test]
@@ -431,7 +434,7 @@ mod tests {
             context_window: None,
             max_output_tokens: None,
             model_max_output_tokens: Default::default(),
-            proxy: String::new(),
+            proxy: String::new(), proxy_profile_id: String::new(),
             key_rpm: None,
             key_concurrency: None,
             upstream_new: Vec::new(),

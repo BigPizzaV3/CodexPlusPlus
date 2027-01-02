@@ -1370,7 +1370,7 @@
     "仓库名": "Repository name",
     "仓库名只能包含字母、数字、- _ .": "Use only letters, numbers, hyphens, underscores and periods in repository names.",
     "代理可在回合之外主动给用户发消息。": "Allow agents to message the user asynchronously outside an active turn.",
-    "代理地址要写成 http://主机:端口（也支持 https:// 与 socks5://）": "Write the proxy as http://host:port (https:// and socks5:// work too)",
+    "代理地址要写成 http://主机:端口（也支持 https://、SOCKS4/4A 与 SOCKS5/5H）": "Write the proxy address as http://host:port; https://, SOCKS4/4A and SOCKS5/5H are also supported",
     "代理收到消息时唤醒休眠中的会话。": "Wake sleeping sessions when an agent receives a message.",
     "代理留言板": "Agent Message Board",
     "代理留言板（MCP）": "Agent Message Board (MCP)",
@@ -4992,7 +4992,7 @@
     "仓库名只能包含字母、数字、- _ .": "倉庫名只能包含字母、數字、- _ .",
     "仓库名只能包含字母、数字、-、_ 和 .": "倉庫名只能包含字母、數字、-、_ 和 .",
     "代理可在回合之外主动给用户发消息。": "代理可在回合之外主動給使用者發訊息。",
-    "代理地址要写成 http://主机:端口（也支持 https:// 与 socks5://）": "代理地址要寫成 http://主機:埠（也支援 https:// 與 socks5://）",
+    "代理地址要写成 http://主机:端口（也支持 https://、SOCKS4/4A 与 SOCKS5/5H）": "代理位址要寫成 http://主機:連接埠（也支援 https://、SOCKS4/4A 與 SOCKS5/5H）",
     "代理收到消息时唤醒休眠中的会话。": "代理收到訊息時喚醒休眠中的會話。",
     "代理留言板": "代理留言板",
     "代理留言板（MCP）": "代理留言板（MCP）",
@@ -25156,6 +25156,7 @@ ${key} = ${value}`]);
     providerInput: () => providerInput,
     providerRelayOptions: () => providerRelayOptions,
     proxyAddressError: () => proxyAddressError,
+    proxyDisplayAddress: () => proxyDisplayAddress,
     qualifiedProvider: () => qualifiedProvider,
     queueWaitMs: () => queueWaitMs,
     quotaEntries: () => quotaEntries,
@@ -26734,11 +26735,21 @@ ${count + 1}`;
   function isDirectProxy(proxy) {
     return (proxy ?? "").trim().toLowerCase() === DIRECT_PROXY;
   }
+  function proxyDisplayAddress(value) {
+    try {
+      const url = new URL(value);
+      if (url.host && /^(https?|socks4a?|socks5h?):$/.test(url.protocol)) {
+        return `${url.protocol}//${url.host}`;
+      }
+    } catch {
+    }
+    return "—";
+  }
   function proxyAddressError(proxy) {
     const value = proxy.trim();
     if (!value || isDirectProxy(value)) return null;
-    const error = "代理地址要写成 http://主机:端口（也支持 https:// 与 socks5://）";
-    if (!/^(https?|socks5h?):\/\/\S+$/i.test(value)) return error;
+    const error = "代理地址要写成 http://主机:端口（也支持 https://、SOCKS4/4A 与 SOCKS5/5H）";
+    if (!/^(https?|socks4a?|socks5h?):\/\/\S+$/i.test(value)) return error;
     try {
       return new URL(value).hostname ? null : error;
     } catch {
@@ -27401,7 +27412,7 @@ ${entry.newapiAccess.userId}` : "";
 @${entry.balanceRevision}` : "";
     return `gateway:${entry.id}|${fingerprint(`${url}
 ${entry.keyCount}
-${entry.proxy ?? ""}${access}${active}${revision}`)}`;
+${entry.effectiveProxy ?? entry.proxy ?? ""}${access}${active}${revision}`)}`;
   }
   function readNegatives(storage) {
     try {
@@ -27479,7 +27490,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
         entry.linkedCodexRelay,
         entry.account,
         entry.official,
-        entry.proxy,
+        entry.effectiveProxy ?? entry.proxy,
         entry.activeKeyId,
         entry.keyCount,
         entry.keys,

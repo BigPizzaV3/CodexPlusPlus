@@ -76,6 +76,9 @@ export const defaultSettings: BackendSettings = {
   codexExtraArgs: [],
   codexLaunchProxy: "",
   codexBrowserProxyEnabled: false,
+  networkProxyMode: "system",
+  networkProxyUrl: "",
+  networkProxyNoProxy: "",
   dictation: defaultDictationSettings(),
   webSearch: defaultWebSearchSettings(),
   providerSyncEnabled: false,
@@ -866,6 +869,13 @@ export function normalizeSettings(settings: BackendSettings): BackendSettings {
     sessionRetentionPolicies: settings.sessionRetentionPolicies ?? [],
     hiddenSidebarAgents: normalizeHiddenSidebarAgents(settings.hiddenSidebarAgents),
     usageHistoryEnabled: settings.usageHistoryEnabled === true,
+    networkProxyMode: settings.networkProxyMode === "custom"
+      ? "custom"
+      : settings.networkProxyMode === "direct"
+        ? "direct"
+        : "system",
+    networkProxyUrl: (settings.networkProxyUrl || "").trim(),
+    networkProxyNoProxy: normalizeNetworkProxyNoProxy(settings.networkProxyNoProxy || ""),
     ...normalizeWhaleBalanceSettings(settings),
     ccsDbPath: (settings.ccsDbPath || "").trim(),
     weixinConnectReasoningEffort: (settings.weixinConnectReasoningEffort || "").trim(),
@@ -905,6 +915,16 @@ export function normalizeSettings(settings: BackendSettings): BackendSettings {
     relayProfiles: profiles,
     activeRelayId,
   });
+}
+
+export function normalizeNetworkProxyNoProxy(value: string): string {
+  const entries: string[] = [];
+  for (const raw of value.split(",")) {
+    const entry = raw.trim();
+    if (!entry || entries.some((seen) => seen.toLowerCase() === entry.toLowerCase())) continue;
+    entries.push(entry);
+  }
+  return entries.join(",");
 }
 
 export function webSearchSettingsValidationMessage(issue: WebSearchSettingsIssue | null): string | null {

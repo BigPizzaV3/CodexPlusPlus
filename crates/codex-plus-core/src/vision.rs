@@ -255,6 +255,7 @@ pub struct VlmConfig {
     pub user_agent: String,
     /// 独立代理地址（复用供应商时继承）。
     pub proxy: Option<String>,
+    pub proxy_no_proxy: Option<String>,
     /// 供应商解析阶段发现的配置问题（有未缓存图片时才触发 MissingConfiguration，不影响纯文本请求）。
     pub resolution_error: Option<String>,
 }
@@ -575,6 +576,7 @@ pub fn resolve_vlm_config_with_sources(
                 source_relay.user_agent.clone()
             },
             proxy,
+            proxy_no_proxy: source_relay.gateway_proxy_no_proxy.clone().filter(|_| !uses_custom_base_url),
             resolution_error,
         }
     } else {
@@ -2234,7 +2236,10 @@ async fn call_vlm_batch(urls: &[String], config: &VlmConfig) -> Result<String, V
         std::time::Duration::from_secs(5),
         VLM_REQUEST_TIMEOUT,
         user_agent,
-        config.proxy.as_deref(),
+        crate::http_client::RelayProxy::Address {
+            url: config.proxy.as_deref(),
+            no_proxy: config.proxy_no_proxy.as_deref(),
+        },
     )
     .map_err(|e| VlmCallError::Other(redact_secrets(&format!("client: {e}"), &config.api_key)))?;
     let prepared = prepare_vlm_images(urls, protocol, config.image_encoding, &client).await?;
@@ -5986,6 +5991,7 @@ mod tests {
         let mut gw = crate::gateway::store::GatewaySettings::default();
         let mut provider = crate::gateway::store::GatewayProvider::new(relay, "");
         provider.proxy = "http://127.0.0.1:7890".to_string();
+        provider.relay.gateway_proxy_no_proxy = Some("internal.test".into());
         gw.providers.push(provider);
 
         // 临时停用 Key 1，VLM 复用该供应商时应自动跳过 Key 1 选用 Key 2
@@ -6014,6 +6020,7 @@ mod tests {
         assert_eq!(resolved.api_key, "sk-go-2");
         assert_eq!(resolved.base_url, "https://opencode.ai/inference/go/anthropic/v1");
         assert_eq!(resolved.proxy.as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(resolved.proxy_no_proxy.as_deref(), Some("internal.test"));
         assert!(resolved
             .custom_headers
             .iter()

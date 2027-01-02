@@ -93,7 +93,7 @@ impl Target<'_> {
 
     fn request(&self, method: reqwest::Method, path: &str) -> Result<reqwest::RequestBuilder> {
         let mut relay = self.provider.relay.clone();
-        relay.gateway_proxy = Some(self.provider.proxy.clone());
+        relay.gateway_proxy = self.provider.relay.gateway_proxy.clone();
         // 不转发客户端身份、鉴权或自定义头。307/308 也不得把文件转交给别的地址。
         let client = crate::http_client::relay_client_with_redirect(
             &relay.user_agent, &relay, reqwest::redirect::Policy::none(),

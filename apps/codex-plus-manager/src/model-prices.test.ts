@@ -45,5 +45,6 @@ test("价格弹窗按模型列出，提交 modelPrices", () => {
   assert.match(dialog, /shownModels\.map\(\(model\) => row\(model/);
   assert.match(dialog, /lookup_model_prices", \{ baseUrl, models \}/);
   const providers = readFileSync(new URL("./GatewayProviders.tsx", import.meta.url), "utf8");
-  assert.match(providers, /"save_gateway_provider_extras", \{ id: entry\.id, price: nextPrice, modelPrices, proxy \}/);
+  assert.match(providers, /"save_gateway_provider_extras", args/);
+  assert.match(providers, /id: entry\.id, price: nextPrice, modelPrices/);
 });

@@ -373,11 +373,12 @@ fn account_fingerprint(key: &str, scope: &str) -> String {
 }
 
 async fn fetch_balance_json(url: &str, key: &str) -> Result<Value, &'static str> {
-    let client = reqwest::Client::builder()
+    let client = crate::http_client::finish_proxied_client(reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
         .connect_timeout(Duration::from_secs(4))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+        .redirect(reqwest::redirect::Policy::none()),
+        Some(url),
+    )
         .map_err(|_| "余额查询暂不可用")?;
     let mut response = client
         .get(url)

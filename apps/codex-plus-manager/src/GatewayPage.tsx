@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { tryWriteClipboardText } from "@/lib/utils";
 import { DynamicRoutingPanel } from "./DynamicRoutingPanel";
+import { GatewayProxyProfilesPanel } from "./network-proxy-profiles";
 import { GatewayExtrasPanel } from "./GatewayExtrasPanel";
 import { LanSharePanel } from "./LanSharePanel";
 import { t, tf } from "./i18n";
@@ -1615,6 +1616,7 @@ function GatewayView({
           {copyButton("listen", listen)}
         </CxRow>
         <GatewayPortRow notify={notify} />
+        <GatewayProxyProfilesPanel notify={notify} />
         <CxRow detail={keyRotationHint} title={t("多 Key 轮换")}>
           <AppSelect
             className="cx-set-select"

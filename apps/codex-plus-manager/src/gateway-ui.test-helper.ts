@@ -42,6 +42,7 @@ const bundle = buildSync({
     export { ClaudePageExtensions } from './ClaudePageExtensions';
     export { EnhanceScreen } from './ExtensionsPage';
     export { HubOverview } from './HubOverview';
+    export { GatewayProxyProfiles } from './network-proxy-profiles';
     export { GatewayPage } from './GatewayPage';
     export { AppDialogHost } from './app-dialog';
     export { DshPluginsPanel } from './DshPluginsPanel';

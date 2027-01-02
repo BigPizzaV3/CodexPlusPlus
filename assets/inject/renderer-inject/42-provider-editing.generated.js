@@ -2016,6 +2016,7 @@ ${key} = ${value}`]);
     providerInput: () => providerInput,
     providerRelayOptions: () => providerRelayOptions,
     proxyAddressError: () => proxyAddressError,
+    proxyDisplayAddress: () => proxyDisplayAddress,
     qualifiedProvider: () => qualifiedProvider,
     queueWaitMs: () => queueWaitMs,
     quotaEntries: () => quotaEntries,
@@ -3594,11 +3595,21 @@ ${count + 1}`;
   function isDirectProxy(proxy) {
     return (proxy ?? "").trim().toLowerCase() === DIRECT_PROXY;
   }
+  function proxyDisplayAddress(value) {
+    try {
+      const url = new URL(value);
+      if (url.host && /^(https?|socks4a?|socks5h?):$/.test(url.protocol)) {
+        return `${url.protocol}//${url.host}`;
+      }
+    } catch {
+    }
+    return "—";
+  }
   function proxyAddressError(proxy) {
     const value = proxy.trim();
     if (!value || isDirectProxy(value)) return null;
-    const error = "代理地址要写成 http://主机:端口（也支持 https:// 与 socks5://）";
-    if (!/^(https?|socks5h?):\/\/\S+$/i.test(value)) return error;
+    const error = "代理地址要写成 http://主机:端口（也支持 https://、SOCKS4/4A 与 SOCKS5/5H）";
+    if (!/^(https?|socks4a?|socks5h?):\/\/\S+$/i.test(value)) return error;
     try {
       return new URL(value).hostname ? null : error;
     } catch {
@@ -4261,7 +4272,7 @@ ${entry.newapiAccess.userId}` : "";
 @${entry.balanceRevision}` : "";
     return `gateway:${entry.id}|${fingerprint(`${url}
 ${entry.keyCount}
-${entry.proxy ?? ""}${access}${active}${revision}`)}`;
+${entry.effectiveProxy ?? entry.proxy ?? ""}${access}${active}${revision}`)}`;
   }
   function readNegatives(storage) {
     try {
@@ -4339,7 +4350,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
         entry.linkedCodexRelay,
         entry.account,
         entry.official,
-        entry.proxy,
+        entry.effectiveProxy ?? entry.proxy,
         entry.activeKeyId,
         entry.keyCount,
         entry.keys,

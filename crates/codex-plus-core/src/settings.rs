@@ -326,6 +326,9 @@ pub struct RelayProfile {
     /// 网关与直连模式的供应商 id 各自独立，按 id 查会误用同名直连供应商的代理。
     #[serde(skip)]
     pub gateway_proxy: Option<String>,
+    /// 网关供应商代理档案携带的运行时 NO_PROXY；不写入 settings.json。
+    #[serde(skip)]
+    pub gateway_proxy_no_proxy: Option<String>,
     /// 拓展和独立直连副本可能与共享供应商同名。凭据健康和限额按来源隔离，路由仍用原供应商 id。
     #[serde(skip)]
     pub gateway_key_scope: Option<String>,
@@ -580,6 +583,7 @@ impl Default for RelayProfile {
             anthropic_impersonate_claude_code: false,
             anthropic_thinking_mode: String::new(),
             gateway_proxy: None,
+            gateway_proxy_no_proxy: None,
             gateway_key_scope: None,
             accounts: Vec::new(),
             model_protocols: BTreeMap::new(),
@@ -1463,6 +1467,106 @@ pub enum NativeAuthSelection {
     },
 }
 
+/// Codex++ 自身发起网络请求时使用的全局代理模式。
+///
+/// 默认仍是跟随系统，保证升级后不改变原有网络行为。供应商自己的代理、
+/// 「Codex 启动代理」不受这里影响。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NetworkProxyMode {
+    #[default]
+    System,
+    Direct,
+    Custom,
+}
+
+/// 公共 HTTP 客户端最终采用的全局代理。`no_proxy` 只保存用户配置原始项，
+/// 回环地址由 HTTP 客户端在构建请求时统一补齐。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffectiveNetworkProxy {
+    System,
+    Direct,
+    Explicit { url: String, no_proxy: String },
+}
+
+impl From<&BackendSettings> for EffectiveNetworkProxy {
+    fn from(settings: &BackendSettings) -> Self {
+        match settings.network_proxy_mode {
+            NetworkProxyMode::System => Self::System,
+            NetworkProxyMode::Direct => Self::Direct,
+            NetworkProxyMode::Custom => normalize_network_proxy_url(&settings.network_proxy_url)
+                .map(|url| Self::Explicit {
+                    url,
+                    no_proxy: settings.network_proxy_no_proxy.clone(),
+                })
+                .unwrap_or(Self::System),
+        }
+    }
+}
+
+pub fn normalize_network_proxy_url(value: &str) -> anyhow::Result<String> {
+    let value = value.trim();
+    anyhow::ensure!(!value.is_empty(), "自定义代理地址不能为空");
+    let endpoint = value.strip_suffix('/').unwrap_or(value);
+    let url = reqwest::Url::parse(endpoint).context("代理地址不是有效的 URL")?;
+    anyhow::ensure!(
+        matches!(
+            url.scheme(),
+            "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
+        ),
+        "代理仅支持 http、https、socks4、socks4a、socks5 或 socks5h"
+    );
+    anyhow::ensure!(url.host_str().is_some(), "代理地址缺少主机名");
+    anyhow::ensure!(
+        url.path().is_empty() || url.path() == "/",
+        "代理地址不能包含路径"
+    );
+    anyhow::ensure!(
+        url.query().is_none() && url.fragment().is_none(),
+        "代理地址不能包含查询参数或片段"
+    );
+    reqwest::Proxy::all(endpoint).context("代理地址无效")?;
+    Ok(endpoint.to_string())
+}
+
+pub fn normalize_network_proxy_no_proxy(value: &str) -> anyhow::Result<String> {
+    let mut entries: Vec<String> = Vec::new();
+    for raw in value.split(',') {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        anyhow::ensure!(
+            entry.len() <= 512
+                && !entry
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control()),
+            "代理排除项格式无效；请用逗号分隔主机名、IP 或 CIDR，每项不能含空白"
+        );
+        if !entries
+            .iter()
+            .any(|seen| seen.eq_ignore_ascii_case(entry))
+        {
+            entries.push(entry.to_string());
+        }
+    }
+    let normalized = entries.join(",");
+    anyhow::ensure!(normalized.len() <= 4096, "代理排除列表过长");
+    Ok(normalized)
+}
+
+pub fn validate_network_proxy_settings(settings: &BackendSettings) -> anyhow::Result<()> {
+    normalize_network_proxy_no_proxy(&settings.network_proxy_no_proxy)?;
+    if settings.network_proxy_mode == NetworkProxyMode::Custom {
+        normalize_network_proxy_url(&settings.network_proxy_url)?;
+    }
+    Ok(())
+}
+
+pub fn configured_network_proxy() -> EffectiveNetworkProxy {
+    EffectiveNetworkProxy::from(&SettingsStore::default().load().unwrap_or_default())
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BackendSettings {
     /// 读取快照的版本，只用于条件保存，不写入 settings.json。
@@ -1493,6 +1597,23 @@ pub struct BackendSettings {
     pub codex_launch_proxy: String,
     #[serde(rename = "codexBrowserProxyEnabled", default)]
     pub codex_browser_proxy_enabled: bool,
+    /// Codex++ 自身的外网请求使用的代理模式；默认跟随系统。
+    #[serde(rename = "networkProxyMode", default)]
+    pub network_proxy_mode: NetworkProxyMode,
+    /// 自定义代理地址，支持 HTTP(S) 与 SOCKS。
+    #[serde(
+        rename = "networkProxyUrl",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub network_proxy_url: String,
+    /// 不使用代理的主机/IP/CIDR，逗号分隔；回环地址始终直连。
+    #[serde(
+        rename = "networkProxyNoProxy",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub network_proxy_no_proxy: String,
     #[serde(rename = "providerSyncEnabled", default)]
     pub provider_sync_enabled: bool,
     /// 「启动前修复会话索引」：扫描 rollout 补 `thread_items` 投影，纯增量、不改 provider。
@@ -2140,6 +2261,9 @@ impl Default for BackendSettings {
             codex_extra_args: Vec::new(),
             codex_launch_proxy: String::new(),
             codex_browser_proxy_enabled: false,
+            network_proxy_mode: NetworkProxyMode::System,
+            network_proxy_url: String::new(),
+            network_proxy_no_proxy: String::new(),
             provider_sync_enabled: false,
             session_index_repair_enabled: default_session_index_repair_enabled(),
             session_source_rules: Vec::new(),
@@ -2415,6 +2539,7 @@ impl BackendSettings {
                 anthropic_impersonate_claude_code: false,
                 anthropic_thinking_mode: String::new(),
                 gateway_proxy: None,
+                gateway_proxy_no_proxy: None,
                 gateway_key_scope: None,
                 accounts: Vec::new(),
                 model_protocols: BTreeMap::new(),
@@ -2504,6 +2629,7 @@ impl BackendSettings {
             anthropic_impersonate_claude_code: false,
             anthropic_thinking_mode: String::new(),
             gateway_proxy: None,
+            gateway_proxy_no_proxy: None,
             gateway_key_scope: None,
             accounts: Vec::new(),
             model_protocols: BTreeMap::new(),
@@ -3881,6 +4007,7 @@ impl SettingsStore {
                 existing_profile_count
             );
         }
+        validate_network_proxy_settings(settings)?;
         Self::serialize_for_save(settings, &raw, &policies)
     }
 
@@ -3896,6 +4023,13 @@ impl SettingsStore {
         let mut settings = normalize_settings_config_sections(settings);
         settings.codex_extra_args = normalize_codex_extra_args(&settings.codex_extra_args);
         settings.codex_launch_proxy = crate::proxy::codex_launch_proxy(&settings.codex_launch_proxy)?.to_owned();
+        settings.network_proxy_url = if settings.network_proxy_mode == NetworkProxyMode::Custom {
+            normalize_network_proxy_url(&settings.network_proxy_url)?
+        } else {
+            settings.network_proxy_url.trim().to_string()
+        };
+        settings.network_proxy_no_proxy =
+            normalize_network_proxy_no_proxy(&settings.network_proxy_no_proxy)?;
         // 完整表单保存只保留已有授权，不能代替权限页上的明确开启。
         let requested = raw.get("usageHistoryEnabled") == Some(&Value::Bool(true));
         let consented = raw.get(USAGE_DETAIL_CONSENT_KEY) == Some(&Value::Bool(true));
@@ -4031,6 +4165,26 @@ impl SettingsStore {
             );
         }
         let mut settings = normalize_settings_config_sections(candidate);
+        settings.network_proxy_url = if settings.network_proxy_mode == NetworkProxyMode::Custom {
+            normalize_network_proxy_url(&settings.network_proxy_url)?
+        } else {
+            settings.network_proxy_url.trim().to_string()
+        };
+        settings.network_proxy_no_proxy =
+            normalize_network_proxy_no_proxy(&settings.network_proxy_no_proxy)?;
+        validate_network_proxy_settings(&settings)?;
+        raw.insert(
+            "networkProxyMode".to_string(),
+            serde_json::to_value(settings.network_proxy_mode)?,
+        );
+        raw.insert(
+            "networkProxyUrl".to_string(),
+            Value::String(settings.network_proxy_url.clone()),
+        );
+        raw.insert(
+            "networkProxyNoProxy".to_string(),
+            Value::String(settings.network_proxy_no_proxy.clone()),
+        );
         // 保持 sparse patch 语义（不注入未修改的默认键，也不把派生 configContents 回写进顶层），
         // 同时清理顶层 relayProfiles 中 noAuth=true 残留的明文凭据，避免与 tools.codex 分叉。
         if let Some(profiles) = raw.get_mut("relayProfiles").and_then(Value::as_array_mut) {
@@ -4585,6 +4739,22 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     merge_bool_setting(target, source, "codexAppDisableWorkView");
     merge_bool_setting(target, source, "codexAppSkipCloudSession");
     merge_bool_setting(target, source, "codexBrowserProxyEnabled");
+    if let Some(value) = source.get("networkProxyMode").and_then(Value::as_str) {
+        let mode = match value {
+            "direct" => NetworkProxyMode::Direct,
+            "custom" => NetworkProxyMode::Custom,
+            _ => NetworkProxyMode::System,
+        };
+        target.insert(
+            "networkProxyMode".to_string(),
+            serde_json::to_value(mode).unwrap_or(Value::String("system".to_string())),
+        );
+    }
+    for key in ["networkProxyUrl", "networkProxyNoProxy"] {
+        if let Some(value) = source.get(key).and_then(Value::as_str) {
+            target.insert(key.to_string(), Value::String(value.trim().to_string()));
+        }
+    }
     merge_bool_setting(target, source, "codexAppPluginMarketplaceUnlock");
     merge_bool_setting(target, source, "codexAppModelWhitelistUnlock");
     merge_bool_setting(target, source, "codexAppSessionDelete");
@@ -8236,6 +8406,73 @@ goals = true
             "[mcp_servers.context7]\ncommand = \"npx\"\n"
         );
         assert_eq!(store.load().unwrap(), updated);
+    }
+
+    #[test]
+    fn network_proxy_settings_round_trip_and_validate() {
+        let dir = temp_dir();
+        let store = SettingsStore::new(dir.join("settings.json"));
+
+        let updated = store
+            .update(json!({
+                "networkProxyMode": "custom",
+                "networkProxyUrl": " socks5h://127.0.0.1:1080/ ",
+                "networkProxyNoProxy": " localhost, .internal.example, LOCALHOST, 10.0.0.0/8 "
+            }))
+            .unwrap();
+        assert_eq!(updated.network_proxy_mode, NetworkProxyMode::Custom);
+        assert_eq!(updated.network_proxy_url, "socks5h://127.0.0.1:1080");
+        assert_eq!(
+            updated.network_proxy_no_proxy,
+            "localhost,.internal.example,10.0.0.0/8"
+        );
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(saved["networkProxyMode"], "custom");
+        assert_eq!(saved["networkProxyUrl"], "socks5h://127.0.0.1:1080");
+        assert_eq!(
+            saved["networkProxyNoProxy"],
+            "localhost,.internal.example,10.0.0.0/8"
+        );
+
+        for url in [
+            "",
+            "ftp://127.0.0.1:21",
+            "http://127.0.0.1:7890/path",
+            "http://127.0.0.1:7890?query=1",
+            "http://127.0.0.1:7890#fragment",
+        ] {
+            assert!(
+                store
+                    .update(json!({"networkProxyMode": "custom", "networkProxyUrl": url}))
+                    .is_err(),
+                "{url}"
+            );
+        }
+        for no_proxy in [
+            "localhost internal",
+            "localhost,,bad entry",
+            &"a".repeat(513),
+        ] {
+            assert!(
+                store
+                    .update(json!({"networkProxyMode": "system", "networkProxyNoProxy": no_proxy}))
+                    .is_err(),
+                "{no_proxy}"
+            );
+        }
+        assert_eq!(
+            store.load().unwrap().network_proxy_url,
+            "socks5h://127.0.0.1:1080"
+        );
+    }
+
+    #[test]
+    fn network_proxy_defaults_to_system_for_legacy_settings() {
+        let legacy: BackendSettings = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(legacy.network_proxy_mode, NetworkProxyMode::System);
+        assert!(legacy.network_proxy_url.is_empty());
+        assert!(legacy.network_proxy_no_proxy.is_empty());
     }
 
     #[test]

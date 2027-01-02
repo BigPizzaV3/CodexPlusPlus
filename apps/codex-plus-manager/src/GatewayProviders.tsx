@@ -66,6 +66,7 @@ import {
   maskAccountName,
   imageModelLabel,
   isDirectProxy,
+  proxyDisplayAddress,
   keyLabel,
   type ImportCandidate,
   type ImportSource,
@@ -924,6 +925,7 @@ function PoolRow({
   loggingIn: boolean;
 }) {
   const enabled = providerEnabled(entry);
+  const effectiveProxy = entry.effectiveProxy ?? entry.proxy;
   // 引用 Codex 直连供应商的：地址、Key、模型、窗口、思考等级、请求头都归直连供应商，这里只读，也不能单独删；
   // 价格、代理、限速、开关是共享供应商自己的，照常能改。
   const linked = Boolean(entry.linkedCodexRelay);
@@ -993,9 +995,15 @@ function PoolRow({
   // 订阅账号和 OpenCode Go、Command Code 等 API Key 套餐能查额度（#3084）；后端给标志，首次查询前就显示这一行。
   const hasQuota = quotaSupported(entry);
   const testBlocked = subscriptionBlockReason(entry);
-  const saveExtras = async (nextPrice: ProviderPrice | null, modelPrices: Record<string, ProviderPrice> | null, proxy: string) => {
+  const saveExtras = async (nextPrice: ProviderPrice | null, modelPrices: Record<string, ProviderPrice> | null, proxy?: string) => {
     const title = extrasOpen === "proxy" ? t("保存代理") : t("保存价格");
-    if (await run(`extras:${entry.id}`, "save_gateway_provider_extras", { id: entry.id, price: nextPrice, modelPrices, proxy }, title)) setExtrasOpen(null);
+    const args = { id: entry.id, price: nextPrice, modelPrices, ...(proxy !== undefined ? { proxy } : {}) };
+    if (await run(`extras:${entry.id}`, "save_gateway_provider_extras", args, title)) setExtrasOpen(null);
+  };
+  const saveProxyProfile = async (profileId: string) => {
+    if (await run(`proxy-wire:${entry.id}`, "set_gateway_provider_proxy_profile", { id: entry.id, profileId }, t("保存代理接线"))) {
+      setExtrasOpen(null);
+    }
   };
   const keyLimits = keyLimitSummary(entry);
   const headersSummary = providerHeadersSummary(entry.customHeaders);
@@ -1262,7 +1270,7 @@ function PoolRow({
           <div className="gw-detail-row">
             <span className="gw-detail-label">{t("代理")}</span>
             <div className="gw-detail-value gw-chip-row">
-              {isDirectProxy(entry.proxy) ? <span>{t("不使用代理（直连）")}</span> : entry.proxy ? <code className="gw-chip">{entry.proxy}</code> : <span className="gw-muted">{t("沿用系统代理")}</span>}
+              {isDirectProxy(effectiveProxy) ? <span>{t("不使用代理（直连）")}</span> : effectiveProxy ? <code className="gw-chip">{proxyDisplayAddress(effectiveProxy)}</code> : <span className="gw-muted">{t("沿用系统代理")}</span>}
             </div>
             <span className="gw-detail-actions">
               <EditIcon disabled={busy !== null} label={t("编辑代理")} onClick={() => setExtrasOpen("proxy")} />
@@ -1383,7 +1391,9 @@ function PoolRow({
           section={extrasOpen}
           busy={busy !== null}
           entry={entry}
+          proxyProfiles={(payload?.proxyProfiles ?? payload?.gateway.proxyProfiles ?? []).map((profile) => ({ id: profile.id, name: profile.name }))}
           onCancel={() => setExtrasOpen(null)}
+          onSaveProxyProfile={(profileId) => void saveProxyProfile(profileId)}
           onSave={(nextPrice, modelPrices, proxy) => void saveExtras(nextPrice, modelPrices, proxy)}
         />
       ) : null}

@@ -19,6 +19,7 @@ use toml_edit::{DocumentMut, Item, Table, TableLike};
 
 use crate::relay_config::{RelayFileChange, read_optional_bytes};
 use crate::settings::SettingsStore;
+use crate::gateway::store::{GatewayStore, PluginGitTokenMode};
 
 pub const MARKETPLACE_NAME: &str = "codex-plus-plugin-market";
 /// 本地账号的兼容服务用的插件目录与插件包（见 [`compat`]）。
@@ -1117,8 +1118,27 @@ async fn resolve_git_proxy_with(
     work: &Path,
     url: &str,
     has_proxy_env: bool,
+    global: crate::settings::EffectiveNetworkProxy,
     system_proxy: impl FnOnce() -> Option<String>,
 ) -> anyhow::Result<Option<String>> {
+    match global {
+        crate::settings::EffectiveNetworkProxy::Direct => return Ok(Some("".to_string())),
+        crate::settings::EffectiveNetworkProxy::Explicit { url: proxy, no_proxy } => {
+            let target = url.parse::<http::Uri>().context("插件 Git 目标地址无效")?;
+            // 用固定占位地址只匹配排除项，不把真实代理的认证信息送入匹配器。
+            let matcher = hyper_util::client::proxy::matcher::Matcher::builder()
+                .all("http://proxy.invalid")
+                .no(crate::http_client::relay_no_proxy_from_configured(&no_proxy))
+                .build();
+            // 空 http.proxy 显式直连；None 会让 Git 再读环境代理。
+            return Ok(Some(if matcher.intercept(&target).is_none() {
+                String::new()
+            } else {
+                proxy
+            }));
+        }
+        crate::settings::EffectiveNetworkProxy::System => {}
+    }
     if has_proxy_env {
         return Ok(None);
     }
@@ -1126,13 +1146,21 @@ async fn resolve_git_proxy_with(
     Ok(proxy.or_else(system_proxy))
 }
 
-async fn resolve_git_proxy(work: &Path, url: &str) -> anyhow::Result<Option<String>> {
+async fn resolve_git_proxy(
+    work: &Path,
+    url: &str,
+    gateway: Option<&crate::gateway::store::GatewaySettings>,
+) -> anyhow::Result<Option<String>> {
     let has_proxy_env = has_git_proxy_environment(url, |key| std::env::var_os(key));
+    let override_proxy = gateway.and_then(|settings| {
+        settings.effective_outbound_proxy(&settings.outbound_proxy.plugin_git)
+    });
     resolve_git_proxy_with(
         Path::new("git"),
         work,
         url,
         has_proxy_env,
+        override_proxy.unwrap_or_else(crate::settings::configured_network_proxy),
         // 按仓库地址求值，Windows PAC / 自动检测代理也能生效（#2475）
         || crate::proxy::detect_system_proxy_for_url(url),
     )
@@ -1214,14 +1242,19 @@ async fn download_package(
     ensure_directory(home, &work)?;
     // 下载任一步失败或取消时自动清理本次临时目录。
     let mut cleanup = TempWorkDir(Some(work.clone()));
-    let token = if source.private {
-        github_token().await
-    } else {
-        None
+    let gateway = GatewayStore::default().load().ok();
+    let token_mode = gateway
+        .as_ref()
+        .map(|settings| settings.outbound_proxy.plugin_git_token)
+        .unwrap_or_default();
+    let token = match token_mode {
+        PluginGitTokenMode::Never => None,
+        PluginGitTokenMode::PrivateOnly if !source.private => None,
+        _ => github_token().await,
     };
     let token = token.as_deref();
     let url = format!("https://github.com/{}.git", source.repository);
-    let proxy = resolve_git_proxy(&work, &url).await?;
+    let proxy = resolve_git_proxy(&work, &url, gateway.as_ref()).await?;
     let proxy = proxy.as_deref();
     run_git(&work, token, proxy, source.private, &["init", "--quiet"]).await?;
     run_git(
@@ -3149,6 +3182,49 @@ mod tests {
         assert!(error.to_string().contains("32 MiB"), "{error:#}");
     }
 
+    #[tokio::test]
+    async fn git_proxy_honors_global_and_profile_exclusions_before_fallback() {
+        use crate::gateway::store::{GatewayProxyProfile, GatewaySettings};
+        use crate::settings::EffectiveNetworkProxy;
+        let temp = tempfile::tempdir().unwrap();
+        let proxy = "socks5h://127.0.0.1:7890";
+        for (target, exclusions, expected) in [
+            ("github.com", "github.com", ""),
+            ("api.github.com", ".GITHUB.COM", ""),
+            ("notgithub.com", "github.com", proxy),
+            ("github.com", "other.test", proxy),
+            ("github.com", "*", ""),
+            ("10.1.2.3", "10.0.0.0/8", ""),
+            ("10.1.2.3", "10.1.2.3", ""),
+            ("[2001:db8::1]", "2001:db8::/32", ""),
+            ("127.0.0.2", "", ""),
+        ] {
+            let url = format!("https://{target}/repo.git");
+            let choice = resolve_git_proxy_with(
+                Path::new("unused"), temp.path(), &url, true,
+                EffectiveNetworkProxy::Explicit { url: proxy.into(), no_proxy: exclusions.into() },
+                || panic!("全局显式代理不应回退到系统代理"),
+            ).await.unwrap();
+            assert_eq!(choice.as_deref(), Some(expected), "{target}, {exclusions}");
+        }
+        let mut gateway = GatewaySettings::default();
+        gateway.proxy_profiles.push(GatewayProxyProfile {
+            id: "git".into(), name: "Git".into(), url: proxy.into(), no_proxy: "github.com".into(),
+        });
+        gateway.outbound_proxy.plugin_git.profile_id = "git".into();
+        let url = "https://github.com/example/repo.git";
+        let choice = resolve_git_proxy(temp.path(), url, Some(&gateway)).await.unwrap();
+        assert_eq!(choice.as_deref(), Some(""));
+        let command = git_command(temp.path(), None, choice.as_deref());
+        assert!(command.as_std().get_envs().any(|(key, value)| {
+            key == "GIT_CONFIG_VALUE_0" && value == Some(std::ffi::OsStr::new(""))
+        }));
+        gateway.proxy_profiles[0].no_proxy.clear();
+        assert_eq!(resolve_git_proxy(temp.path(), url, Some(&gateway)).await.unwrap().as_deref(), Some(proxy));
+        gateway.outbound_proxy.plugin_git.profile_id = "direct".into();
+        assert_eq!(resolve_git_proxy(temp.path(), url, Some(&gateway)).await.unwrap().as_deref(), Some(""));
+    }
+
     #[test]
     fn git_proxy_and_credentials_are_ephemeral_while_hooks_and_templates_stay_isolated() {
         let temp = tempfile::tempdir().unwrap();
@@ -3268,9 +3344,14 @@ exit 1
 "#,
         );
         assert_eq!(
-            resolve_git_proxy_with(&git, temp.path(), url, false, || panic!(
-                "global proxy should win"
-            ))
+            resolve_git_proxy_with(
+                &git,
+                temp.path(),
+                url,
+                false,
+                crate::settings::EffectiveNetworkProxy::System,
+                || panic!("Git proxy should win"),
+            )
             .await
             .unwrap()
             .as_deref(),
@@ -3285,6 +3366,7 @@ exit 1
                 temp.path(),
                 url,
                 has_git_proxy_environment(url, http_only),
+                crate::settings::EffectiveNetworkProxy::System,
                 || panic!("HTTPS Git proxy should still be read")
             )
             .await
@@ -3297,9 +3379,14 @@ exit 1
             "if [ \"$2\" = --global ]; then exit 1; fi; printf 'http://127.0.0.1:7891\\000'",
         );
         assert_eq!(
-            resolve_git_proxy_with(&git, temp.path(), url, false, || panic!(
-                "system Git proxy should win"
-            ))
+            resolve_git_proxy_with(
+                &git,
+                temp.path(),
+                url,
+                false,
+                crate::settings::EffectiveNetworkProxy::System,
+                || panic!("system Git proxy should win"),
+            )
             .await
             .unwrap()
             .as_deref(),
@@ -3307,27 +3394,42 @@ exit 1
         );
         let missing_git = temp.path().join("missing-git");
         assert!(
-            resolve_git_proxy_with(&missing_git, temp.path(), url, true, || panic!(
-                "environment proxy should win"
-            ))
+            resolve_git_proxy_with(
+                &missing_git,
+                temp.path(),
+                url,
+                true,
+                crate::settings::EffectiveNetworkProxy::System,
+                || panic!("environment proxy should win"),
+            )
             .await
             .unwrap()
             .is_none()
         );
         let git = fake_git(&temp, "printf '\\000'; exit 0");
         assert_eq!(
-            resolve_git_proxy_with(&git, temp.path(), url, false, || panic!(
-                "explicit empty proxy means direct"
-            ))
+            resolve_git_proxy_with(
+                &git,
+                temp.path(),
+                url,
+                false,
+                crate::settings::EffectiveNetworkProxy::System,
+                || panic!("explicit empty proxy means direct"),
+            )
             .await
             .unwrap(),
             Some(String::new())
         );
         let git = fake_git(&temp, "exit 1");
         assert_eq!(
-            resolve_git_proxy_with(&git, temp.path(), url, false, || Some(
-                "http://127.0.0.1:8888".into()
-            ))
+            resolve_git_proxy_with(
+                &git,
+                temp.path(),
+                url,
+                false,
+                crate::settings::EffectiveNetworkProxy::System,
+                || Some("http://127.0.0.1:8888".into()),
+            )
             .await
             .unwrap()
             .as_deref(),

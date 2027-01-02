@@ -29,6 +29,9 @@ pub const MACHINE_LOCAL_SETTINGS_KEYS: &[&str] = &[
     "codexExtraArgs",
     "codexLaunchProxy",
     "codexBrowserProxyEnabled",
+    "networkProxyMode",
+    "networkProxyUrl",
+    "networkProxyNoProxy",
     "codexAppImageOverlayPath",
     "codexAppDreamSkinImagePath",
 ];
