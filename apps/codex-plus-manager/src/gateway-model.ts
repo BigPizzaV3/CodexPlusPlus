@@ -73,6 +73,8 @@ export type GatewaySettings = {
   trayPanel?: boolean;
   /** 多家都有的模型额外列一份「自动」（按顺序在各家之间切换）。默认关。 */
   autoModels?: boolean;
+  /** 所有 Agent 共用一套路由组，关闭后恢复按 Agent 的独立组。 */
+  unifiedRouting?: boolean;
   /** 自动组上已保存的自定义设置（键是小写模型名）；仅在后端有保存记录时出现。 */
   autoGroups?: Record<string, { memberOrder?: string[] }>;
   /** 多家都有的模型在 Codex 里名字后面带不带「（供应商）」（旧版后端没有，视为带）。 */
@@ -2279,6 +2281,8 @@ export type UsageCounts = {
   cacheWriteTokens?: number;
   /** Newer backends use these to distinguish an unreported cache field from zero. */
   cachedTokensKnownCalls?: number;
+  /** Input tokens from requests that reported cache-read fields, used as the hit-rate denominator. */
+  cachedTokensKnownInputTokens?: number;
   cacheWriteKnownCalls?: number;
   reasoningTokens: number;
   /** 记了耗时的请求的总耗时；旧版后端和旧数据没有。 */
@@ -2375,16 +2379,20 @@ export function formatMoney(amount: number, currency: string): string {
 
 /** 缓存命中率（命中的输入 / 全部输入），没有输入时为 null。 */
 export function cacheHitRate(counts: UsageCounts): number | null {
-  if (counts.cachedTokensKnownCalls !== undefined
-    && counts.cachedTokensKnownCalls > 0
-    && counts.cachedTokensKnownCalls < counts.calls) return null;
-  if (counts.cachedTokensKnownCalls === 0 && counts.calls > 0) return null;
+  if (counts.cachedTokensKnownCalls !== undefined) {
+    if (counts.cachedTokensKnownCalls === 0 && counts.calls > 0) return null;
+    if (counts.cachedTokensKnownCalls > 0) {
+      const input = counts.cachedTokensKnownInputTokens ?? 0;
+      return input > 0 ? counts.cachedTokens / input : null;
+    }
+  }
   return counts.inputTokens > 0 ? counts.cachedTokens / counts.inputTokens : null;
 }
 
 /** 输入中没有缓存的部分。缓存写入已经包含在 inputTokens 里。 */
 export function uncachedInputTokens(counts: UsageCounts): number {
-  return Math.max(0, counts.inputTokens - counts.cachedTokens - (counts.cacheWriteTokens ?? 0));
+  const cacheWrite = cacheWriteKnown(counts) ? counts.cacheWriteTokens ?? 0 : 0;
+  return Math.max(0, counts.inputTokens - counts.cachedTokens - cacheWrite);
 }
 
 /** 缓存写入是否由上游明确上报。旧版后端没有该字段时沿用旧的可见性。 */

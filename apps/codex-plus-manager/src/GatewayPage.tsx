@@ -280,13 +280,14 @@ function RoutingSettings({ payload, busy, run, viewSwitch, onManageProviders }: 
   // 路由组按 Agent 各自一份（#2972）：已接入的 Agent 排在前面，默认选第一个。旧版后端没有 agentGroups 时不分 Agent。
   const [agentPick, setAgentPick] = useGatewayViewState("routing.agent", "");
   const agentViews = orderGatewayAgents(payload?.agentGroups ?? []);
+  const unified = payload?.gateway.unifiedRouting === true;
   // 轮询会按接入状态重排，编辑中的源 Agent 不能跟着默认首项切换。
   const current = editing
     ? agentViews.find(view => view.agent === editing.agent) ?? null
     : agentViews.find(view => view.agent === agentPick) ?? agentViews[0] ?? null;
   const agent = editing ? editing.agent : current?.agent;
   const unavailable = current?.unavailable ?? NO_UNAVAILABLE;
-  const ownGroups = current?.groups ?? payload?.groups ?? [];
+  const ownGroups = unified ? (payload?.groups ?? []) : (current?.groups ?? payload?.groups ?? []);
   const original = editing?.group;
   const targetChanged = Boolean(editing && (
     !payload || (editing.agent ? !current : agentViews.length > 0)
@@ -362,7 +363,16 @@ function RoutingSettings({ payload, busy, run, viewSwitch, onManageProviders }: 
   return (
     <>
       <RoutingBar viewSwitch={viewSwitch}>
-        {agentViews.length ? <RoutingAgentSelect current={current} onChange={setAgentPick} views={agentViews} /> : null}
+        <div className="gw-routing-unified" title={t("开启后所有 Agent 共用同一套模型配置；关闭后恢复按 Agent 的独立配置。")}>
+          <span>{t("统一路由")}</span>
+          <Switch
+            disabled={busy !== null || !payload}
+            label={t("统一路由")}
+            on={unified}
+            onToggle={() => void run("routing:unified", "save_gateway_unified_routing", { enabled: !unified }, t("统一路由"), true)}
+          />
+        </div>
+        {!unified && agentViews.length ? <RoutingAgentSelect current={current} onChange={setAgentPick} views={agentViews} /> : null}
         {/* 有组或正在搜索时显示搜索框；自动建组开关在「自动组」标题行右侧。 */}
         {hasAnyGroups || query ? (
           <CxSearch className="cx-search gw-models-search" onQuery={setQuery} placeholder={t("搜索组或模型")} query={query} />
@@ -497,7 +507,7 @@ function RoutingSettings({ payload, busy, run, viewSwitch, onManageProviders }: 
       {editing ? (
         <GroupEditor
           owner={current}
-          agentViews={agentViews}
+          agentViews={unified ? [] : agentViews}
           busy={busy}
           group={editing.group}
           targetChanged={targetChanged}

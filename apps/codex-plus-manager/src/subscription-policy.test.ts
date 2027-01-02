@@ -15,7 +15,7 @@ test("保存账号和空策略不需要额外授权，未知用量默认允许�
 test("后端省略空窗口表时补齐编辑值，丢弃旧授权字段并保留额度策略", () => {
   const wire = { onLimit: "apiFallback" as const, unknownUsage: "allow" as const, maxAgeSeconds: 120 };
   assert.deepEqual(normalizeSubscriptionPolicy(wire), {
-    ...wire, defaultUsedPercentLimit: null, windowUsedPercentLimits: {},
+    ...wire, defaultUsedPercentLimit: null, windowUsedPercentLimits: {}, autoReviewReservePercent: 0,
   });
   for (const value of [undefined, null, {}, { windowUsedPercentLimits: null }]) {
     assert.deepEqual(normalizeSubscriptionPolicy(value), defaultSubscriptionPolicy());

@@ -141,6 +141,9 @@ struct TextPart {
 pub(super) struct OutputText {
     parts: HashMap<(usize, TextKind, u64), TextPart>,
     last_summary: HashMap<usize, u64>,
+    /// 某些 Responses 上游会把同一段推理同时放进 reasoning_text 和
+    /// reasoning_summary_text。分别累计后发现两路内容相同，就只保留先到的一路。
+    reasoning_streams: HashMap<(usize, u64, bool), String>,
 }
 
 impl OutputText {
@@ -232,6 +235,24 @@ impl OutputText {
         done: bool,
         summary: bool,
     ) -> Result<Option<TextDelta>, &'static str> {
+        if kind == TextKind::Reasoning && !done {
+            let current = {
+                let stream = self
+                    .reasoning_streams
+                    .entry((key, index, summary))
+                    .or_default();
+                stream.push_str(text);
+                stream.clone()
+            };
+            if self.reasoning_streams.iter().any(|((stream_key, stream_index, stream_summary), stream)| {
+                *stream_key == key
+                    && *stream_index == index
+                    && *stream_summary != summary
+                    && stream == &current
+            }) {
+                return Ok(None);
+            }
+        }
         let part = self.parts.entry((key, kind, index)).or_default();
         let suffix = if done {
             part.done = true;
@@ -748,6 +769,25 @@ mod tests {
         assert_eq!(joined(&chat, "/choices/0/finish_reason"), "stop");
         assert_eq!(joined(&gemini, "/candidates/0/finishReason"), "STOP");
         assert_eq!(joined(&anthropic, "/delta/stop_reason"), "end_turn");
+    }
+
+    #[test]
+    fn duplicate_reasoning_and_summary_deltas_are_emitted_once() {
+        let [chat, gemini, anthropic] = translate(&frames(&[
+            json!({"type":"response.reasoning_text.delta","item_id":"r","content_index":0,"delta":"We need "}),
+            json!({"type":"response.reasoning_summary_text.delta","item_id":"r","summary_index":0,"delta":"We need "}),
+            json!({"type":"response.reasoning_text.delta","item_id":"r","content_index":0,"delta":"answer."}),
+            json!({"type":"response.reasoning_summary_text.delta","item_id":"r","summary_index":0,"delta":"answer."}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[
+                {"id":"r","type":"reasoning","summary":[{"type":"summary_text","text":"We need answer."}]}
+            ]}}),
+        ]));
+        assert_eq!(joined(&chat, "/choices/0/delta/reasoning_content"), "We need answer.");
+        assert_eq!(joined(&gemini, "/candidates/0/content/parts/0/text"), "We need answer.");
+        assert_eq!(joined(&anthropic, "/delta/thinking"), "We need answer.");
+        for chunks in [&chat, &gemini, &anthropic] {
+            assert!(chunks.iter().all(|chunk| chunk["error"].is_null()), "{chunks:?}");
+        }
     }
 
     #[test]

@@ -401,11 +401,12 @@ fn reset_priority_rank(
             uncertain = true;
             continue;
         }
-        let cap = policy.and_then(|policy| {
-            window.window_minutes
-                .and_then(|minutes| policy.window_used_percent_limits.get(&minutes.to_string()).copied())
-                .or(policy.default_used_percent_limit)
-        }).unwrap_or(100).min(100);
+        let cap = policy
+            .and_then(|policy| {
+                effective_percent_limit(policy, window.window_minutes, super::key_pool::RequestPurpose::General)
+            })
+            .unwrap_or(100)
+            .min(100);
         if window.used_percent >= f64::from(cap) {
             return ResetRank::Limited;
         }
@@ -653,11 +654,32 @@ fn shared_policy(gateway: &GatewaySettings, relay: &RelayProfile) -> Option<Subs
             *cap = (*cap).min(other_cap);
         }
         policy.window_used_percent_limits = windows;
+        policy.auto_review_reserve_percent = policy
+            .auto_review_reserve_percent
+            .max(other.auto_review_reserve_percent);
         // 只有普通请求把未配置的上限解释为 100%，自动审批只认显式上限。
         policy.default_used_percent_limit = policy.default_used_percent_limit
             .into_iter().chain(other.default_used_percent_limit).min();
     }
     Some(policy)
+}
+
+/// 返回某个窗口对指定用途生效的本地上限。保留额度只约束普通请求，且与用户设置的上限取更严格值。
+fn effective_percent_limit(
+    policy: &SubscriptionPolicy,
+    window_minutes: Option<u32>,
+    purpose: super::key_pool::RequestPurpose,
+) -> Option<u8> {
+    let configured = window_minutes
+        .and_then(|minutes| policy.window_used_percent_limits.get(&minutes.to_string()).copied())
+        .or(policy.default_used_percent_limit);
+    if purpose == super::key_pool::RequestPurpose::AutoReview
+        || policy.auto_review_reserve_percent == 0
+    {
+        return configured;
+    }
+    let ordinary_cap = 100u8.saturating_sub(policy.auto_review_reserve_percent.min(10));
+    Some(configured.map_or(ordinary_cap, |cap| cap.min(ordinary_cap)))
 }
 
 /// A local admission decision only: this neither reserves official quota nor changes native auth.
@@ -754,9 +776,7 @@ fn dispatch_for_at(
             uncertain = true;
             continue;
         }
-        let cap = window.window_minutes
-            .and_then(|minutes| policy.window_used_percent_limits.get(&minutes.to_string()).copied())
-            .or(policy.default_used_percent_limit);
+        let cap = effective_percent_limit(&policy, window.window_minutes, purpose);
         if auto_review && cap.is_none() {
             continue;
         }
@@ -820,16 +840,7 @@ pub(super) fn is_view_quota_exhausted_at(
         }
         let cap = policy
             .as_ref()
-            .and_then(|p| {
-                window
-                    .window_minutes
-                    .and_then(|minutes| {
-                        p.window_used_percent_limits
-                            .get(&minutes.to_string())
-                            .copied()
-                    })
-                    .or(p.default_used_percent_limit)
-            })
+            .and_then(|p| effective_percent_limit(p, window.window_minutes, super::key_pool::RequestPurpose::General))
             .unwrap_or(100)
             .min(100);
         if window.used_percent >= f64::from(cap) {
@@ -907,16 +918,7 @@ pub(super) fn confirmed_quota_available_at(
         }
         let cap = policy
             .as_ref()
-            .and_then(|p| {
-                window
-                    .window_minutes
-                    .and_then(|minutes| {
-                        p.window_used_percent_limits
-                            .get(&minutes.to_string())
-                            .copied()
-                    })
-                    .or(p.default_used_percent_limit)
-            })
+            .and_then(|p| effective_percent_limit(p, window.window_minutes, super::key_pool::RequestPurpose::General))
             .unwrap_or(100)
             .min(100);
         if window.used_percent >= f64::from(cap) {
@@ -2091,6 +2093,48 @@ mod tests {
         policy.default_used_percent_limit = None;
         policy.window_used_percent_limits.insert("300".into(), 80);
         assert_eq!(review(&gateway).unwrap_err().status, 429);
+    }
+
+    #[test]
+    fn auto_review_reserve_stops_general_requests_but_keeps_review_capacity() {
+        use super::super::key_pool::RequestPurpose;
+
+        let relay = subscription_relay("quota-reserve", "quota-reserve");
+        let mut gateway = GatewaySettings::default();
+        add_subscription(
+            &mut gateway,
+            &relay,
+            Some(SubscriptionPolicy {
+                auto_review_reserve_percent: 5,
+                unknown_usage: SubscriptionUnknownUsage::Block,
+                ..SubscriptionPolicy::default()
+            }),
+        );
+        let mut quota = reading(95.0, 1_000, 2_000);
+        quota.windows_complete = true;
+        quota.official_allowed = Some(true);
+        record_for_relay(&relay, quota);
+
+        assert_eq!(
+            dispatch_for_at(&gateway, &relay, 1_001, RequestPurpose::General)
+                .unwrap_err()
+                .status,
+            429
+        );
+        assert!(dispatch_for_at(&gateway, &relay, 1_001, RequestPurpose::AutoReview).is_ok());
+
+        gateway.providers[0]
+            .subscription_policy
+            .as_mut()
+            .unwrap()
+            .default_used_percent_limit = Some(90);
+        assert_eq!(
+            dispatch_for_at(&gateway, &relay, 1_001, RequestPurpose::AutoReview)
+                .unwrap_err()
+                .status,
+            429,
+            "自动审批仍遵守用户显式设置的 90% 上限"
+        );
     }
 
     #[test]

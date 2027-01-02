@@ -237,6 +237,7 @@ export function CodexProviderList({
   const [editHostUsed, setEditHostUsed] = useState(false);
   // 底部「仅支持另一模式」的折叠状态。
   const [foldedOpen, setFoldedOpen] = useState(false);
+  const [inactiveOpen, setInactiveOpen] = useState(false);
   const [legacyProxyIds, setLegacyProxyIds] = useState<Set<string>>(new Set());
   const legacyIds = JSON.stringify(mode === "direct" ? profiles.map(p => p.id) : []);
   useEffect(() => {
@@ -268,15 +269,24 @@ export function CodexProviderList({
     () => showResetPriority && payload ? subscriptionResetPreview(payload, Date.now()) : null,
     [showResetPriority, payload, quotaTick],
   );
-  // 列表顺序就是拖动排出来的顺序（聚合即本地服务尝试的顺序），不再按启用状态重排。
+  const supportedItems = useMemo(
+    () => unified.filter((item) => (mode === "aggregate" ? codexItemSupportsAggregate(item) : codexItemSupportsDirect(item))),
+    [unified, mode],
+  );
+  const isGloballyDisabled = (item: CodexUnifiedProvider) => Boolean(item.poolEntry && !providerEnabled(item.poolEntry));
+  const inactiveItems = useMemo(
+    () => supportedItems.filter((item) => isGloballyDisabled(item)),
+    [supportedItems],
+  );
+  // 列表顺序就是拖动排出来的顺序（聚合即本地服务尝试的顺序）。全局停用项独立折叠，避免混入启用项排序。
   const primaryItems = useMemo(() => {
-    const items = unified.filter((item) => (mode === "aggregate" ? codexItemSupportsAggregate(item) : codexItemSupportsDirect(item)));
+    const items = supportedItems.filter((item) => !isGloballyDisabled(item));
     if (mode !== "aggregate") return items;
     // 聚合按共享供应商的顺序列：本地服务按这个顺序选供应商，自动组也按它依次尝试。
     const poolOrder = new Map((payload?.pool ?? []).map((entry, index) => [entry.id, index]));
     const rank = (item: CodexUnifiedProvider) => poolOrder.get(item.poolEntry?.id ?? "") ?? Number.MAX_SAFE_INTEGER;
     return items.map((item, index) => ({ item, index })).sort((a, b) => rank(a.item) - rank(b.item) || a.index - b.index).map(({ item }) => item);
-  }, [unified, mode, payload]);
+  }, [supportedItems, mode, payload]);
   const foldedItems = useMemo(
     () => unified.filter((item) => (mode === "aggregate" ? !codexItemSupportsAggregate(item) : !codexItemSupportsDirect(item))),
     [unified, mode],
@@ -397,7 +407,7 @@ export function CodexProviderList({
         ? [relayProfileModeLabel(profile), relayProfileConfigBrief(profile)].filter(Boolean).join(" · ")
         : "";
 
-    const muted = folded || (mode === "aggregate" ? !aggOn : (!isChatgptAccount && !enabled));
+    const muted = folded || !enabled || (mode === "aggregate" && !aggOn);
     const toggleAggregate = async () => {
       if (!entry) return;
       if (!enabled) {
@@ -419,7 +429,7 @@ export function CodexProviderList({
       <CxRow
         badges={(
           <>
-            {!enabled && (mode === "aggregate" || !isChatgptAccount) ? <CxBadge>{t("已停用")}</CxBadge> : null}
+            {!enabled && (mode === "aggregate" || !isChatgptAccount) ? <CxBadge title={t("全局停用，所有 Agent 都会跳过这家供应商")}>{t("已停用")}</CxBadge> : null}
             {folded ? <CxBadge>{mode === "direct" ? t("仅聚合") : t("仅直连")}</CxBadge> : null}
             {reasons.length > 0 ? (
               <CxBadge title={reasonHint}>{t("需 Codex++")}</CxBadge>
@@ -716,6 +726,24 @@ export function CodexProviderList({
           </CxEmpty>
         )}
       </CxCard>
+      {inactiveItems.length ? (
+        <>
+          <button
+            aria-expanded={inactiveOpen}
+            className="gw-pool-off-toggle"
+            onClick={() => setInactiveOpen(!inactiveOpen)}
+            type="button"
+          >
+            <ChevronRight aria-hidden="true" className="h-3.5 w-3.5" />
+            <span>{tf("{0} 家已停用供应商", [inactiveItems.length])}</span>
+          </button>
+          {inactiveOpen ? (
+            <CxCard>
+              {inactiveItems.map((item) => renderRow(item, false))}
+            </CxCard>
+          ) : null}
+        </>
+      ) : null}
       {foldedItems.length ? (
         <>
           <button

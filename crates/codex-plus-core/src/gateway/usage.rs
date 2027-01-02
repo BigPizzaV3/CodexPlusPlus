@@ -41,6 +41,9 @@ pub struct UsageCounts {
     /// 有多少请求明确上报了缓存读取字段。缺失时前端显示未知。
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cached_tokens_known_calls: u64,
+    /// 这些明确上报缓存读取字段的请求的输入 token 总数，用作缓存命中率分母。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cached_tokens_known_input_tokens: u64,
     /// 有多少请求明确上报了缓存写入字段。缺失时前端显示未知。
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cache_write_known_calls: u64,
@@ -80,6 +83,9 @@ impl UsageCounts {
         self.cached_tokens_known_calls = self
             .cached_tokens_known_calls
             .saturating_add(other.cached_tokens_known_calls);
+        self.cached_tokens_known_input_tokens = self
+            .cached_tokens_known_input_tokens
+            .saturating_add(other.cached_tokens_known_input_tokens);
         self.cache_write_known_calls = self
             .cache_write_known_calls
             .saturating_add(other.cache_write_known_calls);
@@ -807,6 +813,11 @@ fn usage_row(entry: &RequestLogEntry) -> Option<UsageRow> {
             cached_tokens: usage.cached_tokens,
             cache_write_tokens: usage.cache_write_tokens,
             cached_tokens_known_calls: u64::from(usage.cached_tokens_known),
+            cached_tokens_known_input_tokens: if usage.cached_tokens_known {
+                usage.input_tokens
+            } else {
+                0
+            },
             cache_write_known_calls: u64::from(usage.cache_write_tokens_known),
             reasoning_tokens: usage.reasoning_tokens,
             duration_ms: entry.duration_ms,

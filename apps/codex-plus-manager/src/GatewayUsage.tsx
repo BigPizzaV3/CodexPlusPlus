@@ -162,6 +162,11 @@ export function UsageView({ payload, busy, run, initialRange }: {
     ? `${tf("未缓存 {0}", [formatTokens(uncachedInputTokens(totals))])} · ${tf("缓存读取 {0}", [formatTokens(totals.cachedTokens)])} · ${tf("缓存写入 {0}", [cacheWriteKnown(totals) ? formatTokens(totals.cacheWriteTokens ?? 0) : "—"])} · ${tf("输出 {0}", [formatTokens(totals.outputTokens)])}`
     : "";
   const tokenHintTitle = totals?.reasoningTokens ? `${tokenHint} · ${tf("推理 {0}", [formatTokens(totals.reasoningTokens)])}` : tokenHint;
+  const cacheHint = hit === null
+    ? t("没有输入或缓存字段未上报")
+    : totals?.cachedTokensKnownCalls
+      ? `${tf("读取 {0}", [formatTokens(totals.cachedTokens)])} · ${tf("基于 {0} / {1} 次上报缓存字段的请求", [totals.cachedTokensKnownCalls, totals.calls])}`
+      : tf("读取 {0}", [formatTokens(totals?.cachedTokens ?? 0)]);
   const callHint = `${rate === null ? t("还没有请求") : totals?.errors ? tf("成功 {0}% · {1} 失败", [formatUsagePercentValue(rate, 1), totals.errors]) : t("全部成功")}${totals?.images ? ` · ${tf("生图 {0} 次", [totals.images])}` : ""}`;
   const groups: UsageGroup[] = split === "provider" ? summary?.byProvider ?? [] : split === "model" ? summary?.byModel ?? [] : summary?.byAgent ?? [];
   const tokenTotal = Math.max(1, groups.reduce((sum, group) => sum + group.inputTokens + group.outputTokens, 0));
@@ -218,7 +223,8 @@ export function UsageView({ payload, busy, run, initialRange }: {
           {
             label: t("缓存命中"),
             value: hit === null ? "—" : `${formatUsagePercentValue(hit)}%`,
-            hint: hit === null ? t("没有输入或缓存字段未上报") : tf("读取 {0}", [formatTokens(totals?.cachedTokens ?? 0)]),
+            hint: cacheHint,
+            hintTitle: cacheHint,
           },
           {
             label: t("调用"),
@@ -289,6 +295,7 @@ export function UsageView({ payload, busy, run, initialRange }: {
               <span>{t("缓存读取")}</span>
               <span>{t("缓存写入")}</span>
               <span>{t("输出")}</span>
+              <span>{t("缓存命中")}</span>
               <span>{t("出错")}</span>
               <span>{t("费用")}</span>
             </div>
@@ -588,7 +595,9 @@ function UsageChart({ summary, range, style }: { summary: UsageSummary | null; r
           {days.map((day, index) => {
             const x = index * slot + (slot - barWidth) / 2;
             const cached = Math.min(day.cachedTokens, day.inputTokens);
-            const cacheWrite = Math.min(day.cacheWriteTokens ?? 0, Math.max(0, day.inputTokens - cached));
+            const cacheWrite = cacheWriteKnown(day)
+              ? Math.min(day.cacheWriteTokens ?? 0, Math.max(0, day.inputTokens - cached))
+              : 0;
             const segments: Array<[string, number]> = [["gw-bar-input", day.inputTokens - cached - cacheWrite], ["gw-bar-cache", cached], ["gw-bar-cache-write", cacheWrite], ["gw-bar-output", day.outputTokens]];
             let y = height;
             return (

@@ -39,6 +39,24 @@ export function SubscriptionPolicyFields({ value, onChange, onRefreshQuota, quot
           <span>{t("所有窗口已用上限（%）")}</span>
           <input aria-label={t("所有窗口已用上限（%）")} disabled={disabled} max={100} min={0} onChange={(event) => { const limit = subscriptionPercentLimit(event.currentTarget.value); if (limit !== undefined) update({ defaultUsedPercentLimit: limit }); }} placeholder="100" step={1} type="number" value={policy.defaultUsedPercentLimit ?? ""} />
         </label>
+        <label>
+          <span>{t("自动审批保留额度（%）")}</span>
+          <input
+            aria-label={t("自动审批保留额度（%）")}
+            disabled={disabled}
+            max={10}
+            min={0}
+            onChange={(event) => {
+              const value = Number(event.currentTarget.value);
+              if (Number.isInteger(value) && value >= 0 && value <= 10) update({ autoReviewReservePercent: value });
+            }}
+            placeholder="0"
+            step={1}
+            type="number"
+            value={policy.autoReviewReservePercent}
+          />
+          <small>{tf("普通请求最多使用 {0}%，剩余额度留给 codex-auto-review。", [100 - policy.autoReviewReservePercent])}</small>
+        </label>
         {windows.map((minutes) => (
           <label key={minutes}>
             <span>{minutes === "300" ? t("5 小时已用上限（%）") : minutes === "10080" ? t("每周已用上限（%）") : tf("{0} 分钟已用上限（%）", [minutes])}</span>

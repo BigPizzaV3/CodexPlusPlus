@@ -190,6 +190,21 @@ fn serves(relay: &RelayProfile, model: &str) -> bool {
 }
 
 /// 某个 Agent 能用的池内供应商：打开的，再去掉它「挑选」里排除的。
+fn relay_allowed_for_binding(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    relay: &RelayProfile,
+) -> bool {
+    gateway.providers.iter().any(|provider| {
+        provider.relay.id.eq_ignore_ascii_case(&relay.id)
+            && provider.enabled
+            && !binding
+                .pool_exclude
+                .iter()
+                .any(|excluded| excluded.eq_ignore_ascii_case(&provider.relay.id))
+    })
+}
+
 pub fn binding_pool_relays<'a>(
     gateway: &'a GatewaySettings,
     binding: &AgentBinding,
@@ -197,7 +212,7 @@ pub fn binding_pool_relays<'a>(
     gateway
         .providers
         .iter()
-        .filter(|provider| provider.enabled && !binding.pool_exclude.contains(&provider.relay.id))
+        .filter(|provider| relay_allowed_for_binding(gateway, binding, &provider.relay))
         .map(|provider| &provider.relay)
         .collect()
 }
@@ -1908,8 +1923,7 @@ fn selected_provider(
         .provider(&selection.provider_id)
         .filter(|provider| {
             !selection.provider_removed
-                && provider.enabled
-                && !binding.pool_exclude.contains(&provider.relay.id)
+                && relay_allowed_for_binding(gateway, binding, &provider.relay)
                 && provider.source == selection.provider_source
         })
         .context("所选模型的供应商不可用或来源已变化，请重新选择模型")?;
@@ -2506,8 +2520,7 @@ fn expand_strict_target(
                 !selection.provider_removed
                     && selection.model_name() == target
                     && provider.source == selection.provider_source
-                    && provider.enabled
-                    && !binding.pool_exclude.contains(&provider.relay.id)
+                    && relay_allowed_for_binding(gateway, binding, &provider.relay)
                     && serves(&provider.relay, &upstream)
             }).ok_or_else(unavailable)?;
             return Ok((target.to_owned(), None, vec![(provider.relay.clone(), upstream)]));
@@ -3345,7 +3358,7 @@ fn resolve_plan_with(
         advance,
     };
     let memory_stage = GatewayMemoryStage::from_model(requested_model);
-    let (model, mapped_to_default, group, group_id, image_group, mut sticky_ttl, relays) =
+    let (model, mapped_to_default, group, group_id, image_group, mut sticky_ttl, mut relays) =
         if is_claude_review(agent, requested_model) {
             let (name, _) = crate::model_suffix::parse_model_suffix(binding.claude_auto_mode_model.trim());
             let (target, group, relays) = expand_strict_target(
@@ -3452,6 +3465,15 @@ fn resolve_plan_with(
         };
     if purpose == RequestPurpose::AutoReview {
         sticky_ttl = None;
+    }
+    // 展开、会话固定和未知模型回退后再做一次最终权限检查。这样即使旧的固定记录、共享组或
+    // 某条特殊展开路径带回已停用供应商，也不会进入 DispatchGate 或真正的请求候选。
+    relays.retain(|(relay, _)| relay_allowed_for_binding(gateway, binding, relay));
+    if relays.is_empty() {
+        if let Some(group) = &group {
+            bail!("模型组「{}」没有可用成员：组内供应商可能已停用或被当前 Agent 排除", group.name);
+        }
+        bail!("模型 {} 没有可用供应商：供应商可能已停用或被当前 Agent 排除", model);
     }
     // 只有 Codex 的依次自动组参与。先按原顺序检查额度，连会话记住的 API 也不能越过 Stop / NextPermitted。
     let check_reset_order = purpose == RequestPurpose::General && *agent == ToolId::Codex
@@ -4209,6 +4231,74 @@ mod tests {
         assert_eq!(binding_default_model(&gateway, binding), "other/ds/model");
         assert_eq!(routed(&gateway, ""), vec![pair("other", "ds/model")]);
         assert!(resolve_plan(&gateway, &ToolId::Claude, "ds/model", None).is_err());
+    }
+
+    #[test]
+    fn disabled_group_members_are_filtered_again_after_sticky_and_agent_exclusion() {
+        let mut gateway = gateway("group/disabled-member");
+        gateway.groups.push(group(
+            "disabled-member",
+            GroupMode::InOrder,
+            vec![member("ds/deepseek-v4-pro"), member("mirror/deepseek-v4-pro")],
+        ));
+        let first = resolve_plan(
+            &gateway,
+            &ToolId::Claude,
+            "group/disabled-member",
+            Some("disabled-member-session"),
+        )
+        .unwrap();
+        assert_eq!(first.candidates[0].relay.id, "ds");
+        remember_answer(&first, &first.candidates[0]);
+
+        gateway.providers[0].enabled = false;
+        let after_disable = resolve_plan(
+            &gateway,
+            &ToolId::Claude,
+            "group/disabled-member",
+            Some("disabled-member-session"),
+        )
+        .unwrap();
+        assert!(after_disable.candidates.iter().all(|candidate| candidate.relay.id != "ds"));
+        assert_eq!(after_disable.candidates[0].relay.id, "mirror");
+
+        gateway.providers[2].enabled = false;
+        let error = resolve_plan(
+            &gateway,
+            &ToolId::Claude,
+            "group/disabled-member",
+            Some("disabled-member-session"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("没有可用成员"), "{error}");
+
+        gateway.providers[0].enabled = true;
+        gateway.providers[2].enabled = true;
+        gateway
+            .bindings
+            .get_mut("claude")
+            .unwrap()
+            .pool_exclude
+            .push("ds".into());
+        let excluded = resolve_plan(
+            &gateway,
+            &ToolId::Claude,
+            "group/disabled-member",
+            Some("disabled-member-agent-excluded"),
+        )
+        .unwrap();
+        assert!(excluded.candidates.iter().all(|candidate| candidate.relay.id != "ds"));
+        assert_eq!(excluded.candidates[0].relay.id, "mirror");
+    }
+
+    #[test]
+    fn disabled_provider_is_absent_from_auto_group_candidates() {
+        let mut gateway = gateway("deepseek-v4-pro");
+        gateway.providers[0].enabled = false;
+        let plan = resolve_plan(&gateway, &ToolId::Claude, "deepseek-v4-pro", None).unwrap();
+        assert!(plan.candidates.iter().all(|candidate| candidate.relay.id != "ds"));
+        assert!(plan.candidates.iter().any(|candidate| candidate.relay.id == "mirror"));
     }
 
     #[test]

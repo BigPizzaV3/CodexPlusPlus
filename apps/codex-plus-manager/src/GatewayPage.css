@@ -3420,6 +3420,15 @@ body:has(.gw-modal-backdrop) .app-select-menu-portal {
   min-width: 200px;
 }
 
+.shell .gw-routing-unified {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--gw-ink);
+  font-size: var(--fs-small);
+  font-weight: 500;
+}
+
 .shell .gw-models-auto {
   display: inline-flex;
   align-items: center;

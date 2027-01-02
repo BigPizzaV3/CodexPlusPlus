@@ -21,7 +21,7 @@ use codex_plus_core::gateway::model_sync;
 use codex_plus_core::gateway::native_models;
 use codex_plus_core::gateway::usage::{local_day, sessions::SessionUsage, shift_day, usage_range};
 use codex_plus_core::gateway::store::{
-    AgentBinding, GatewayGroup, GatewaySettings, GatewayStore, KeyRotationMode,
+    group_owner, AgentBinding, GatewayGroup, GatewaySettings, GatewayStore, KeyRotationMode,
     MultiAgentRouting, new_client_token,
 };
 use codex_plus_core::settings::{BackendSettings, RelayProfile, RelayProtocol, SettingsStore};
@@ -2030,6 +2030,30 @@ pub fn save_gateway_auto_models(enabled: bool) -> CommandResult<Option<GatewayPa
         "保存网关选项失败",
         refresh_agents(result),
     )
+}
+
+/// 所有 Agent 共用同一套路由组。关闭时为尚未有独立配置的 Agent 复制当前共用组。
+#[tauri::command]
+pub fn save_gateway_unified_routing(enabled: bool) -> CommandResult<Option<GatewayPayload>> {
+    let result = GatewayStore::default().update(|gateway| {
+        if gateway.unified_routing == enabled {
+            return Ok(());
+        }
+        if !enabled {
+            let shared = gateway.groups.clone();
+            let agents: Vec<String> = gateway
+                .bindings
+                .keys()
+                .map(|agent| group_owner(agent).to_string())
+                .collect();
+            for agent in agents {
+                gateway.agent_groups.entry(agent).or_insert_with(|| shared.clone());
+            }
+        }
+        gateway.unified_routing = enabled;
+        Ok(())
+    });
+    respond("统一路由设置已保存。", "保存统一路由设置失败", refresh_agents(result))
 }
 
 /// [`scan_gateway_local_logins`] 的结果。要包一层：[`CommandResult`] 把 payload 用 `serde(flatten)`

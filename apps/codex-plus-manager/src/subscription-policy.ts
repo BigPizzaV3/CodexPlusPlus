@@ -1,6 +1,7 @@
 export type SubscriptionPolicy = {
   defaultUsedPercentLimit?: number | null;
   windowUsedPercentLimits: Record<string, number>;
+  autoReviewReservePercent: number;
   onLimit: "stop" | "nextPermitted" | "apiFallback";
   unknownUsage: "block" | "allow";
   maxAgeSeconds: number;
@@ -15,6 +16,7 @@ export function defaultSubscriptionPolicy(): SubscriptionPolicy {
   return {
     defaultUsedPercentLimit: null,
     windowUsedPercentLimits: {},
+    autoReviewReservePercent: 0,
     onLimit: "stop",
     unknownUsage: "allow",
     maxAgeSeconds: 600,
@@ -26,6 +28,7 @@ export function normalizeSubscriptionPolicy(value?: SubscriptionPolicyInput | nu
   return {
     defaultUsedPercentLimit: value?.defaultUsedPercentLimit ?? defaults.defaultUsedPercentLimit,
     windowUsedPercentLimits: { ...value?.windowUsedPercentLimits },
+    autoReviewReservePercent: Math.min(10, Math.max(0, Math.trunc(value?.autoReviewReservePercent ?? defaults.autoReviewReservePercent))),
     onLimit: value?.onLimit ?? defaults.onLimit,
     unknownUsage: value?.unknownUsage ?? defaults.unknownUsage,
     maxAgeSeconds: value?.maxAgeSeconds ?? defaults.maxAgeSeconds,

@@ -25390,6 +25390,7 @@ ${key} = ${value}`]);
     return {
       defaultUsedPercentLimit: null,
       windowUsedPercentLimits: {},
+      autoReviewReservePercent: 0,
       onLimit: "stop",
       unknownUsage: "allow",
       maxAgeSeconds: 600
@@ -25400,6 +25401,7 @@ ${key} = ${value}`]);
     return {
       defaultUsedPercentLimit: value?.defaultUsedPercentLimit ?? defaults.defaultUsedPercentLimit,
       windowUsedPercentLimits: { ...value?.windowUsedPercentLimits },
+      autoReviewReservePercent: Math.min(10, Math.max(0, Math.trunc(value?.autoReviewReservePercent ?? defaults.autoReviewReservePercent))),
       onLimit: value?.onLimit ?? defaults.onLimit,
       unknownUsage: value?.unknownUsage ?? defaults.unknownUsage,
       maxAgeSeconds: value?.maxAgeSeconds ?? defaults.maxAgeSeconds
@@ -26799,12 +26801,18 @@ ${count + 1}`;
     return `${currencySymbol(currency)}${formatted}`;
   }
   function cacheHitRate(counts) {
-    if (counts.cachedTokensKnownCalls !== void 0 && counts.cachedTokensKnownCalls > 0 && counts.cachedTokensKnownCalls < counts.calls) return null;
-    if (counts.cachedTokensKnownCalls === 0 && counts.calls > 0) return null;
+    if (counts.cachedTokensKnownCalls !== void 0) {
+      if (counts.cachedTokensKnownCalls === 0 && counts.calls > 0) return null;
+      if (counts.cachedTokensKnownCalls > 0) {
+        const input = counts.cachedTokensKnownInputTokens ?? 0;
+        return input > 0 ? counts.cachedTokens / input : null;
+      }
+    }
     return counts.inputTokens > 0 ? counts.cachedTokens / counts.inputTokens : null;
   }
   function uncachedInputTokens(counts) {
-    return Math.max(0, counts.inputTokens - counts.cachedTokens - (counts.cacheWriteTokens ?? 0));
+    const cacheWrite = cacheWriteKnown(counts) ? counts.cacheWriteTokens ?? 0 : 0;
+    return Math.max(0, counts.inputTokens - counts.cachedTokens - cacheWrite);
   }
   function cacheWriteKnown(counts) {
     return counts.cacheWriteKnownCalls === void 0 ? (counts.cacheWriteTokens ?? 0) > 0 : counts.calls > 0 && counts.cacheWriteKnownCalls === counts.calls;

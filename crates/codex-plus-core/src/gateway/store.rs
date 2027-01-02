@@ -61,6 +61,9 @@ pub struct SubscriptionPolicy {
     pub default_used_percent_limit: Option<u8>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub window_used_percent_limits: BTreeMap<String, u8>,
+    /// 为 codex-auto-review 保留的官方订阅额度百分比。普通请求在此比例前停止，自动审批仍按原上限运行。
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub auto_review_reserve_percent: u8,
     #[serde(default)]
     pub on_limit: SubscriptionLimitAction,
     #[serde(default)]
@@ -78,6 +81,7 @@ impl Default for SubscriptionPolicy {
         Self {
             default_used_percent_limit: None,
             window_used_percent_limits: BTreeMap::new(),
+            auto_review_reserve_percent: 0,
             on_limit: SubscriptionLimitAction::Stop,
             unknown_usage: SubscriptionUnknownUsage::Allow,
             max_age_seconds: default_subscription_max_age_seconds(),
@@ -92,6 +96,7 @@ impl SubscriptionPolicy {
             .filter(|value| *value <= 100);
         self.window_used_percent_limits
             .retain(|_, value| *value <= 100);
+        self.auto_review_reserve_percent = self.auto_review_reserve_percent.min(10);
         if self.max_age_seconds == 0 {
             self.max_age_seconds = default_subscription_max_age_seconds();
         }
@@ -187,6 +192,10 @@ pub struct GatewayProvider {
 }
 
 fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+fn is_zero_u8(value: &u8) -> bool {
     *value == 0
 }
 
@@ -1237,6 +1246,9 @@ pub struct GatewaySettings {
     /// 默认关（opt-in）：关时是只隐藏窗口的旧行为。和 `tray_panel` 一样放在这里，由管理器的专用命令读写。
     #[serde(default)]
     pub lightweight_on_close: bool,
+    /// 所有 Agent 是否统一使用 `groups`。关闭后恢复按 Agent 的独立组。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unified_routing: bool,
     /// 自动建组：多家都有的模型自动成一个组（Agent 选不带供应商的模型名时走它）。默认开；
     /// 旧文件（version < 3）里的 false 是当时的默认值，读的时候迁移成开，见 [`read_store`]。
     #[serde(default = "enabled_by_default")]
@@ -1361,6 +1373,7 @@ impl Default for GatewaySettings {
             agent_groups: BTreeMap::new(),
             tray_panel: true,
             lightweight_on_close: false,
+            unified_routing: false,
             auto_models: true,
             model_suffix: true,
             local_login_discovery: false,
@@ -1423,6 +1436,9 @@ impl GatewaySettings {
 
     /// 某个 Agent 的有效路由组：自己的（或旧版共用的）加上明确共享给它的组。
     pub fn groups_for(&self, agent: &str) -> std::borrow::Cow<'_, [GatewayGroup]> {
+        if self.unified_routing {
+            return std::borrow::Cow::Borrowed(self.shared_groups());
+        }
         let agent = group_owner(agent);
         if let Some(scope) = &self.group_scope
             && scope.agent == agent
@@ -1446,6 +1462,9 @@ impl GatewaySettings {
     }
 
     fn needs_group_scope(&self, name: &str) -> bool {
+        if self.unified_routing {
+            return false;
+        }
         match &self.group_scope {
             Some(scope) => scope.agent != name,
             None => self.agent_groups.contains_key(name) || self.incoming_groups(name).next().is_some(),
@@ -1488,6 +1507,9 @@ impl GatewaySettings {
     /// 要改的那份路由组：`agent` 为空时是共用的那份；否则是这个 Agent 自己的，
     /// 第一次改时先从共用的那份复制一份（之后与别的 Agent 互不影响，共用的那份不动）。
     pub fn groups_mut_for(&mut self, agent: Option<&str>) -> &mut Vec<GatewayGroup> {
+        if self.unified_routing {
+            return &mut self.groups;
+        }
         match agent.map(str::trim).filter(|agent| !agent.is_empty()) {
             None => &mut self.groups,
             Some(agent) => {

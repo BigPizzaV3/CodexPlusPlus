@@ -797,7 +797,15 @@ test("用量格式：token 缩写、货币、命中率、横轴标签", async ()
   assert.equal(formatMoney(23.75, "usd"), "$23.75");
   assert.equal(formatMoney(97_227_740.18, "USD"), "$97,227,740.18");
   assert.equal(cacheHitRate({ calls: 1, errors: 0, inputTokens: 100, outputTokens: 0, cachedTokens: 88, reasoningTokens: 0 }), 0.88);
+  assert.equal(cacheHitRate({
+    calls: 3, errors: 0, inputTokens: 300, outputTokens: 0, cachedTokens: 80,
+    cachedTokensKnownCalls: 2, cachedTokensKnownInputTokens: 100, reasoningTokens: 0,
+  }), 0.8);
   assert.equal(uncachedInputTokens({ calls: 1, errors: 0, inputTokens: 100, outputTokens: 0, cachedTokens: 80, cacheWriteTokens: 10, reasoningTokens: 0 }), 10);
+  assert.equal(uncachedInputTokens({
+    calls: 2, errors: 0, inputTokens: 200, outputTokens: 0, cachedTokens: 80,
+    cacheWriteTokens: 10, cacheWriteKnownCalls: 1, reasoningTokens: 0,
+  }), 120, "未知 cache write 不从未缓存输入中扣除");
   assert.equal(cacheHitRate({ calls: 1, errors: 0, inputTokens: 100, outputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0, cachedTokensKnownCalls: 0, reasoningTokens: 0 }), null);
   assert.equal(cacheHitRate({ calls: 0, errors: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0 }), null);
   assert.deepEqual(axisLabelIndexes(30, 7), [0, 5, 10, 15, 19, 24, 29]);
