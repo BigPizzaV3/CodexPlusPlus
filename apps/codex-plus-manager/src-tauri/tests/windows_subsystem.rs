@@ -146,8 +146,11 @@ fn macos_tray_panel_is_shown_with_rounded_corners() {
 
 #[test]
 fn manager_keeps_a_visible_brand_tray_and_click_menu_when_hiding_the_macos_dock_icon() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let lib_rs = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"))
         .expect("read manager lib.rs");
+    let tray_panel_rs = std::fs::read_to_string(manifest_dir.join("src/tray_panel.rs"))
+        .expect("read tray_panel.rs");
 
     assert!(lib_rs.contains("tauri::ActivationPolicy::Accessory"));
     assert!(lib_rs.contains("tauri::ActivationPolicy::Regular"));
@@ -156,7 +159,9 @@ fn manager_keeps_a_visible_brand_tray_and_click_menu_when_hiding_the_macos_dock_
     assert!(lib_rs.contains("set_manager_activation_policy(&app_handle, false)"));
     assert!(lib_rs.contains(".icon_as_template(true)"));
     assert!(lib_rs.contains("tauri::include_image!(\"icons/icon.png\")"));
-    assert!(lib_rs.contains(".show_menu_on_left_click(true)"));
+    assert!(lib_rs.contains(".show_menu_on_left_click(!tray_panel::enabled())"));
+    assert!(tray_panel_rs.contains("tray.set_show_menu_on_left_click(false)"));
+    assert!(tray_panel_rs.contains("tray.set_show_menu_on_left_click(!cfg!(windows))"));
     assert!(lib_rs.contains(".tooltip(\"Codex++\")"));
 }
 
@@ -182,15 +187,15 @@ fn nearest_cfg_before<'a>(source: &'a str, needle: &str) -> &'a str {
 fn windows_tray_left_click_restores_the_window_and_keeps_the_menu_for_right_click() {
     let lib_rs = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"))
         .expect("read manager lib.rs");
+    let tray_panel_rs = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/tray_panel.rs"))
+        .expect("read tray_panel.rs");
 
     assert_eq!(
-        nearest_cfg_before(&lib_rs, ".show_menu_on_left_click(false)"),
-        "#[cfg(windows)]"
-    );
-    assert_eq!(
-        nearest_cfg_before(&lib_rs, ".show_menu_on_left_click(true)"),
+        nearest_cfg_before(&lib_rs, ".show_menu_on_left_click(!tray_panel::enabled())"),
         "#[cfg(not(windows))]"
     );
+    assert!(tray_panel_rs.contains("tray.set_show_menu_on_left_click(false)"));
+    assert!(tray_panel_rs.contains("tray.set_show_menu_on_left_click(!cfg!(windows))"));
     // 左键单击唤窗走统一的事件判定，不绕过 show_main_window。
     assert!(lib_rs.contains("tray_event_shows_main_window(&event)"));
     // CI 只在 Windows 跑 cargo test，谓词的平台门控靠这里文本守护：
@@ -466,7 +471,7 @@ fn relay_context_management_is_global_not_supplier_scoped() {
     let (before_sync, sync) = apply
         .split_once("sync_live_context_entries_blocking(")
         .expect("apply_context_entry must sync live settings");
-    assert!(before_sync.contains("save_settings("));
+    assert!(before_sync.contains("save_settings_impl("));
     assert!(sync.contains("settings: saved.payload.settings.clone()"));
     // JSON 导入也只能把已经保存成功的快照同步到 live。
     assert!(app_tsx.contains("syncLiveContextEntries(saved.settings, true)"));
