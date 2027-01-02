@@ -96,6 +96,9 @@ struct Inner {
     last_attempt: Option<Instant>,
     last_success: Option<Instant>,
     last_failure: Option<Instant>,
+    /// 已经创建接管任务但任务尚未结束。探针 tick 可能在任务拿到启动锁前再次到达，
+    /// 这个标志必须早于创建线程设置，避免重复最小化并反复启动官方 App。
+    takeover_in_flight: bool,
     consecutive_failures: u32,
     /// 上一次重启之后，还没有哪次探测确认「已接管」。重启命令返回成功不等于接管成功：
     /// 没确认就又要重启时，按一次失败计入退避（#3188）。
@@ -153,6 +156,36 @@ fn inner() -> &'static Mutex<Inner> {
 fn with_inner<T>(f: impl FnOnce(&mut Inner) -> T) -> T {
     let mut guard = inner().lock().unwrap_or_else(|error| error.into_inner());
     f(&mut guard)
+}
+
+fn claim_takeover_in_state(state: &mut Inner) -> bool {
+    if state.takeover_in_flight {
+        return false;
+    }
+    state.takeover_in_flight = true;
+    state.state = "taking_over";
+    true
+}
+
+fn claim_takeover() -> bool {
+    with_inner(claim_takeover_in_state)
+}
+
+fn release_takeover() {
+    with_inner(|state| {
+        state.takeover_in_flight = false;
+        if state.state == "taking_over" {
+            state.state = "probing";
+        }
+    });
+}
+
+struct TakeoverInFlightGuard;
+
+impl Drop for TakeoverInFlightGuard {
+    fn drop(&mut self) {
+        release_takeover();
+    }
 }
 
 fn now_ms() -> u64 {
@@ -277,8 +310,11 @@ pub fn take_over_now() -> Result<(), String> {
     if !inputs.restart_budget_left_for_manual() {
         return Err("一小时内接管次数已达上限，已停止自动重试。".to_string());
     }
-    spawn_takeover(&inputs, true);
-    Ok(())
+    if spawn_takeover(&inputs, true) {
+        Ok(())
+    } else {
+        Err("已有启动/重启正在进行，请稍候。".to_string())
+    }
 }
 
 /// 只读状态快照，给前端。
@@ -412,7 +448,7 @@ fn tick() -> Duration {
     publish(&inputs, decision);
 
     if decision.is_takeover() {
-        spawn_takeover(&inputs, false);
+        let _ = spawn_takeover(&inputs, false);
     }
     inputs.probe_interval()
 }
@@ -481,6 +517,7 @@ fn collect_inputs() -> Result<TakeoverInputs, String> {
                 .saturating_add(u32::from(state.restart_unconfirmed)),
             state.restart_history_ms.clone(),
             state.pause_revision,
+            state.takeover_in_flight,
         )
     });
     let platform_supported = PLATFORM_SUPPORTED;
@@ -555,7 +592,7 @@ fn collect_inputs() -> Result<TakeoverInputs, String> {
         cdp_ready,
         actual_port,
         multi_instance_running,
-        takeover_in_progress: crate::commands::launch_in_progress(),
+        takeover_in_progress: crate::commands::launch_in_progress() || state.6,
         ms_since_our_launch: state
             .1
             .map(|instant| now.duration_since(instant).as_millis() as u64),
@@ -812,154 +849,171 @@ fn quiesce_desktop_app(
     result
 }
 
-fn spawn_takeover(inputs: &TakeoverInputs, manual: bool) {
+fn spawn_takeover(inputs: &TakeoverInputs, manual: bool) -> bool {
     let AppProbe::Running(instance) = inputs.app.clone() else {
-        return;
+        return false;
     };
+    if !claim_takeover() {
+        return false;
+    }
     let actual_port = inputs.actual_port;
     let restarting = !inputs.cdp_ready;
     let pause_revision = with_inner(|state| state.pause_revision);
     // 实际启动放到独立线程：`launcher::start` 会阻塞到注入完成（冷启动可达百秒），
     // 探针线程不能卡在那里；串行锁交给启动线程持有，避免与用户点「启动」抢跑。
-    std::thread::spawn(move || {
-        let guard = match crate::commands::try_acquire_launch_guard_for_takeover() {
-            Ok(guard) => guard,
-            Err(message) => {
+    let spawned = std::thread::Builder::new()
+        .name("codex-plus-auto-takeover-worker".into())
+        .spawn(move || {
+            let _flight = TakeoverInFlightGuard;
+            let launch_guard = match crate::commands::try_acquire_launch_guard_for_takeover() {
+                Ok(guard) => guard,
+                Err(message) => {
+                    log_event(
+                        "takeover.skipped",
+                        json!({ "reason": "launch_in_progress", "message": message }),
+                    );
+                    return;
+                }
+            };
+            let latest = StatusStore::default().load_latest().ok().flatten();
+            let Some(app_dir) = resolve_app_dir(latest.as_ref()) else {
+                log_event("takeover.skipped", json!({ "reason": "probe_unknown" }));
+                return;
+            };
+            let check = |expected: &AppProbe| -> Result<(), &'static str> {
+                let fresh = collect_inputs().map_err(|_| "probe_unknown")?;
+                recheck_takeover(&fresh, expected, actual_port, restarting, manual)?;
+                // 活动检测可能遍历大量文件，在动作前最后确认端口与内存会话。
+                check_live_connection(actual_port, restarting, manual)?;
+                #[cfg(windows)]
+                if !codex_plus_core::auto_takeover::windows_takeover_port_matches(
+                    &app_dir,
+                    actual_port,
+                    (!restarting).then_some(&instance),
+                ) {
+                    return Err("listener_changed");
+                }
+                Ok(())
+            };
+            let prepare = || -> Result<(), &'static str> {
+                check(&AppProbe::Running(instance.clone()))?;
+                let now = now_ms();
+                let started = Instant::now();
+                with_inner(|state| -> Result<(), &'static str> {
+                    state.check_pause(&instance, pause_revision, manual)?;
+                    if std::mem::take(&mut state.restart_unconfirmed) {
+                        state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+                    }
+                    state.cdp_miss_streak = 0;
+                    state.our_launch_at = Some(started);
+                    state.last_attempt = Some(started);
+                    state.state = "taking_over";
+                    state.last_reason = Some("takeover".to_string());
+                    if restarting {
+                        push_restart(&mut state.restart_history_ms, now);
+                        state.restarts_total = state.restarts_total.saturating_add(1);
+                    }
+                    state.last_takeover_at_ms = Some(now);
+                    Ok(())
+                })?;
                 log_event(
-                    "takeover.skipped",
-                    json!({ "reason": "launch_in_progress", "message": message }),
+                    if restarting {
+                        "takeover.restart_requested"
+                    } else {
+                        "takeover.attach_requested"
+                    },
+                    json!({ "debugPort": actual_port, "restarting": restarting }),
                 );
+                if restarting {
+                    quiesce_desktop_app(&app_dir, &instance, actual_port, manual, pause_revision)?;
+                    check(&AppProbe::NotRunning)?;
+                }
+                with_inner(|state| state.check_pause(&instance, pause_revision, manual))
+            };
+            if let Err(reason) = prepare() {
+                with_inner(|state| {
+                    state.cdp_miss_streak = 0;
+                    if state.state == "taking_over" {
+                        state.state = "probing";
+                    }
+                    state.last_reason = Some(reason.to_string());
+                });
+                log_event("takeover.skipped", json!({ "reason": reason, "pid": instance.pid }));
                 return;
             }
-        };
-        let latest = StatusStore::default().load_latest().ok().flatten();
-        let Some(app_dir) = resolve_app_dir(latest.as_ref()) else {
-            log_event("takeover.skipped", json!({ "reason": "probe_unknown" }));
-            return;
-        };
-        let check = |expected: &AppProbe| -> Result<(), &'static str> {
-            let fresh = collect_inputs().map_err(|_| "probe_unknown")?;
-            recheck_takeover(&fresh, expected, actual_port, restarting, manual)?;
-            // 活动检测可能遍历大量文件，在动作前最后确认端口与内存会话。
-            check_live_connection(actual_port, restarting, manual)?;
-            #[cfg(windows)]
-            if !codex_plus_core::auto_takeover::windows_takeover_port_matches(
-                &app_dir,
-                actual_port,
-                (!restarting).then_some(&instance),
-            ) {
-                return Err("listener_changed");
-            }
-            Ok(())
-        };
-        let prepare = || -> Result<(), &'static str> {
-            check(&AppProbe::Running(instance.clone()))?;
-            let now = now_ms();
-            let started = Instant::now();
-            with_inner(|state| -> Result<(), &'static str> {
-                state.check_pause(&instance, pause_revision, manual)?;
-                if std::mem::take(&mut state.restart_unconfirmed) {
-                    state.consecutive_failures = state.consecutive_failures.saturating_add(1);
-                }
-                state.cdp_miss_streak = 0;
-                state.our_launch_at = Some(started);
-                state.last_attempt = Some(started);
-                state.state = "taking_over";
-                state.last_reason = Some("takeover".to_string());
-                if restarting {
-                    push_restart(&mut state.restart_history_ms, now);
-                    state.restarts_total = state.restarts_total.saturating_add(1);
-                }
-                state.last_takeover_at_ms = Some(now);
-                Ok(())
-            })?;
-            log_event(
-                if restarting {
-                    "takeover.restart_requested"
+            let request = crate::commands::LaunchRequest {
+                app_path: app_dir.to_string_lossy().to_string(),
+                debug_port: if restarting {
+                    codex_plus_core::ports::select_packaged_codex_debug_port(actual_port)
                 } else {
-                    "takeover.attach_requested"
+                    actual_port
                 },
-                json!({ "debugPort": actual_port, "restarting": restarting }),
-            );
-            if restarting {
-                quiesce_desktop_app(&app_dir, &instance, actual_port, manual, pause_revision)?;
-                check(&AppProbe::NotRunning)?;
+                helper_port: codex_plus_core::ports::select_platform_loopback_port(57321),
+                sync_active_relay: true,
+            };
+            let debug_port = request.debug_port;
+            if let Err(reason) = with_inner(|state| state.check_pause(&instance, pause_revision, manual)) {
+                log_event("takeover.skipped", json!({ "reason": reason, "pid": instance.pid }));
+                return;
             }
-            with_inner(|state| state.check_pause(&instance, pause_revision, manual))
-        };
-        if let Err(reason) = prepare() {
-            with_inner(|state| {
-                state.cdp_miss_streak = 0;
-                if state.state == "taking_over" {
-                    state.state = "probing";
+            let result = crate::commands::run_auto_takeover_launch(request, restarting);
+            drop(launch_guard);
+            match result {
+                Ok(()) => {
+                    let finished = Instant::now();
+                    with_inner(|state| {
+                        if restarting {
+                            // 启动命令成功只说明 App 拉起来了；等探测确认已接管再清退避，
+                            // 并以结束时刻重锚退避起点，避免启动本身耗时就把退避窗耗光（#3347）。
+                            state.restart_unconfirmed = true;
+                            state.last_attempt = Some(finished);
+                        } else {
+                            state.consecutive_failures = 0;
+                        }
+                        state.last_success = Some(finished);
+                        state.our_launch_at = Some(finished);
+                        state.state = "probing";
+                        state.last_error = None;
+                    });
+                    log_event(
+                        if restarting {
+                            "takeover.ready"
+                        } else {
+                            "takeover.attached"
+                        },
+                        json!({ "debugPort": debug_port, "restarting": restarting }),
+                    );
                 }
-                state.last_reason = Some(reason.to_string());
-            });
-            log_event("takeover.skipped", json!({ "reason": reason, "pid": instance.pid }));
-            return;
-        }
-        let request = crate::commands::LaunchRequest {
-            app_path: app_dir.to_string_lossy().to_string(),
-            debug_port: if restarting {
-                codex_plus_core::ports::select_packaged_codex_debug_port(actual_port)
-            } else {
-                actual_port
-            },
-            helper_port: codex_plus_core::ports::select_platform_loopback_port(57321),
-            sync_active_relay: true,
-        };
-        let debug_port = request.debug_port;
-        if let Err(reason) = with_inner(|state| state.check_pause(&instance, pause_revision, manual)) {
-            log_event("takeover.skipped", json!({ "reason": reason, "pid": instance.pid }));
-            return;
-        }
-        let result = crate::commands::run_auto_takeover_launch(request, restarting);
-        drop(guard);
-        match result {
-            Ok(()) => {
-                let finished = Instant::now();
-                with_inner(|state| {
-                    if restarting {
-                        // 启动命令成功只说明 App 拉起来了；等探测确认已接管再清退避，
-                        // 并以结束时刻重锚退避起点，避免启动本身耗时就把退避窗耗光（#3347）。
-                        state.restart_unconfirmed = true;
-                        state.last_attempt = Some(finished);
-                    } else {
-                        state.consecutive_failures = 0;
-                    }
-                    state.last_success = Some(finished);
-                    state.our_launch_at = Some(finished);
-                    state.state = "probing";
-                    state.last_error = None;
-                });
-                log_event(
-                    if restarting {
-                        "takeover.ready"
-                    } else {
-                        "takeover.attached"
-                    },
-                    json!({ "debugPort": debug_port, "restarting": restarting }),
-                );
+                Err(error) => {
+                    let failures = with_inner(|state| {
+                        state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+                        state.last_failure = Some(Instant::now());
+                        state.last_error = Some(error.clone());
+                        state.state = "degraded";
+                        state.consecutive_failures
+                    });
+                    log_event(
+                        "takeover.degraded",
+                        json!({
+                            "message": error,
+                            "consecutiveFailures": failures,
+                            "backoffMs": backoff_delay_ms(failures),
+                        }),
+                    );
+                }
             }
-            Err(error) => {
-                let failures = with_inner(|state| {
-                    state.consecutive_failures = state.consecutive_failures.saturating_add(1);
-                    state.last_failure = Some(Instant::now());
-                    state.last_error = Some(error.clone());
-                    state.state = "degraded";
-                    state.consecutive_failures
-                });
-                log_event(
-                    "takeover.degraded",
-                    json!({
-                        "message": error,
-                        "consecutiveFailures": failures,
-                        "backoffMs": backoff_delay_ms(failures),
-                    }),
-                );
-            }
-        }
     });
+    match spawned {
+        Ok(_) => true,
+        Err(error) => {
+            release_takeover();
+            log_event(
+                "takeover.worker_start_failed",
+                json!({ "message": error.to_string() }),
+            );
+            false
+        }
+    }
 }
 
 // ---------------------------------------------------------------- 跳过标记
@@ -1090,6 +1144,16 @@ mod tests {
         assert_eq!(backoff_anchor(Some(started), None), Some(started));
         assert_eq!(backoff_anchor(None, Some(now)), Some(now));
         assert_eq!(backoff_anchor(None, None), None);
+    }
+
+    #[test]
+    fn takeover_claim_is_exclusive_until_the_worker_releases_it() {
+        let mut state = Inner::default();
+        assert!(claim_takeover_in_state(&mut state));
+        assert!(!claim_takeover_in_state(&mut state));
+        assert!(state.takeover_in_flight);
+        state.takeover_in_flight = false;
+        assert!(claim_takeover_in_state(&mut state));
     }
 
     #[test]

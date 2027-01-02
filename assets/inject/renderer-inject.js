@@ -59047,6 +59047,46 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
     return [...current, "persistent"];
   }
 
+  /** 根据已打开的滑块开关修复旧版本地档位列表，避免开关和列表在升级后分裂。 */
+  function codexPlusFeatureLabRepairLocalReasoningEfforts(atoms) {
+    if (!atoms || typeof atoms !== "object") return null;
+    let next = atoms["enabled-reasoning-efforts"];
+    if (!Array.isArray(next)) return null;
+    if (atoms["show-ultra-in-model-picker-slider"] === true) {
+      next = codexPlusFeatureLabEnsureUltraInReasoningEfforts(next) || next;
+    }
+    if (atoms["show-persistent-in-model-picker-slider"] === true) {
+      next = codexPlusFeatureLabEnsurePersistentInReasoningEfforts(next) || next;
+    }
+    return next === atoms["enabled-reasoning-efforts"] ? null : next;
+  }
+
+  /** 虚拟账号使用账号级可见性。旧的 migrated/default 基线缺少新档位时按已打开的开关补齐。 */
+  async function codexPlusFeatureLabRepairAccountReasoningEfforts(atoms, accountVisibility) {
+    if (
+      accountVisibility?.active !== true
+      || !accountVisibility.visibility
+      || accountVisibility.visibility.source === "user"
+    ) return accountVisibility;
+    const enabled = Array.isArray(accountVisibility.visibility.enabled)
+      ? accountVisibility.visibility.enabled
+      : [];
+    const patch = {};
+    if (atoms?.["show-ultra-in-model-picker-slider"] === true && !enabled.includes("ultra")) {
+      patch.ultra = true;
+    }
+    if (atoms?.["show-persistent-in-model-picker-slider"] === true && !enabled.includes("persistent")) {
+      patch.persistent = true;
+    }
+    if (!Object.keys(patch).length) return accountVisibility;
+    try {
+      const visibility = await codexPlusFeatureLabUpdateAccountReasoningEffortVisibility({ patch });
+      return { active: true, visibility };
+    } catch {
+      return accountVisibility;
+    }
+  }
+
   /** 从 plugin/list 与 plugin/installed 汇总 openai-bundled 市场里的插件状态。 */
   function codexPlusFeatureLabIndexBundledPlugins(listResult, installedResult) {
     const map = new Map();
@@ -60542,6 +60582,20 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
               } catch {}
             }
           }
+          if (nextValue === true && state.accountVisibility?.active === true) {
+            const effort = spec.key === "show-ultra-in-model-picker-slider" ? "ultra" : "persistent";
+            const enabled = Array.isArray(state.accountVisibility.visibility?.enabled)
+              ? state.accountVisibility.visibility.enabled
+              : [];
+            if (!enabled.includes(effort)) {
+              try {
+                const visibility = await codexPlusFeatureLabUpdateAccountReasoningEffortVisibility({
+                  patch: { [effort]: true },
+                });
+                state.accountVisibility = { active: true, visibility };
+              } catch {}
+            }
+          }
           if (typeof codexPlusStatsigSetUltraSliderEnabled === "function") {
             codexPlusStatsigSetUltraSliderEnabled(ultraEnabled);
           }
@@ -60738,6 +60792,15 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
           codexPlusFeatureLabReadAccountReasoningEffortVisibility(),
         ]);
         state.atoms = atoms || {};
+        if (codexPlusFeatureLabLastPersistedAtomsReadOk) {
+          const repaired = codexPlusFeatureLabRepairLocalReasoningEfforts(state.atoms);
+          if (repaired) {
+            try {
+              await codexPlusFeatureLabWritePersistedAtom("enabled-reasoning-efforts", repaired);
+              state.atoms["enabled-reasoning-efforts"] = repaired;
+            } catch {}
+          }
+        }
         if (codexPlusFeatureLabLastPersistedAtomsReadOk && typeof codexPlusStatsigSetUltraSliderEnabled === "function") {
           codexPlusStatsigSetUltraSliderEnabled(state.atoms["show-ultra-in-model-picker-slider"] === true);
         }
@@ -60745,7 +60808,10 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
           codexPlusStatsigSetPersistentSliderEnabled(state.atoms["show-persistent-in-model-picker-slider"] === true);
         }
         state.miniOpen = miniOpen;
-        state.accountVisibility = accountVisibility;
+        state.accountVisibility = await codexPlusFeatureLabRepairAccountReasoningEfforts(
+          state.atoms,
+          accountVisibility,
+        );
         state.accountId = codexPlusFeatureLabDetectAccountId();
         state.loading = false;
         setStatus("");
