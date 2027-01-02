@@ -6220,17 +6220,26 @@ pub fn save_group_for_checked(
 ) -> anyhow::Result<(GatewaySettings, String)> {
     store.update(|gateway| {
         if let Some(original) = original {
-            let groups = agent
-                .map(str::trim)
-                .filter(|agent| !agent.is_empty())
-                .and_then(|agent| gateway.agent_groups.get(group_owner(agent)))
-                .unwrap_or(&gateway.groups);
+            let groups = editable_groups(gateway, agent);
             if input.id.trim() != original.id || !groups.contains(original) {
                 bail!("模型组已变化，请重新打开后再编辑");
             }
         }
         save_group_in(gateway, agent, input)
     })
+}
+
+/// 编辑器读取的组必须和写入目标使用同一套路由范围。统一路由开启后，
+/// 即使传入的 Agent 已经有历史独立副本，也只能校验共享组。
+fn editable_groups<'a>(gateway: &'a GatewaySettings, agent: Option<&str>) -> &'a [GatewayGroup] {
+    match agent.map(str::trim).filter(|agent| !agent.is_empty()) {
+        Some(agent) if !gateway.unified_routing => gateway
+            .agent_groups
+            .get(group_owner(agent))
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| gateway.shared_groups()),
+        _ => gateway.shared_groups(),
+    }
 }
 
 /// 要改的那份路由组里按 id 找组。
@@ -6475,7 +6484,7 @@ fn save_group_in(
         bail!("模型组至少要有一个成员");
     }
     let owner = agent.map(str::trim).filter(|id| !id.is_empty()).map(group_owner);
-    let groups = owner.and_then(|id| gateway.agent_groups.get(id)).unwrap_or(&gateway.groups);
+    let groups = editable_groups(gateway, owner);
     let existing = groups.iter().find(|known| known.id == id);
     let shared_with = match &input.shared_with {
         Some(targets) => group_share_targets(owner, targets)?,
@@ -7010,6 +7019,42 @@ mod tests {
         assert!(gateway.auto_groups["new-model"].hidden);
         let gateway = set_auto_group_enabled(&store, "new-model", true).unwrap();
         assert!(!gateway.auto_groups.contains_key("new-model"));
+    }
+
+    #[test]
+    fn unified_group_edit_uses_shared_group_even_with_an_old_agent_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = GatewayStore::at(temp.path().join("gateway.json"));
+        let shared = GatewayGroup {
+            id: "daily".into(),
+            name: "Shared daily".into(),
+            members: vec![GroupMember { model: "provider/shared".into(), weight: 1 }],
+            ..GatewayGroup::default()
+        };
+        let old_copy = GatewayGroup {
+            id: "daily".into(),
+            name: "Old codex copy".into(),
+            members: vec![GroupMember { model: "provider/old".into(), weight: 1 }],
+            ..GatewayGroup::default()
+        };
+        store.update(|gateway| {
+            gateway.unified_routing = true;
+            gateway.groups.push(shared.clone());
+            gateway.agent_groups.insert("codex".into(), vec![old_copy.clone()]);
+            Ok(())
+        }).unwrap();
+
+        let input = GroupInput {
+            id: "daily".into(),
+            name: "Updated shared".into(),
+            members: vec![GroupMember { model: "provider/new".into(), weight: 2 }],
+            ..GroupInput::default()
+        };
+        let (saved, id) = save_group_for_checked(&store, Some("codex"), &input, Some(&shared)).unwrap();
+        assert_eq!(id, "daily");
+        assert_eq!(saved.groups[0].name, "Updated shared");
+        assert_eq!(saved.groups[0].members[0].model, "provider/new");
+        assert_eq!(saved.agent_groups["codex"][0], old_copy);
     }
 
     #[test]

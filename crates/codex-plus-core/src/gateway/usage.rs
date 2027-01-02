@@ -69,6 +69,13 @@ fn is_zero(value: &u64) -> bool {
 impl UsageCounts {
     fn normalize_cached_input(&mut self) {
         self.input_tokens = input_including_cache(self.input_tokens, self.cached_tokens);
+        // `cached_tokens_known_calls` was persisted before its input-token
+        // denominator was added.  Those rows otherwise combine the old
+        // cached-token numerator with only the new requests' denominator and
+        // can display a hit rate above 100%.
+        if self.cached_tokens_known_calls > 0 && self.cached_tokens_known_input_tokens == 0 {
+            self.cached_tokens_known_input_tokens = self.input_tokens;
+        }
     }
 
     fn add(&mut self, other: &UsageCounts) {
@@ -814,7 +821,7 @@ fn usage_row(entry: &RequestLogEntry) -> Option<UsageRow> {
             cache_write_tokens: usage.cache_write_tokens,
             cached_tokens_known_calls: u64::from(usage.cached_tokens_known),
             cached_tokens_known_input_tokens: if usage.cached_tokens_known {
-                usage.input_tokens
+                input_including_cache(usage.input_tokens, usage.cached_tokens)
             } else {
                 0
             },
@@ -1412,6 +1419,42 @@ mod tests {
         assert_eq!(saved["days"][&day][0]["inputTokens"], total);
         assert_eq!(saved["days"][&day][0]["futureField"], 11);
         assert_eq!(saved["hourly"][&day][hour.to_string()]["inputTokens"], total);
+    }
+
+    #[test]
+    fn legacy_known_cache_calls_backfill_the_new_input_denominator() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = UsageStore::at(temp.path().join("gateway-usage.json"));
+        let request = entry(Some("opencode"), "ds", 117_609, 3155, 433_920);
+        let (day, hour) = local_day_and_hour(request.timestamp_ms).unwrap();
+        let legacy = serde_json::json!({
+            "days": {day.clone(): [{
+                "agent": "opencode", "providerId": "ds", "provider": "DS",
+                "model": request.usage_model(), "calls": 9, "inputTokens": 117609,
+                "outputTokens": 3155, "cachedTokens": 433920,
+                "cachedTokensKnownCalls": 9
+            }]},
+            "hourly": {day.clone(): {hour.to_string(): {
+                "calls": 9, "inputTokens": 117609, "outputTokens": 3155,
+                "cachedTokens": 433920, "cachedTokensKnownCalls": 9
+            }}}
+        });
+        std::fs::write(&store.path, legacy.to_string()).unwrap();
+
+        let summary = store.summary(&day, Some(1), &GatewaySettings::default()).unwrap();
+        let expected_input = 117_609 + 433_920;
+        assert_eq!(summary.totals.input_tokens, expected_input);
+        assert_eq!(summary.totals.cached_tokens_known_calls, 9);
+        assert_eq!(summary.totals.cached_tokens_known_input_tokens, expected_input);
+        assert_eq!(summary.hours.unwrap()[0].counts.cached_tokens_known_input_tokens, expected_input);
+
+        // The in-memory migration is idempotent and a subsequent request keeps
+        // the repaired denominator instead of losing the old calls.
+        record_entry_in(&store, &request).unwrap();
+        let summary = store.summary(&day, Some(1), &GatewaySettings::default()).unwrap();
+        assert_eq!(summary.totals.cached_tokens_known_calls, 10);
+        assert_eq!(summary.totals.cached_tokens_known_input_tokens, expected_input * 2);
+        assert!(summary.totals.cached_tokens <= summary.totals.cached_tokens_known_input_tokens);
     }
 
     #[test]

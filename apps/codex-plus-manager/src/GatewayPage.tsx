@@ -285,7 +285,9 @@ function RoutingSettings({ payload, busy, run, viewSwitch, onManageProviders }: 
   const current = editing
     ? agentViews.find(view => view.agent === editing.agent) ?? null
     : agentViews.find(view => view.agent === agentPick) ?? agentViews[0] ?? null;
-  const agent = editing ? editing.agent : current?.agent;
+  const selectedAgent = editing ? editing.agent : current?.agent;
+  // 统一路由的组保存在共享范围，编辑器和保存命令不能再按当前 Agent 取独立副本。
+  const agent = unified ? undefined : selectedAgent;
   const unavailable = current?.unavailable ?? NO_UNAVAILABLE;
   const ownGroups = unified ? (payload?.groups ?? []) : (current?.groups ?? payload?.groups ?? []);
   const original = editing?.group;
@@ -313,10 +315,10 @@ function RoutingSettings({ payload, busy, run, viewSwitch, onManageProviders }: 
   }, []);
   // 成员的供应商、显示名、状态、耗时每份数据只算一次（打字搜索、展开折叠不重算），卡片按它判断要不要重渲染。
   const views = useMemo(
-    () => memberViews(agent ? payloadForAgent(payload, agent) : payload, [...ownGroups, ...(payload?.autoGroups ?? [])]),
+    () => memberViews(selectedAgent ? payloadForAgent(payload, selectedAgent) : payload, [...ownGroups, ...(payload?.autoGroups ?? [])]),
     // minute 只用来触发重算。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [payload, agent, ownGroups, minute],
+    [payload, selectedAgent, ownGroups, minute],
   );
   const matchesGroup = (group: GatewayGroupEntry, identifier: string) => {
     if (!searching) return true;
@@ -377,7 +379,7 @@ function RoutingSettings({ payload, busy, run, viewSwitch, onManageProviders }: 
         {hasAnyGroups || query ? (
           <CxSearch className="cx-search gw-models-search" onQuery={setQuery} placeholder={t("搜索组或模型")} query={query} />
         ) : null}
-        <button className="cx-primary" disabled={busy !== null || !payload} onClick={() => setEditing({ agent, group: null })} type="button">
+        <button className="cx-primary" disabled={busy !== null || !payload} onClick={() => setEditing({ agent: selectedAgent, group: null })} type="button">
           <Plus />
           {t("新建组")}
         </button>
@@ -406,7 +408,7 @@ function RoutingSettings({ payload, busy, run, viewSwitch, onManageProviders }: 
         <div className="gw-card gw-empty">
           <strong>{t("还没有自己建的组")}</strong>
           <span>{t("比如把两家的同一个模型编成「依次」组：第一家出错自动换第二家；或者把几个便宜模型编成「轮换」组分摊用量。")}</span>
-          <button className="cx-secondary" disabled={busy !== null} onClick={() => setEditing({ agent, group: null })} type="button">
+          <button className="cx-secondary" disabled={busy !== null} onClick={() => setEditing({ agent: selectedAgent, group: null })} type="button">
             <Plus />
             {t("新建组")}
           </button>
@@ -426,7 +428,7 @@ function RoutingSettings({ payload, busy, run, viewSwitch, onManageProviders }: 
             onDelete={() => void remove(group)}
             onEdit={() => {
               if (received) setAgentPick(source);
-              setEditing({ agent: received ? source : agent, group });
+              setEditing({ agent: received ? source : selectedAgent, group });
             }}
             onReorder={(models) => run(`group:${group.id}`, "reorder_gateway_group_members", { id: group.id, models, agent }, t("调整顺序"), true)}
             onToggleEnabled={() => void run(`group:${group.id}`, "set_gateway_group_enabled", { id: group.id, enabled: Boolean(group.disabled), agent }, t("保存组"), true)}
@@ -512,7 +514,7 @@ function RoutingSettings({ payload, busy, run, viewSwitch, onManageProviders }: 
           group={editing.group}
           targetChanged={targetChanged}
           onCancel={() => setEditing(null)}
-          onManageProviders={onManageProviders ? () => onManageProviders(agent) : undefined}
+          onManageProviders={onManageProviders ? () => onManageProviders(selectedAgent) : undefined}
           onSave={async (input) => {
             if (targetChanged || busy !== null) return;
             // 编辑器不管「隐藏成员」和手动选中的成员：沿用卡片上已有的。

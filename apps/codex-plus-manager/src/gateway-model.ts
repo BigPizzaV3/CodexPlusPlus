@@ -2379,14 +2379,17 @@ export function formatMoney(amount: number, currency: string): string {
 
 /** 缓存命中率（命中的输入 / 全部输入），没有输入时为 null。 */
 export function cacheHitRate(counts: UsageCounts): number | null {
+  const ratio = (input: number) => input > 0
+    ? Math.min(1, Math.max(0, counts.cachedTokens / input))
+    : null;
   if (counts.cachedTokensKnownCalls !== undefined) {
     if (counts.cachedTokensKnownCalls === 0 && counts.calls > 0) return null;
     if (counts.cachedTokensKnownCalls > 0) {
       const input = counts.cachedTokensKnownInputTokens ?? 0;
-      return input > 0 ? counts.cachedTokens / input : null;
+      return ratio(input);
     }
   }
-  return counts.inputTokens > 0 ? counts.cachedTokens / counts.inputTokens : null;
+  return ratio(counts.inputTokens);
 }
 
 /** 输入中没有缓存的部分。缓存写入已经包含在 inputTokens 里。 */

@@ -801,6 +801,10 @@ test("用量格式：token 缩写、货币、命中率、横轴标签", async ()
     calls: 3, errors: 0, inputTokens: 300, outputTokens: 0, cachedTokens: 80,
     cachedTokensKnownCalls: 2, cachedTokensKnownInputTokens: 100, reasoningTokens: 0,
   }), 0.8);
+  assert.equal(cacheHitRate({
+    calls: 2, errors: 0, inputTokens: 200, outputTokens: 0, cachedTokens: 300,
+    cachedTokensKnownCalls: 2, cachedTokensKnownInputTokens: 100, reasoningTokens: 0,
+  }), 1, "异常历史数据也不能显示超过 100%");
   assert.equal(uncachedInputTokens({ calls: 1, errors: 0, inputTokens: 100, outputTokens: 0, cachedTokens: 80, cacheWriteTokens: 10, reasoningTokens: 0 }), 10);
   assert.equal(uncachedInputTokens({
     calls: 2, errors: 0, inputTokens: 200, outputTokens: 0, cachedTokens: 80,
