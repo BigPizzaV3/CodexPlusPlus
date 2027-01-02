@@ -3787,8 +3787,10 @@ pub struct ProxySessionHeaders<'a> {
 pub const CODEX_CLIENT_IDENTITY_HEADERS: &[&str] = &[
     "originator",
     "x-codex-beta-features",
+    "x-codex-window-id",
     "x-codex-turn-metadata",
     "x-codex-parent-thread-id",
+    "x-client-request-id",
     "x-openai-subagent",
 ];
 
