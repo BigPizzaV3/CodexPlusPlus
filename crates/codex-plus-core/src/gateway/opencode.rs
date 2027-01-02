@@ -215,7 +215,7 @@ pub(crate) fn has_opencode_go_hy4_identity(entry: &Value) -> bool {
 }
 
 /// OpenCode Go 的 DeepSeek 旧元数据可能带上游已不支持的 `medium`。
-/// 只有发现不受支持的档位时才换成内置能力表，保留用户自定义的有效子集。
+/// 只有发现不受支持的档位时才换成内置能力表，并保留客户端专用的 `persistent` 模式。
 pub(crate) fn normalize_deepseek_reasoning_metadata(relay: &mut RelayProfile) {
     if plan_of(source_base_url(relay)) != Some(Plan::Go) {
         return;
@@ -262,21 +262,47 @@ pub(crate) fn normalize_deepseek_reasoning_metadata(relay: &mut RelayProfile) {
                     .is_some_and(|known| known.eq_ignore_ascii_case(effort))
             })
         };
+        let current_levels = entry
+            .get("supported_reasoning_levels")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let has_persistent = current_levels.iter().any(|level| {
+            level
+                .get("effort")
+                .and_then(Value::as_str)
+                .is_some_and(|effort| effort.eq_ignore_ascii_case("persistent"))
+        });
         let has_unsupported_level = entry
             .get("supported_reasoning_levels")
             .and_then(Value::as_array)
-            .is_some_and(|levels| {
-                levels.iter().any(|level| {
+            .is_none_or(|levels| {
+                levels.is_empty()
+                    || levels.iter().any(|level| {
+                        level
+                            .get("effort")
+                            .and_then(Value::as_str)
+                            .is_none_or(|effort| !supported(effort))
+                    })
+            });
+        if has_unsupported_level {
+            let mut normalized_levels = canonical_levels.clone();
+            if has_persistent
+                && !normalized_levels.iter().any(|level| {
                     level
                         .get("effort")
                         .and_then(Value::as_str)
-                        .is_none_or(|effort| !supported(effort))
+                        .is_some_and(|effort| effort.eq_ignore_ascii_case("persistent"))
                 })
-            });
-        if has_unsupported_level {
+            {
+                normalized_levels.push(json!({
+                    "effort": "persistent",
+                    "description": "Keep working on long-running tasks"
+                }));
+            }
             entry.insert(
                 "supported_reasoning_levels".into(),
-                Value::Array(canonical_levels.clone()),
+                Value::Array(normalized_levels),
             );
             changed = true;
         }
@@ -870,6 +896,41 @@ pub fn base_url_of(id: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn deepseek_go_normalization_preserves_persistent_client_mode() {
+        let mut relay = RelayProfile {
+            base_url: "https://opencode.ai/zen/go/v1".into(),
+            model_metadata: json!({
+                "deepseek-v4.1-flash": {
+                    "default_reasoning_level": "high",
+                    "supported_reasoning_levels": [
+                        {"effort": "low"},
+                        {"effort": "high"},
+                        {"effort": "max"},
+                        {"effort": "persistent"}
+                    ]
+                }
+            })
+            .to_string(),
+            ..RelayProfile::default()
+        };
+
+        normalize_deepseek_reasoning_metadata(&mut relay);
+
+        let metadata: Value = serde_json::from_str(&relay.model_metadata).unwrap();
+        let levels = metadata["deepseek-v4.1-flash"]["supported_reasoning_levels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|level| level["effort"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(levels, ["low", "high", "max", "persistent"]);
+        assert_eq!(
+            metadata["deepseek-v4.1-flash"]["default_reasoning_level"],
+            "high"
+        );
+    }
 
     fn catalog() -> Value {
         json!({

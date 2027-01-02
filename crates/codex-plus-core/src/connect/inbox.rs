@@ -248,7 +248,12 @@ pub(super) struct Inbox {
 
 impl Inbox {
     pub(super) fn create(workspace: &Path) -> anyhow::Result<Self> {
-        let root = workspace.canonicalize().context("无法读取微信工作目录")?;
+        // `canonicalize` 在 Windows 上可能返回 `\\?\` verbatim 路径。该目录会作为
+        // `localImage` 交给 Codex app-server，外部进程的只读沙箱不识别这种前缀。
+        // 保留 canonicalize 的安全校验，同时把路径恢复为普通 Win32 形式。
+        let root = crate::paths::strip_verbatim_prefix(
+            &workspace.canonicalize().context("无法读取微信工作目录")?,
+        );
         let mut parents = vec![Directory::open(&root)?];
         for name in [".codex-plus", "weixin", "inbox"] {
             let parent = parents.last().unwrap();
@@ -324,7 +329,7 @@ impl Inbox {
         let mut files = Vec::new();
         for attachment in attachments {
             let parent = attachment.path.parent().context("附件缺少收件目录")?;
-            if parent.canonicalize()? != self.path() {
+            if crate::paths::strip_verbatim_prefix(&parent.canonicalize()?) != self.path() {
                 bail!("附件不属于本次收件目录");
             }
             let name = attachment
