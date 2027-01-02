@@ -21,6 +21,11 @@ const RETAINED_BACKUP_MANIFESTS: usize = 10;
 /// 按时长而不是只按份数：一次批量删除几十个会话时，同一次操作的备份必须全部保留。
 const BACKUP_RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
 
+fn normalize_existing_path(path: &Path) -> PathBuf {
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    codex_plus_core::paths::strip_verbatim_prefix(&path)
+}
+
 #[derive(Debug, Clone)]
 pub struct BackupStore {
     root: PathBuf,
@@ -403,9 +408,12 @@ impl BackupStore {
             part.session_id = Some(session_id.into());
             let db_path = PathBuf::from(backup["source_db"].as_str().context("missing backup DB path")?);
             part.db_path = db_path.to_str().map(str::to_owned);
+            let normalized_db_path = normalize_existing_path(&db_path);
             ensure!(
                 db_path.is_absolute() && checked_entry(&db_path, false)?.is_some()
-                    && allowed_db_paths.iter().any(|path| path == &db_path),
+                    && allowed_db_paths
+                        .iter()
+                        .any(|path| normalize_existing_path(path) == normalized_db_path),
                 "backup database is missing or not allowed"
             );
             crate::storage::validate_restore_backup(&backup)?;
