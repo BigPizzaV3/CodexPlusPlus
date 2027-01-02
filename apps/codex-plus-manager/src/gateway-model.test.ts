@@ -693,8 +693,12 @@ test("供应商表单：多 Key 每行一个；本机服务预填 Key；编辑�
   assert.equal(providerDraftFromEntry({ ...payload().pool[0], multiAgent: "v1" }).multiAgent, "v1");
   assert.equal(providerInput({ ...editing, multiAgent: "v1" }).multiAgent, "v1");
   assert.equal(providerInput({ ...editing, multiAgent: "invalid" }).multiAgent, "");
-  assert.equal(validateProviderDraft({ ...editing, proxy: "127.0.0.1:7890" }, true), "代理地址要写成 http://主机:端口（也支持 https:// 与 socks5://）");
-  assert.equal(validateProviderDraft({ ...editing, proxy: "socks5://127.0.0.1:1080" }, true), null);
+  assert.equal(validateProviderDraft({ ...editing, proxy: "127.0.0.1:7890" }, true), "代理地址要写成 http://主机:端口（也支持 https://、SOCKS4/4A 与 SOCKS5/5H）");
+  for (const scheme of ["http", "https", "socks4", "socks4a", "socks5", "socks5h"]) {
+    assert.equal(validateProviderDraft({ ...editing, proxy: `${scheme}://127.0.0.1:1080` }, true), null);
+  }
+  const managed = providerDraftFromEntry({ ...payload().pool[0], proxy: "direct", effectiveProxy: "https://b.test", proxyProfileId: "b" });
+  assert.equal(managed.proxy, "direct");
   assert.deepEqual(providerInput({ ...editing, priceInput: "2", priceCached: "0.5", priceOutput: "abc" }).price, { currency: "CNY", input: 2, cachedInput: 0.5, output: 0 });
 });
 

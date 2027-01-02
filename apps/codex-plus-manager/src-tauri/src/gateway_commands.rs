@@ -21,8 +21,8 @@ use codex_plus_core::gateway::model_sync;
 use codex_plus_core::gateway::native_models;
 use codex_plus_core::gateway::usage::{local_day, sessions::SessionUsage, shift_day, usage_range};
 use codex_plus_core::gateway::store::{
-    group_owner, AgentBinding, GatewayGroup, GatewaySettings, GatewayStore, KeyRotationMode,
-    MultiAgentRouting, new_client_token,
+    group_owner, AgentBinding, GatewayGroup, GatewayOutboundProxySettings, GatewayProxyProfile,
+    GatewaySettings, GatewayStore, KeyRotationMode, MultiAgentRouting, new_client_token,
 };
 use codex_plus_core::settings::{BackendSettings, RelayProfile, RelayProtocol, SettingsStore};
 use codex_plus_core::tools::ToolId;
@@ -82,6 +82,10 @@ pub struct GatewayPoolEntry {
     pub reset_credits: Option<codex_plus_core::gateway::reset_credits::ResetCreditsView>,
     /// 网关供应商单独走的 HTTP 代理（空串表示不单独走代理）。
     pub proxy: String,
+    /// 叠加档案接线后的地址，仅用于展示和识别运行时配置。
+    pub effective_proxy: String,
+    /// 总览接线到的代理档案 id；`direct` 为明确直连，空串为未接管。
+    pub proxy_profile_id: String,
     /// 主动限速：每个 Key 每分钟最多请求数；None 表示不限。
     pub key_rpm: Option<u32>,
     /// 主动限速：每个 Key 同时进行的最多请求数；None 表示不限。
@@ -241,6 +245,15 @@ pub struct NativeAuthState {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GatewayProxyProfileView {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub no_proxy: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GatewayPayload {
     /// 绑定与选项；共享供应商单独放在 `pool`（不带 Key），这里的 `providers` 总是空的。
     pub gateway: GatewaySettings,
@@ -250,6 +263,9 @@ pub struct GatewayPayload {
     /// Codex 旧版供应商配置总开关；网关接入 Codex 时也受此保护。
     pub relay_profiles_enabled: bool,
     pub pool: Vec<GatewayPoolEntry>,
+    pub proxy_profiles: Vec<GatewayProxyProfileView>,
+    pub show_proxy_middleware: bool,
+    pub outbound_proxy: GatewayOutboundProxySettings,
     /// 共用的那份路由组（还没单独配置的 Agent 沿用它）。
     pub groups: Vec<GatewayGroup>,
     /// 各 Agent 自己的路由组（#2972）：已接入的在前。
@@ -396,7 +412,9 @@ fn pool_entry(
         subscription_until_ms: codex_plus_core::gateway::accounts::subscription_until_ms(relay),
         lent_to_codex: codex_plus_core::official_login::is_lent_to_codex(relay),
         reset_credits: codex_plus_core::gateway::reset_credits::cached(&relay.id),
-        proxy: relay.gateway_proxy.clone().unwrap_or_default(),
+        proxy: String::new(),
+        effective_proxy: relay.gateway_proxy.clone().unwrap_or_default(),
+        proxy_profile_id: String::new(),
         key_rpm: None,
         key_concurrency: None,
         strip_image_generation_tool: relay.strip_image_generation_tool,
@@ -577,6 +595,9 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
                     .then_some(provider.relay.anthropic_max_tokens)
             }),
             auto_compact: provider.auto_compact.clone(),
+            proxy: provider.proxy.clone(),
+            effective_proxy: gateway.effective_proxy_for_provider(provider).unwrap_or_default(),
+            proxy_profile_id: provider.proxy_profile_id.clone(),
             key_rpm: provider.key_rpm,
             key_concurrency: provider.key_concurrency,
             owner: codex_plus_core::gateway::codex_link::owner_of(provider),
@@ -730,6 +751,18 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
             choice.account_fingerprint.clear();
         }
     }
+    let proxy_profiles = gateway
+        .proxy_profiles
+        .iter()
+        .map(|profile| GatewayProxyProfileView {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            url: profile.url.clone(),
+            no_proxy: profile.no_proxy.clone(),
+        })
+        .collect();
+    let show_proxy_middleware = gateway.show_proxy_middleware;
+    let outbound_proxy = gateway.outbound_proxy.clone();
     GatewayPayload {
         image_options,
         image_auto,
@@ -740,6 +773,9 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
         codex_proxy_pending,
         relay_profiles_enabled: settings.relay_profiles_enabled,
         pool,
+        proxy_profiles,
+        show_proxy_middleware,
+        outbound_proxy,
         groups,
         agent_groups,
         auto_groups,
@@ -1408,6 +1444,58 @@ async fn run_provider_save(
 mod provider_save_tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn proxy_profile_commands_keep_the_independent_proxy_when_saving_prices() {
+        use codex_plus_core::gateway::store::{GatewayProvider, ProviderPrice};
+        const CHILD: &str = "CODEX_PLUS_TEST_PROXY_PROFILE_COMMANDS";
+        if std::env::var_os(CHILD).is_none() {
+            let temp = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "gateway_commands::provider_save_tests::proxy_profile_commands_keep_the_independent_proxy_when_saving_prices"])
+                .env(CHILD, "1")
+                .env("CODEX_HOME", temp.path().join("codex"))
+                .env("CODEX_PLUS_STATE_DIR", temp.path().join("state"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let mut provider = GatewayProvider::new(RelayProfile {
+            id: "priced".into(),
+            base_url: "https://api.test/v1".into(),
+            ..Default::default()
+        }, "test");
+        provider.proxy = "http://a.test:8080".into();
+        GatewayStore::default().save(&GatewaySettings {
+            providers: vec![provider],
+            ..Default::default()
+        }).unwrap();
+        tauri::async_runtime::block_on(async {
+            let profile = GatewayProxyProfile {
+                id: "b".into(), name: "B".into(), url: "http://b.test:8080".into(),
+                no_proxy: ".internal.test".into(),
+            };
+            let mut outbound = GatewayOutboundProxySettings::default();
+            outbound.plugin_git.profile_id = "b".into();
+            let saved = save_gateway_proxy_settings(None, Some(vec![profile]), Some(outbound)).await;
+            let saved = serde_json::to_value(saved).unwrap();
+            assert_eq!(saved["status"], "ok");
+            assert_eq!(saved["outboundProxy"]["pluginGit"]["profileId"], "b");
+            let wired = set_gateway_provider_proxy_profile("priced".into(), "b".into()).await;
+            let wired = serde_json::to_value(wired).unwrap();
+            assert_eq!(wired["pool"][0]["proxy"], "http://a.test:8080");
+            assert_eq!(wired["pool"][0]["effectiveProxy"], "http://b.test:8080");
+            let price = ProviderPrice { input: 5.0, currency: "USD".into(), ..Default::default() };
+            let priced = save_gateway_provider_extras("priced".into(), Some(price), None, None).await;
+            assert_eq!(serde_json::to_value(priced).unwrap()["status"], "ok");
+            let restored = set_gateway_provider_proxy_profile("priced".into(), String::new()).await;
+            let restored = serde_json::to_value(restored).unwrap();
+            assert_eq!(restored["pool"][0]["price"]["input"], 5.0);
+            assert_eq!(restored["pool"][0]["effectiveProxy"], "http://a.test:8080");
+        });
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn slow_provider_save_leaves_runtime_responsive() {
@@ -2784,13 +2872,65 @@ pub async fn save_gateway_provider_extras(
     model_prices: Option<
         std::collections::BTreeMap<String, codex_plus_core::gateway::store::ProviderPrice>,
     >,
-    proxy: String,
+    proxy: Option<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
     run_provider_save(move || {
         respond(
             "已保存。",
             "保存失败",
-            apply::set_provider_extras(&GatewayStore::default(), &id, price, model_prices, &proxy),
+            apply::update_provider_extras(&GatewayStore::default(), &id, price, model_prices, proxy.as_deref()),
+        )
+    })
+    .await
+}
+
+/// 保存总览的代理中间件开关与命名代理档案。
+#[tauri::command]
+pub async fn save_gateway_proxy_settings(
+    show: Option<bool>,
+    profiles: Option<Vec<GatewayProxyProfile>>,
+    outbound: Option<GatewayOutboundProxySettings>,
+) -> CommandResult<Option<GatewayPayload>> {
+    run_provider_save(move || {
+        respond(
+            "代理设置已保存。",
+            "保存代理设置失败",
+            apply::update_gateway_proxy_settings(&GatewayStore::default(), show, profiles, outbound),
+        )
+    })
+    .await
+}
+
+/// 把一个共享供应商接到直连、某个代理档案，或取消接管。
+#[tauri::command]
+pub async fn set_gateway_provider_proxy_profile(
+    id: String,
+    profile_id: String,
+) -> CommandResult<Option<GatewayPayload>> {
+    run_provider_save(move || {
+        respond(
+            "代理接线已保存。",
+            "保存代理接线失败",
+            apply::set_gateway_provider_proxy_profile(
+                &GatewayStore::default(),
+                &id,
+                &profile_id,
+            ),
+        )
+    })
+    .await
+}
+
+/// 保存 Dream Skin 社区、插件 Git 的独立代理接线，以及插件 Git 的 gh token 策略。
+#[tauri::command]
+pub async fn save_gateway_outbound_proxy_settings(
+    settings: GatewayOutboundProxySettings,
+) -> CommandResult<Option<GatewayPayload>> {
+    run_provider_save(move || {
+        respond(
+            "高级代理设置已保存。",
+            "保存高级代理设置失败",
+            apply::save_gateway_outbound_proxy_settings(&GatewayStore::default(), settings),
         )
     })
     .await

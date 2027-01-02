@@ -163,7 +163,7 @@ fn providers(relays: Vec<RelayProfile>) -> Vec<GatewayProvider> {
             context_window: None,
             max_output_tokens: None,
             model_max_output_tokens: Default::default(),
-            proxy: String::new(),
+            proxy: String::new(), proxy_profile_id: String::new(),
             key_rpm: None,
             key_concurrency: None,
             upstream_new: Vec::new(),

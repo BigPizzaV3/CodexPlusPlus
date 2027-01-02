@@ -52,7 +52,7 @@ export function syncProviderBalancePool(pool: GatewayPoolEntry[]) {
     const baseUrl = entry.baseUrl?.trim() ?? "";
     const revision = entry.balanceRevision;
     const identity = revision || [
-      entry.source, entry.linkedCodexRelay, entry.account, entry.official, entry.proxy,
+      entry.source, entry.linkedCodexRelay, entry.account, entry.official, entry.effectiveProxy ?? entry.proxy,
       entry.activeKeyId, entry.keyCount, entry.keys, entry.newapiAccess,
     ];
     const key = JSON.stringify([baseUrl, identity]);

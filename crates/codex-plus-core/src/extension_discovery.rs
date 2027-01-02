@@ -93,7 +93,10 @@ impl Endpoints {
                 Duration::from_secs(120),
             )
         } else {
-            Ok(reqwest::Client::builder().user_agent(agent).timeout(Duration::from_secs(30)).build()?)
+            crate::http_client::finish_proxied_client(
+                reqwest::Client::builder().user_agent(agent).timeout(Duration::from_secs(30)),
+                Some(&self.api),
+            )
         }
     }
 

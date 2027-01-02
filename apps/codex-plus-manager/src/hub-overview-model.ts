@@ -5,6 +5,7 @@ import {
   memberStatus,
   modelDisplay,
   providerEnabled,
+  proxyDisplayAddress,
   type GatewayPayload,
   type MemberStatus,
   type RouteRecordView,
@@ -33,9 +34,16 @@ export type HubProviderNode = {
   status: MemberStatus;
   /** 今日调用次数，读不到用量时为 null。 */
   calls: number | null;
+  proxyProfileId?: string;
 };
 
 export type HubLink = { from: string; to: string; tone: "live" | "idle" | "direct" | "warn" | "off"; weight: number };
+
+export type HubProxyNode = {
+  id: string;
+  name: string;
+  endpoint: string;
+};
 
 export type HubFeedItem = {
   agent: string;
@@ -46,6 +54,16 @@ export type HubFeedItem = {
   result: "answered" | "rerouted" | "failed" | "cooling" | "busy";
   finishedAtMs: number;
 };
+
+export function hubProxyNodes(payload: GatewayPayload | null): HubProxyNode[] {
+  const profiles = payload?.proxyProfiles ?? payload?.gateway.proxyProfiles ?? [];
+  const nodes: HubProxyNode[] = [
+    { id: "legacy", name: "沿用原设置", endpoint: "默认/系统/供应商原代理" },
+    { id: "direct", name: "直连", endpoint: "不经过代理" },
+  ];
+  nodes.push(...profiles.map((profile) => ({ id: profile.id, name: profile.name, endpoint: proxyDisplayAddress(profile.url) })));
+  return nodes;
+}
 
 export type CodexSummary = { running: boolean; providerName: string | null };
 
@@ -82,6 +100,7 @@ export function hubProviders(payload: GatewayPayload | null, callsByProvider: Ma
     keyCount: entry.keyCount,
     status: memberStatus(payload, entry.id),
     calls: callsByProvider ? callsByProvider.get(entry.id) ?? 0 : null,
+    proxyProfileId: entry.proxyProfileId || "",
   }));
 }
 
@@ -109,6 +128,33 @@ export function hubLinks(agents: HubAgentNode[], providers: HubProviderNode[]): 
       to: `provider:${provider.id}`,
       tone: state === "busy" || state === "answered" ? "live" : state === "cooling" ? "warn" : "idle",
       weight: (provider.calls ?? 0) / maxCalls,
+    });
+  }
+  return links;
+}
+
+export function proxyMiddlewareVisible(payload: GatewayPayload | null): boolean {
+  return Boolean(payload?.showProxyMiddleware ?? payload?.gateway.showProxyMiddleware);
+}
+
+/** 总览代理中间件接线。未接管沿用原行为，只在代理接点内展示。 */
+export function hubProxyLinks(providers: HubProviderNode[], profiles: HubProxyNode[]): HubLink[] {
+  const links: HubLink[] = [];
+  for (const provider of providers) {
+    const profileId = provider.proxyProfileId || "legacy";
+    const node = profiles.find((profile) => profile.id === profileId) ?? profiles[0];
+    if (!node) continue;
+    links.push({
+      from: "hub",
+      to: `proxy:${node.id}`,
+      tone: provider.proxyProfileId ? "idle" : "direct",
+      weight: 0.5,
+    });
+    links.push({
+      from: `proxy:${node.id}`,
+      to: `provider:${provider.id}`,
+      tone: provider.proxyProfileId ? "idle" : "direct",
+      weight: 0.5,
     });
   }
   return links;

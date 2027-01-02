@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::subscriptions::editor_kit::percent_decode;
+use crate::http_client::RelayProxy;
 use crate::official_login::{GATEWAY_OWNED_MARKER, OFFICIAL_OAUTH_CLIENT_ID};
 use crate::settings::{RelayMode, RelayProfile, RelayProtocol};
 
@@ -491,18 +492,13 @@ pub struct DeviceCode {
 
 /// GitHub / Copilot 请求的 client。`proxy` 是所属供应商的代理设置（[`relay_proxy`]）；
 /// 登录时还没有供应商，传 None 走系统代理 / 环境变量（#2775）。
-fn http_client(proxy: Option<&str>) -> anyhow::Result<reqwest::Client> {
+fn http_client<'a>(proxy: impl Into<RelayProxy<'a>>) -> anyhow::Result<reqwest::Client> {
     crate::http_client::build_with_relay_proxy(
         reqwest::Client::builder()
             .user_agent("GitHubCopilotChat/0.26.7")
             .timeout(Duration::from_secs(30)),
         proxy,
     )
-}
-
-/// 供应商自己的代理设置：已经建好的账号类供应商，token 刷新、额度和模型查询都按它发（#2775）。
-fn relay_proxy(relay: &RelayProfile) -> Option<String> {
-    crate::relay_proxy::proxy_for_relay(relay)
 }
 
 pub async fn copilot_device_code() -> anyhow::Result<DeviceCode> {
@@ -684,7 +680,7 @@ pub async fn copilot_user(relay: &RelayProfile) -> anyhow::Result<Value> {
         .context("Copilot 登录信息不完整，请重新登录")?;
     let github_token = auth["github_token"].as_str().filter(|value| !value.is_empty())
         .context("Copilot 登录信息不完整，请重新登录")?;
-    let mut request = http_client(relay_proxy(relay).as_deref())?
+    let mut request = http_client(RelayProxy::Profile(relay))?
         .get(COPILOT_USER_URL)
         .header(
             reqwest::header::AUTHORIZATION,
@@ -704,9 +700,9 @@ pub async fn copilot_user(relay: &RelayProfile) -> anyhow::Result<Value> {
 }
 
 /// `proxy`：所属供应商的代理设置，登录时传 None。
-pub async fn copilot_exchange(
+pub async fn copilot_exchange<'a>(
     github_token: &str,
-    proxy: Option<&str>,
+    proxy: impl Into<RelayProxy<'a>>,
 ) -> anyhow::Result<CopilotToken> {
     let mut request = http_client(proxy)?
         .get(COPILOT_TOKEN_URL)
@@ -772,10 +768,11 @@ pub struct CopilotModelsParse {
 
 /// Copilot 账号可用的对话模型与上游声明端点（返回具体错误原因，供「从上游同步」直接透出套餐限制或 HTTP 错误）。
 /// `proxy`：所属供应商的代理设置，登录时传 None。
-pub async fn fetch_copilot_models_outcome(
+pub async fn fetch_copilot_models_outcome<'a>(
     token: &CopilotToken,
-    proxy: Option<&str>,
+    proxy: impl Into<RelayProxy<'a>>,
 ) -> anyhow::Result<CopilotModelsParse> {
+    let proxy = proxy.into();
     let client = http_client(proxy)?;
     let mut request = client
         .get(format!("{}/models", token.api_base))
@@ -1243,7 +1240,7 @@ pub fn parse_grok_tokens(value: &Value, previous_refresh: &str) -> anyhow::Resul
     })
 }
 
-async fn grok_token_request(form: &[(&str, &str)], proxy: Option<&str>) -> anyhow::Result<Value> {
+async fn grok_token_request<'a>(form: &[(&str, &str)], proxy: impl Into<RelayProxy<'a>>) -> anyhow::Result<Value> {
     let response = crate::http_client::build_with_relay_proxy(
         reqwest::Client::builder().timeout(Duration::from_secs(30)),
         proxy,
@@ -1302,7 +1299,7 @@ pub async fn grok_login(open_browser: impl FnOnce(&str)) -> anyhow::Result<GrokT
 
 /// SuperGrok 订阅的额度（Grok CLI 的 `/usage` 读的同一个接口）。`relay` 要先经过 `prepare_relay`。
 pub async fn grok_billing(relay: &RelayProfile) -> anyhow::Result<Value> {
-    let mut request = http_client(relay_proxy(relay).as_deref())?
+    let mut request = http_client(RelayProxy::Profile(relay))?
         .get(format!("{GROK_PROXY_BASE}/billing?format=credits"))
         .bearer_auth(&relay.api_key)
         .header(reqwest::header::USER_AGENT, grok_user_agent())
@@ -1321,7 +1318,7 @@ pub async fn grok_billing(relay: &RelayProfile) -> anyhow::Result<Value> {
 }
 
 /// SuperGrok 账号可用的模型；读不到时用常见的几个。`proxy`：所属供应商的代理设置，登录时传 None。
-pub async fn grok_models(access_token: &str, proxy: Option<&str>) -> Vec<String> {
+pub async fn grok_models<'a>(access_token: &str, proxy: impl Into<RelayProxy<'a>>) -> Vec<String> {
     refresh_grok_client_version().await;
     let fetched = async {
         let mut request = crate::http_client::build_with_relay_proxy(
@@ -1454,7 +1451,7 @@ async fn prepare_grok(relay: &RelayProfile, value: &Value) -> anyhow::Result<Rel
             ("client_id", GROK_CLIENT_ID),
             ("refresh_token", &refresh),
         ],
-        relay_proxy(relay).as_deref(),
+        RelayProxy::Profile(relay),
     )
     .await
     .context("SuperGrok 登录已失效，请重新登录")?;
@@ -1758,9 +1755,9 @@ fn siwc_check_id(claims: &Value, client_id: &str, nonce: &str) -> anyhow::Result
     Ok(())
 }
 
-async fn siwc_token_request(
+async fn siwc_token_request<'a>(
     form: &[(&str, &str)],
-    proxy: Option<&str>,
+    proxy: impl Into<RelayProxy<'a>>,
 ) -> Result<Value, (String, String)> {
     let token_url = std::env::var("CODEX_PLUS_SIWC_TOKEN_URL")
         .ok()
@@ -1863,10 +1860,10 @@ pub async fn chatgpt_api_login(
 /// 账号可用的模型：OpenAI 给这个 token 列出的模型，再补上 Codex 为 ChatGPT 套餐列出的
 /// （本机 Codex 的模型缓存里有，目录里没列也能用）；目录里标为隐藏的不加。
 /// `proxy`：所属供应商的代理设置，登录时传 None。
-pub async fn chatgpt_api_models(
+pub async fn chatgpt_api_models<'a>(
     access_token: &str,
     codex_home: &Path,
-    proxy: Option<&str>,
+    proxy: impl Into<RelayProxy<'a>>,
 ) -> Vec<String> {
     let fetched = async {
         let response = crate::http_client::build_with_relay_proxy(
@@ -2052,7 +2049,7 @@ async fn prepare_chatgpt_api(relay: &RelayProfile, value: &Value) -> anyhow::Res
             ("refresh_token", &refresh),
             ("resource", SIWC_API),
         ],
-        relay_proxy(relay).as_deref(),
+        RelayProxy::Profile(relay),
     )
     .await;
     let response = match response {
@@ -2394,7 +2391,7 @@ async fn prepare_copilot(relay: &RelayProfile, value: &Value) -> anyhow::Result<
     if github_token.is_empty() {
         bail!("Copilot 登录信息不完整，请重新登录");
     }
-    let token = copilot_exchange(github_token, relay_proxy(relay).as_deref()).await?;
+    let token = copilot_exchange(github_token, RelayProxy::Profile(relay)).await?;
     let mut updated = relay.clone();
     let mut auth = latest.clone();
     auth["copilot_token"] = json!(token.token);
@@ -2546,7 +2543,7 @@ mod tests {
                 context_window: None,
                 max_output_tokens: None,
                 model_max_output_tokens: Default::default(),
-                proxy: String::new(),
+                proxy: String::new(), proxy_profile_id: String::new(),
                 key_rpm: None,
                 key_concurrency: None,
                 upstream_new: Vec::new(),
@@ -2964,7 +2961,7 @@ mod tests {
                 context_window: None,
                 max_output_tokens: None,
                 model_max_output_tokens: Default::default(),
-                proxy: String::new(),
+                proxy: String::new(), proxy_profile_id: String::new(),
                 key_rpm: None,
                 key_concurrency: None,
                 upstream_new: Vec::new(),

@@ -1890,6 +1890,7 @@ export const TW_PLAIN: Record<string, string> = {
   "同一会话固定一个 Key，出错才换": "同一會話固定一個 Key，出錯才換",
   "每个请求换下一个 Key": "每個請求換下一個 Key",
   "代理地址要写成 http://主机:端口（也支持 https:// 与 socks5://）": "代理地址要寫成 http://主機:埠（也支援 https:// 與 socks5://）",
+  "代理地址要写成 http://主机:端口（也支持 https://、SOCKS4/4A 与 SOCKS5/5H）": "代理位址要寫成 http://主機:連接埠（也支援 https://、SOCKS4/4A 與 SOCKS5/5H）",
   "opencode auth login 保存的 Key，按模型自动选协议": "opencode auth login 儲存的 Key，按模型自動選協議",
   "查找供应商…": "查詢供應商…",
   "没有匹配的供应商": "沒有匹配的供應商",
@@ -6291,6 +6292,12 @@ export const TW_PLAIN: Record<string, string> = {
   "现在": "現在",
   "每柱末次实测": "每柱末次實測",
   "等待窗口启动，暂不预测": "等待視窗啟動，暫不預測",
+  "网络代理": "網路代理",
+  "自定义代理": "自訂代理",
+  "不使用代理的地址": "不使用代理的位址",
+  "沿用原设置": "沿用原設定",
+  "保存代理接线": "儲存代理連線",
+  "不走系统代理和代理环境变量，直接连这个供应商。": "忽略系統代理和代理環境變數，直接連線到這個供應商。",
 };
 
 // Interpolated templates: tf("…{0}…", args) -> TW_TEMPLATE[key].

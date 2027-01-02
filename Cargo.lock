@@ -699,6 +699,7 @@ dependencies = [
  "hmac",
  "http",
  "httpdate",
+ "hyper-util",
  "image",
  "iroh",
  "libc",

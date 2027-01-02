@@ -27,6 +27,8 @@ opentunnel = "0.7.0"
 tokio-util = { version = "0.7", features = ["codec"] }
 http.workspace = true
 httpdate.workspace = true
+# Git 也按 reqwest 使用的同一套 NO_PROXY 规则匹配目标地址。
+hyper-util = { version = "0.1.22", features = ["client-proxy"] }
 fs2.workspace = true
 md-5 = "0.10"
 regex = "1.12.3"

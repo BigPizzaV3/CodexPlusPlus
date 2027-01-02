@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { GatewayPayload } from "./gateway-model.ts";
-import { hubAgents, hubFeed, hubLinks, hubProviders, hubTotals, routeRecordsByEntry, successRate } from "./hub-overview-model.ts";
+import { hubAgents, hubFeed, hubLinks, hubProxyLinks, hubProxyNodes, hubProviders, hubTotals, proxyMiddlewareVisible, routeRecordsByEntry, successRate } from "./hub-overview-model.ts";
 
 function payload(): GatewayPayload {
   const binding = (model: string) => ({
@@ -106,6 +106,46 @@ test("连线：直连、未接入、熔断各有自己的样式", () => {
   assert.equal(tone("agent:grok", "hub"), "off");
   assert.equal(tone("hub", "provider:kimi"), "warn");
   assert.equal(links.find((link) => link.to === "provider:ds")?.weight, 1);
+});
+
+test("代理节点只显示协议、主机、端口，解析失败也不回显原文", () => {
+  for (const [url, expected] of [
+    ["http://fixture:example@proxy.test:3128", "http://proxy.test:3128"],
+    ["https://fixture%40name:example%23value@proxy.test:8443", "https://proxy.test:8443"],
+    ["socks5h://fixture:example@[::1]:1080", "socks5h://[::1]:1080"],
+    ["socks4a://fixture@proxy.test:1080", "socks4a://proxy.test:1080"],
+    ["http://fixture:example@", "—"],
+    ["unknown://fixture:example@proxy.test", "—"],
+  ]) {
+    const data = payload();
+    data.proxyProfiles = [{ id: "p", name: "P", url, noProxy: "" }];
+    assert.equal(hubProxyNodes(data).at(-1)?.endpoint, expected);
+    assert.equal(data.proxyProfiles[0].url, url);
+  }
+});
+
+test("代理中间件：显示开关、代理档案和未接管/直连/档案三种接线", () => {
+  const data = payload();
+  data.showProxyMiddleware = true;
+  data.proxyProfiles = [
+    { id: "gpt", name: "GPT 代理", url: "socks5h://127.0.0.1:1080", noProxy: "" },
+  ];
+  data.gateway = {
+    ...data.gateway,
+    proxyProfiles: data.proxyProfiles,
+    showProxyMiddleware: true,
+  };
+  data.pool[0] = { ...data.pool[0], proxyProfileId: "gpt" };
+  data.pool[1] = { ...data.pool[1], proxyProfileId: "direct" };
+  const providers = hubProviders(data, new Map());
+  const nodes = hubProxyNodes(data);
+  assert.equal(proxyMiddlewareVisible(data), true);
+  assert.deepEqual(nodes.map((node) => node.id), ["legacy", "direct", "gpt"]);
+  const links = hubProxyLinks(providers, nodes);
+  assert.ok(links.some((link) => link.from === "proxy:gpt" && link.to === "provider:ds"));
+  assert.ok(links.some((link) => link.from === "proxy:direct" && link.to === "provider:kimi"));
+  const collapsed = { ...data, showProxyMiddleware: false };
+  assert.equal(proxyMiddlewareVisible(collapsed), false);
 });
 
 test("路由动态：换过上游的成功请求标成「换上游」，显示最终回答的供应商", () => {

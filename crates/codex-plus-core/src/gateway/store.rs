@@ -108,6 +108,59 @@ impl SubscriptionPolicy {
 /// 但只存在网关里；`relay.id` 同时是它的短名，`<id>/<模型>` 可以指定只发给它。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GatewayProxyProfile {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub no_proxy: String,
+}
+
+/// 不经过网关共享供应商池的 Codex++ 出站能力所使用的代理接线。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayOutboundProxyPolicy {
+    /// 空串沿用原设置，`direct` 显式直连，其它值为代理档案 id。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub profile_id: String,
+}
+
+/// 插件 Git 下载时如何附带 GitHub 登录信息。直连和代理只影响 Git 传输，
+/// `gh token` 只作用于本次子进程，不落盘原文。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PluginGitTokenMode {
+    /// 保留旧行为：仅私有仓库尝试 `gh auth token`。
+    #[default]
+    PrivateOnly,
+    /// 任何仓库都尝试 `gh auth token`；找不到时仍允许匿名 Git。
+    Always,
+    /// 从不附带 `gh token`，便于诊断 403 是否来自令牌。
+    Never,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayOutboundProxySettings {
+    #[serde(default)]
+    pub dream_skin_community: GatewayOutboundProxyPolicy,
+    #[serde(default)]
+    pub plugin_git: GatewayOutboundProxyPolicy,
+    #[serde(default)]
+    pub plugin_git_token: PluginGitTokenMode,
+}
+
+impl GatewayOutboundProxySettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GatewayProvider {
     #[serde(default = "enabled_by_default")]
     pub enabled: bool,
@@ -143,6 +196,10 @@ pub struct GatewayProvider {
     /// 与直连模式的「供应商独立代理」互不相干。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub proxy: String,
+    /// 命名代理档案 id；空串表示未由档案接管，保留上面的旧独立 `proxy` 或原系统行为。
+    /// 特值 `direct` 表示明确直连。运行时生效值写入 `relay.gateway_proxy`。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub proxy_profile_id: String,
     /// 主动限速（#1130 / #2726）：每个 Key 每分钟最多发出的请求数，按滑动 60 秒计。
     /// 不填（None）表示不限，行为和没有这项设置时完全一样；旧文件读进来也是 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -416,6 +473,7 @@ impl GatewayProvider {
             max_output_tokens: None,
             auto_compact: ProviderAutoCompact::default(),
             proxy: String::new(),
+            proxy_profile_id: String::new(),
             key_rpm: None,
             key_concurrency: None,
             upstream_new: Vec::new(),
@@ -1222,6 +1280,15 @@ pub struct GatewaySettings {
     /// 网关的共享供应商（顺序即同一模型多家时的尝试顺序）。
     #[serde(default)]
     pub providers: Vec<GatewayProvider>,
+    /// 可在总览“代理中间件”和供应商编辑里复用的命名代理档案。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proxy_profiles: Vec<GatewayProxyProfile>,
+    /// 高级端点接线：社区皮肤下载与插件 Git；与共享供应商接线共用代理档案。
+    #[serde(default, skip_serializing_if = "GatewayOutboundProxySettings::is_default")]
+    pub outbound_proxy: GatewayOutboundProxySettings,
+    /// 总览是否显示代理中间件拓扑；隐藏只收起展示与接线入口，不关闭代理。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_proxy_middleware: bool,
     /// 已删除供应商的价格存档：登录账号用供应商 id 和身份摘要，旧记录及普通供应商用短 id。
     /// 供应商被删（账号退出登录、直连供应商没了、
     /// 手动删除等）后，「用量」里的旧记录仍按原价估算费用。只留价格，不留凭据等连接资料。
@@ -1368,6 +1435,9 @@ impl Default for GatewaySettings {
             restore_on_exit: false,
             restored_at_exit: false,
             providers: Vec::new(),
+            proxy_profiles: Vec::new(),
+            outbound_proxy: GatewayOutboundProxySettings::default(),
+            show_proxy_middleware: false,
             forgotten_prices: BTreeMap::new(),
             groups: Vec::new(),
             agent_groups: BTreeMap::new(),
@@ -1531,6 +1601,54 @@ impl GatewaySettings {
         self.providers
             .iter()
             .find(|provider| provider.relay.id == id)
+    }
+
+    /// 按 id 查找命名代理档案，供解析与命令层校验引用。
+    pub fn proxy_profile_by_id(&self, id: &str) -> Option<&GatewayProxyProfile> {
+        self.proxy_profiles
+            .iter()
+            .find(|profile| profile.id.eq_ignore_ascii_case(id.trim()))
+    }
+
+    /// 解析出站能力端点接线；空串沿用原系统/环境行为，`direct` 显式直连，
+    /// 其余值必须指向现存档案（失效档案按沿用原设置处理）。
+    pub fn effective_outbound_proxy(
+        &self,
+        policy: &GatewayOutboundProxyPolicy,
+    ) -> Option<crate::settings::EffectiveNetworkProxy> {
+        use crate::settings::EffectiveNetworkProxy;
+        let profile_id = policy.profile_id.trim();
+        if profile_id.is_empty() {
+            return None;
+        }
+        if profile_id.eq_ignore_ascii_case("direct") {
+            return Some(EffectiveNetworkProxy::Direct);
+        }
+        self.proxy_profile_by_id(profile_id)
+            .map(|profile| EffectiveNetworkProxy::Explicit {
+                url: profile.url.trim().to_string(),
+                no_proxy: profile.no_proxy.clone(),
+            })
+    }
+
+    /// 把供应商的档案接线解析成实际代理地址。`direct` 表示明确直连；未接管返回
+    /// 供应商旧代理；档案引用优先于旧的独立代理字符串。
+    pub fn effective_proxy_for_provider(&self, provider: &GatewayProvider) -> Option<String> {
+        let profile_id = provider.proxy_profile_id.trim();
+        if profile_id.eq_ignore_ascii_case("direct") {
+            return Some(crate::relay_proxy::DIRECT_PROXY.to_string());
+        }
+        if !profile_id.is_empty()
+            && let Some(profile) = self.proxy_profile_by_id(profile_id)
+        {
+            return Some(profile.url.trim().to_string());
+        }
+        let legacy = provider.proxy.trim();
+        if crate::relay_proxy::is_direct_proxy(legacy) {
+            Some(crate::relay_proxy::DIRECT_PROXY.to_string())
+        } else {
+            Some(legacy.to_string())
+        }
     }
 
     /// 已删除供应商（[`Self::forgotten_prices`]）按原价找某个模型的价格：
@@ -2255,8 +2373,6 @@ fn normalize_providers(settings: &mut GatewaySettings) -> bool {
         crate::gateway::opencode::normalize_hy4_reasoning_metadata(&mut provider.relay);
         // 导入或手写 `[1M]` 带进上游配置的窗口，收进网关自己的按模型窗口。
         provider.adopt_relay_windows();
-        // 发请求时只认网关自己的代理设置，不按 id 去查直连模式的代理表。
-        provider.relay.gateway_proxy = Some(provider.proxy.clone());
         if provider.linked_codex_relay.is_some() {
             // 同步时已按旧快照匹配。未能读取直连配置时，不能拿空引用修复凭据。
             if !super::codex_link::has_connection(provider) {
@@ -2273,7 +2389,43 @@ fn normalize_providers(settings: &mut GatewaySettings) -> bool {
             repaired = true;
         }
     }
+    resolve_provider_proxies(settings);
     repaired
+}
+
+pub(super) fn resolve_provider_proxies(settings: &mut GatewaySettings) {
+    let valid_profiles: std::collections::BTreeSet<String> = settings
+        .proxy_profiles
+        .iter()
+        .map(|profile| profile.id.clone())
+        .collect();
+    for provider in &mut settings.providers {
+        if crate::relay_proxy::is_direct_proxy(&provider.proxy_profile_id) {
+            provider.proxy_profile_id = "direct".to_string();
+        }
+        if !provider.proxy_profile_id.is_empty()
+            && !crate::relay_proxy::is_direct_proxy(&provider.proxy_profile_id)
+            && !valid_profiles.contains(&provider.proxy_profile_id)
+        {
+            provider.proxy_profile_id.clear();
+        }
+    }
+    let resolved: Vec<(Option<String>, Option<String>)> = settings
+        .providers
+        .iter()
+        .map(|provider| {
+            let proxy = settings.effective_proxy_for_provider(provider);
+            let no_proxy = settings
+                .proxy_profile_by_id(&provider.proxy_profile_id)
+                .map(|profile| profile.no_proxy.clone())
+                .filter(|value| !value.trim().is_empty());
+            (proxy, no_proxy)
+        })
+        .collect();
+    for (provider, (proxy, no_proxy)) in settings.providers.iter_mut().zip(resolved) {
+        provider.relay.gateway_proxy = proxy;
+        provider.relay.gateway_proxy_no_proxy = no_proxy;
+    }
 }
 
 fn write_store(path: &Path, settings: &GatewaySettings) -> anyhow::Result<()> {
@@ -2284,6 +2436,12 @@ fn write_store(path: &Path, settings: &GatewaySettings) -> anyhow::Result<()> {
         );
     }
     let mut settings = settings.clone();
+    for provider in &mut settings.providers {
+        if crate::relay_proxy::is_direct_proxy(provider.proxy_profile_id.trim()) {
+            provider.proxy_profile_id = "direct".to_string();
+        }
+        provider.relay.gateway_proxy = None;
+    }
     settings.version = STORE_VERSION;
     settings.app_version = crate::version::VERSION.to_string();
     let existed = path.is_file();
@@ -2647,6 +2805,7 @@ mod tests {
             max_output_tokens: None,
             model_max_output_tokens: Default::default(),
             proxy: String::new(),
+            proxy_profile_id: String::new(),
             key_rpm: None,
             key_concurrency: None,
             upstream_new: Vec::new(),
@@ -2799,6 +2958,223 @@ mod tests {
         gateway.subagent_prefer_parent_provider = true;
         store.save(&gateway).unwrap();
         assert!(store.load().unwrap().subagent_prefer_parent_provider);
+    }
+
+    #[test]
+    fn daemon_proxy_profiles_resolve_to_provider_runtime_proxy() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = GatewayStore::at(temp.path().join("gateway.json"));
+        let mut settings = GatewaySettings::default();
+        settings.providers.push(GatewayProvider::new(
+            RelayProfile {
+                id: "sub".into(),
+                ..RelayProfile::default()
+            },
+            "test",
+        ));
+        settings.providers.push(GatewayProvider::new(
+            RelayProfile {
+                id: "legacy".into(),
+                ..RelayProfile::default()
+            },
+            "test",
+        ));
+        settings.providers[1].proxy = "http://127.0.0.1:7000".into();
+        store.save(&settings).unwrap();
+
+        super::super::apply::save_gateway_proxy_settings(
+            &store,
+            true,
+            vec![GatewayProxyProfile {
+                id: "subscription".into(),
+                name: "订阅代理".into(),
+                url: "socks5h://127.0.0.1:1080".into(),
+                no_proxy: "localhost".into(),
+            }],
+        )
+        .unwrap();
+        super::super::apply::set_gateway_provider_proxy_profile(
+            &store,
+            "sub",
+            "subscription",
+        )
+        .unwrap();
+        super::super::apply::set_gateway_provider_proxy_profile(
+            &store,
+            "legacy",
+            "direct",
+        )
+        .unwrap();
+
+        let loaded = store.load().unwrap();
+        assert!(loaded.show_proxy_middleware);
+        assert_eq!(loaded.proxy_profiles[0].url, "socks5h://127.0.0.1:1080");
+        assert_eq!(
+            loaded.provider("sub").unwrap().relay.gateway_proxy.as_deref(),
+            Some("socks5h://127.0.0.1:1080")
+        );
+        assert_eq!(
+            loaded.provider("sub").unwrap().relay.gateway_proxy_no_proxy.as_deref(),
+            Some("localhost")
+        );
+        assert_eq!(
+            loaded.provider("legacy").unwrap().relay.gateway_proxy.as_deref(),
+            Some(crate::relay_proxy::DIRECT_PROXY)
+        );
+    }
+
+    #[test]
+    fn price_only_edits_preserve_independent_proxy_under_profile_or_direct_override() {
+        use super::super::apply::{set_gateway_provider_proxy_profile, update_provider_extras};
+        let temp = tempfile::tempdir().unwrap();
+        let store = GatewayStore::at(temp.path().join("gateway.json"));
+        for legacy in ["http://a.test:8080", "direct", ""] {
+            let mut provider = GatewayProvider::new(RelayProfile {
+                id: "priced".into(), ..Default::default()
+            }, "test");
+            provider.proxy = legacy.into();
+            store.save(&GatewaySettings {
+                providers: vec![provider],
+                proxy_profiles: vec![GatewayProxyProfile {
+                    id: "b".into(), name: "B".into(), url: "http://b.test:8080".into(),
+                    no_proxy: ".internal.test".into(),
+                }],
+                ..Default::default()
+            }).unwrap();
+            for (id, effective) in [("b", "http://b.test:8080"), ("direct", "direct")] {
+                set_gateway_provider_proxy_profile(&store, "priced", id).unwrap();
+                let price = ProviderPrice { currency: "USD".into(), input: 7.0, ..Default::default() };
+                let prices = BTreeMap::from([("model".into(), price.clone())]);
+                let updated = update_provider_extras(&store, "priced", Some(price), Some(prices), None).unwrap();
+                let provider = updated.provider("priced").unwrap();
+                assert_eq!(provider.relay.gateway_proxy.as_deref(), Some(effective));
+                let disk: Value = serde_json::from_slice(&fs::read(&store.path).unwrap()).unwrap();
+                let row = &disk["providers"][0];
+                assert_eq!(row["proxy"].as_str().unwrap_or_default(), legacy);
+                assert_eq!(row["proxyProfileId"], id);
+                assert_eq!(row["modelPrices"]["model"]["input"], 7.0);
+                let restored = set_gateway_provider_proxy_profile(&store, "priced", "").unwrap();
+                let relay = &restored.provider("priced").unwrap().relay;
+                assert_eq!(relay.gateway_proxy.as_deref(), Some(legacy));
+                assert!(relay.gateway_proxy_no_proxy.is_none());
+            }
+            let cleared = update_provider_extras(&store, "priced", None, None, Some("")).unwrap();
+            assert!(cleared.provider("priced").unwrap().proxy.is_empty());
+        }
+    }
+
+    #[test]
+    fn proxy_profiles_and_endpoints_are_validated_and_saved_atomically() {
+        use super::super::apply::update_gateway_proxy_settings;
+        let temp = tempfile::tempdir().unwrap();
+        let store = GatewayStore::at(temp.path().join("gateway.json"));
+        let mut provider = GatewayProvider::new(RelayProfile {
+            id: "shared".into(), ..Default::default()
+        }, "test");
+        provider.proxy = "http://legacy.test:80".into();
+        store.save(&GatewaySettings { providers: vec![provider], ..Default::default() }).unwrap();
+        let profile = GatewayProxyProfile {
+            id: "p".into(), name: "P".into(), url: "http://p.test:88".into(),
+            no_proxy: "internal.test".into(),
+        };
+        let endpoints = GatewayOutboundProxySettings {
+            dream_skin_community: GatewayOutboundProxyPolicy { profile_id: "P".into() },
+            plugin_git: GatewayOutboundProxyPolicy { profile_id: "p".into() },
+            plugin_git_token: PluginGitTokenMode::Never,
+        };
+        let saved = update_gateway_proxy_settings(
+            &store, Some(true), Some(vec![profile.clone()]), Some(endpoints.clone()),
+        ).unwrap();
+        assert_eq!(saved.outbound_proxy.dream_skin_community.profile_id, "p");
+        super::super::apply::set_gateway_provider_proxy_profile(&store, "shared", "p").unwrap();
+        let before = fs::read(&store.path).unwrap();
+        assert!(update_gateway_proxy_settings(
+            &store, Some(false), Some(vec![]), Some(endpoints.clone()),
+        ).is_err());
+        assert_eq!(fs::read(&store.path).unwrap(), before);
+        let cleared = GatewayOutboundProxySettings {
+            plugin_git_token: PluginGitTokenMode::Never, ..Default::default()
+        };
+        let saved = update_gateway_proxy_settings(
+            &store, None, Some(vec![]), Some(cleared.clone()),
+        ).unwrap();
+        assert!(saved.show_proxy_middleware);
+        let provider = saved.provider("shared").unwrap();
+        assert!(provider.proxy_profile_id.is_empty());
+        assert_eq!(provider.relay.gateway_proxy.as_deref(), Some("http://legacy.test:80"));
+        assert!(provider.relay.gateway_proxy_no_proxy.is_none());
+        let disk: Value = serde_json::from_slice(&fs::read(&store.path).unwrap()).unwrap();
+        assert!(disk["proxyProfiles"].as_array().is_none_or(Vec::is_empty));
+        assert!(disk["providers"][0].get("proxyProfileId").is_none());
+        assert_eq!(disk["outboundProxy"]["pluginGitToken"], "never");
+        assert_eq!(store.load().unwrap().outbound_proxy, cleared);
+        // 总览切换显示不覆盖档案，仅删除档案也必须清理旧接线。
+        update_gateway_proxy_settings(&store, None, Some(vec![profile]), Some(endpoints)).unwrap();
+        let hidden = update_gateway_proxy_settings(&store, Some(false), None, None).unwrap();
+        assert_eq!(hidden.outbound_proxy.plugin_git.profile_id, "p");
+        assert_eq!(hidden.proxy_profiles.len(), 1);
+        let deleted = update_gateway_proxy_settings(&store, None, Some(vec![]), None).unwrap();
+        assert_eq!(deleted.outbound_proxy, cleared);
+    }
+
+    #[test]
+    fn outbound_proxy_endpoints_share_profiles_and_persist_token_mode() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = GatewayStore::at(temp.path().join("gateway.json"));
+        store
+            .save(&GatewaySettings {
+                proxy_profiles: vec![
+                    GatewayProxyProfile {
+                        id: "community".into(),
+                        name: "社区".into(),
+                        url: "http://127.0.0.1:7890".into(),
+                        no_proxy: "localhost".into(),
+                    },
+                    GatewayProxyProfile {
+                        id: "git-proxy".into(),
+                        name: "Git".into(),
+                        url: "socks5h://127.0.0.1:1080".into(),
+                        no_proxy: String::new(),
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        super::super::apply::save_gateway_outbound_proxy_settings(
+            &store,
+            GatewayOutboundProxySettings {
+                dream_skin_community: GatewayOutboundProxyPolicy {
+                    profile_id: "COMMUNITY".into(),
+                },
+                plugin_git: GatewayOutboundProxyPolicy {
+                    profile_id: "git-proxy".into(),
+                },
+                plugin_git_token: PluginGitTokenMode::Always,
+            },
+        )
+        .unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(
+            loaded.effective_outbound_proxy(&loaded.outbound_proxy.dream_skin_community),
+            Some(crate::settings::EffectiveNetworkProxy::Explicit {
+                url: "http://127.0.0.1:7890".into(),
+                no_proxy: "localhost".into(),
+            })
+        );
+        assert_eq!(
+            loaded.effective_outbound_proxy(&loaded.outbound_proxy.plugin_git),
+            Some(crate::settings::EffectiveNetworkProxy::Explicit {
+                url: "socks5h://127.0.0.1:1080".into(),
+                no_proxy: String::new(),
+            })
+        );
+        assert_eq!(loaded.outbound_proxy.plugin_git_token, PluginGitTokenMode::Always);
+        let saved: Value = serde_json::from_str(
+            &fs::read_to_string(&store.path).unwrap()
+        )
+        .unwrap();
+        assert_eq!(saved["outboundProxy"]["pluginGit"]["profileId"], "git-proxy");
+        assert_eq!(saved["outboundProxy"]["pluginGitToken"], "always");
     }
 
     /// #3150：旧文件的组没有 imageInputModel，读成跟随默认；没设时不落键，设了能原样读回。

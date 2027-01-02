@@ -747,7 +747,10 @@ async fn resolve_official_credential_mode(
         .map(str::to_string)
         .unwrap_or_else(oauth_token_url);
     let proxy = token_refresh_proxy(profile);
-    let proxy = proxy.as_deref();
+    let proxy = crate::http_client::RelayProxy::Address {
+        url: proxy.as_deref(),
+        no_proxy: profile.gateway_proxy_no_proxy.as_deref(),
+    };
     let refreshed = match refresh_codex_tokens(&token_url, &login.refresh_token, proxy).await {
         Ok(tokens) => tokens,
         Err(error) => {
@@ -939,7 +942,7 @@ fn token_refresh_proxy(profile: &RelayProfile) -> Option<String> {
 async fn refresh_codex_tokens(
     token_url: &str,
     refresh_token: &str,
-    proxy: Option<&str>,
+    proxy: crate::http_client::RelayProxy<'_>,
 ) -> anyhow::Result<RefreshedTokens> {
     const TOKEN_RESPONSE_LIMIT: usize = 1024 * 1024;
     let client = crate::http_client::build_with_relay_proxy(

@@ -868,7 +868,12 @@ pub(crate) fn image_download_client_for_relay(
         if crate::relay_proxy::is_direct_proxy(&proxy) {
             builder = builder.no_proxy();
         } else {
-            builder = builder.proxy(reqwest::Proxy::all(proxy.as_str())?);
+            builder = builder.proxy(
+                reqwest::Proxy::all(proxy.as_str())?
+                    .no_proxy(reqwest::NoProxy::from_string(
+                        &crate::relay_proxy::proxy_no_proxy_for_relay(relay, false),
+                    )),
+            );
         }
     }
     Ok(crate::http_client::apply_configured_ca_certificate(builder)?.build()?)
@@ -1046,7 +1051,7 @@ mod tests {
             source: String::new(),
             price: None,
             model_prices: Default::default(),
-            proxy: String::new(),
+            proxy: String::new(), proxy_profile_id: String::new(),
             key_rpm: None,
             key_concurrency: None,
             upstream_new: Vec::new(),

@@ -28,6 +28,7 @@ import { newApiAccessVisibility, relayBillingGatewayCacheKey, type RelayBillingP
 import "./ProviderFormDialog.css";
 
 type Result = { status: string; message: string };
+type GatewayProxySelectOption = { id: string; name: string };
 
 /** 按公开价格表（models.dev）查一组模型的价格；查不到的不在结果里，出错返回空。 */
 export async function lookupPublicPrices(baseUrl: string, models: string[]): Promise<Record<string, PriceMatch>> {
@@ -230,16 +231,22 @@ export function ProviderPriceFields({
 export function ProviderGatewayProxyFields({
   mode,
   proxy,
+  proxyProfileId = "",
+  proxyProfiles = [],
   onChangeMode,
   onChangeProxy,
+  onChangeProxyProfile,
   title = t("本地服务代理"),
   subtitle = t("聚合模式下经本地服务转发给这个供应商的代理"),
   autoFocusInput = true,
 }: {
   mode: GatewayProxyMode;
   proxy: string;
+  proxyProfileId?: string;
+  proxyProfiles?: GatewayProxySelectOption[];
   onChangeMode: (mode: GatewayProxyMode) => void;
   onChangeProxy: (proxy: string) => void;
+  onChangeProxyProfile?: (profileId: string) => void;
   title?: string;
   subtitle?: string;
   autoFocusInput?: boolean;
@@ -248,7 +255,15 @@ export function ProviderGatewayProxyFields({
     <section className="pf-section">
       <h4>{title}<small>{subtitle}</small></h4>
       <div className="pf-seg" role="radiogroup" aria-label={title}>
-        {([
+        {onChangeProxyProfile ? ([
+          ["system", t("沿用原设置")],
+          ...proxyProfiles.map((profile) => [profile.id, profile.name] as [string, string]),
+          ["direct", t("不使用代理（直连）")],
+        ] as Array<[string, string]>).map(([itemMode, label]) => (
+          <button aria-checked={(proxyProfileId || "system") === itemMode} data-active={(proxyProfileId || "system") === itemMode} key={itemMode} onClick={() => onChangeProxyProfile?.(itemMode === "system" ? "" : itemMode)} role="radio" type="button">
+            {label}
+          </button>
+        )) : ([
           ["system", t("沿用系统代理")],
           ["custom", t("单独代理")],
           ["direct", t("不使用代理（直连）")],
@@ -258,7 +273,7 @@ export function ProviderGatewayProxyFields({
           </button>
         ))}
       </div>
-      {mode === "custom" ? (
+      {!onChangeProxyProfile && mode === "custom" ? (
         <Input
           autoFocus={autoFocusInput}
           className="pf-mono"
@@ -268,13 +283,15 @@ export function ProviderGatewayProxyFields({
           spellCheck={false}
           value={proxy}
         />
-      ) : (
+      ) : !onChangeProxyProfile ? (
         <p className="pf-hint">
           {mode === "direct"
             ? t("不走系统代理和代理环境变量，直接连这个供应商；适合国内可直连的中转。")
             : t("跟随系统代理（以及代理环境变量）；没有设置系统代理时就是直连。")}
         </p>
-      )}
+      ) : proxyProfileId === "direct" ? (
+        <p className="pf-hint">{t("不走系统代理和代理环境变量，直接连这个供应商。")}</p>
+      ) : null}
     </section>
   );
 }
@@ -334,15 +351,19 @@ export function ProviderExtrasDialog({
   renderTabs,
   noEnterAnimation,
   accessField,
+  proxyProfiles = [],
+  onSaveProxyProfile,
 }: {
   entry: GatewayPoolEntry;
   busy: boolean;
   /** 价格页下面的「访问令牌」一节（没有「常规」页时由宿主传入，自带保存）。 */
   accessField?: ReactNode;
+  proxyProfiles?: GatewayProxySelectOption[];
+  onSaveProxyProfile?: (profileId: string) => void;
   /** 只编辑价格或只编辑代理；另一项原样保留。 */
   section: "price" | "proxy";
   /** `modelPrices` 为 null 表示不改按模型的价格。 */
-  onSave: (price: ProviderPrice | null, modelPrices: Record<string, ProviderPrice> | null, proxy: string) => void;
+  onSave: (price: ProviderPrice | null, modelPrices: Record<string, ProviderPrice> | null, proxy?: string) => void;
   onCancel: () => void;
   renderTabs?: (runIfClean: (action: () => void) => void) => ReactNode;
   noEnterAnimation?: boolean;
@@ -352,14 +373,16 @@ export function ProviderExtrasDialog({
   // 代理三种：沿用系统代理（留空）、单独代理（填地址）、不使用代理（直连，#2760）。
   const [proxyMode, setProxyMode] = useState<GatewayProxyMode>(() => gatewayProxyModeFromValue(entry.proxy));
   const [proxy, setProxy] = useState(() => gatewayProxyInputFromValue(entry.proxy));
+  const [proxyProfileId, setProxyProfileId] = useState(() => entry.proxyProfileId || "");
   const setRow = (model: string, patch: Partial<PriceRow>) => setRows((previous) => ({ ...previous, [model]: { ...(previous[model] ?? EMPTY_PRICE_ROW), ...patch } }));
   const proxyValue = gatewayProxyValueFromState(proxyMode, proxy);
-  const proxyError = gatewayProxyErrorFromState(proxyMode, proxy);
+  const useProfile = Boolean(onSaveProxyProfile && (proxyProfiles.length || entry.proxyProfileId));
+  const proxyError = useProfile ? "" : gatewayProxyErrorFromState(proxyMode, proxy);
 
   // 弹窗外壳：Esc 走全局栈（币种下拉开着时 Esc 只关下拉），改过再关会先确认，不丢填了一半的价格。
   const titleId = useId();
-  const [initial] = useState(() => JSON.stringify({ rows, currency, proxyMode, proxy }));
-  const dirty = JSON.stringify({ rows, currency, proxyMode, proxy }) !== initial;
+  const [initial] = useState(() => JSON.stringify({ rows, currency, proxyMode, proxy, proxyProfileId }));
+  const dirty = JSON.stringify({ rows, currency, proxyMode, proxy, proxyProfileId }) !== initial;
   const { backdropProps, dialogProps, requestClose, confirmAction } = useModalShell<HTMLFormElement>({ onClose: onCancel, dirty, labelledBy: titleId });
 
   return createPortal(
@@ -372,11 +395,12 @@ export function ProviderExtrasDialog({
         onSubmit={(event) => {
           event.preventDefault();
           if (section === "proxy") {
-            if (!proxyError) onSave(entry.price ?? null, null, proxyValue);
+            if (useProfile && onSaveProxyProfile) onSaveProxyProfile(proxyProfileId);
+            else if (!proxyError) onSave(entry.price ?? null, null, proxyValue);
             return;
           }
           const { price, modelPrices } = serializePriceRows(rows, currency);
-          onSave(price, modelPrices, entry.proxy ?? "");
+          onSave(price, modelPrices);
         }}
       >
         <header className="pf-head">
@@ -407,9 +431,12 @@ export function ProviderExtrasDialog({
           {section === "price" ? accessField : (
             <ProviderGatewayProxyFields
               mode={proxyMode}
+              onChangeProxyProfile={useProfile ? setProxyProfileId : undefined}
               onChangeMode={setProxyMode}
               onChangeProxy={setProxy}
               proxy={proxy}
+              proxyProfileId={proxyProfileId}
+              proxyProfiles={proxyProfiles}
             />
           )}
         </div>

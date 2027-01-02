@@ -262,6 +262,7 @@ export function relayBillingGatewayCacheKey(entry: {
   keyCount: number;
   official?: boolean;
   proxy?: string;
+  effectiveProxy?: string;
   account?: string | null;
   balanceApi?: boolean;
   newapiAccess?: { masked: string; userId: string } | null;
@@ -274,7 +275,7 @@ export function relayBillingGatewayCacheKey(entry: {
   // 没选过当前 Key（旧数据 / 单 Key）时不进指纹，键和以前一样。
   const active = entry.activeKeyId ? `\n#${entry.activeKeyId}` : "";
   const revision = entry.balanceRevision ? `\n@${entry.balanceRevision}` : "";
-  return `gateway:${entry.id}|${fingerprint(`${url}\n${entry.keyCount}\n${entry.proxy ?? ""}${access}${active}${revision}`)}`;
+  return `gateway:${entry.id}|${fingerprint(`${url}\n${entry.keyCount}\n${entry.effectiveProxy ?? entry.proxy ?? ""}${access}${active}${revision}`)}`;
 }
 
 type StorageLike = Pick<Storage, "getItem" | "setItem">;

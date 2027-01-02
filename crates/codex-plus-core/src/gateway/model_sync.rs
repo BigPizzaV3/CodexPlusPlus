@@ -178,7 +178,7 @@ async fn upstream_models_with_protocols_in(
         });
     }
     // 模型列表也按供应商自己的代理设置拉（#2775）。
-    let proxy = crate::relay_proxy::proxy_for_relay(relay);
+    let proxy = crate::http_client::RelayProxy::Profile(relay);
     let (models, discovered_protocols) = match accounts::relay_account_kind(relay).as_deref() {
         Some("copilot") => {
             let prepared = accounts::prepare_relay(relay).await?;
@@ -188,13 +188,13 @@ async fn upstream_models_with_protocols_in(
                 api_base: prepared.base_url.trim_end_matches('#').to_string(),
                 sku: accounts::copilot_token_sku(&prepared),
             };
-            let parsed = accounts::fetch_copilot_models_outcome(&token, proxy.as_deref()).await?;
+            let parsed = accounts::fetch_copilot_models_outcome(&token, proxy).await?;
             (parsed.models, parsed.model_protocols)
         }
         Some("grok") => {
             let prepared = accounts::prepare_relay(relay).await?;
             (
-                accounts::grok_models(&prepared.api_key, proxy.as_deref()).await,
+                accounts::grok_models(&prepared.api_key, proxy).await,
                 BTreeMap::new(),
             )
         }
@@ -204,7 +204,7 @@ async fn upstream_models_with_protocols_in(
                 accounts::chatgpt_api_models(
                     &prepared.api_key,
                     &crate::relay_config::default_codex_home_dir(),
-                    proxy.as_deref(),
+                    proxy,
                 )
                 .await,
                 BTreeMap::new(),
@@ -932,7 +932,7 @@ mod tests {
             context_window: None,
             max_output_tokens: None,
             model_max_output_tokens: Default::default(),
-            proxy: String::new(),
+            proxy: String::new(), proxy_profile_id: String::new(),
             key_rpm: None,
             key_concurrency: None,
             upstream_new: vec!["b".into()],
@@ -993,7 +993,7 @@ mod tests {
             context_window: None,
             max_output_tokens: None,
             model_max_output_tokens: Default::default(),
-            proxy: String::new(),
+            proxy: String::new(), proxy_profile_id: String::new(),
             key_rpm: None,
             key_concurrency: None,
             upstream_new: Vec::new(),

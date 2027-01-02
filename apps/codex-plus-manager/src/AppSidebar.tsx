@@ -99,6 +99,14 @@ export function settingsNavEntries(codexAvailable: boolean): SettingsNavEntry[] 
       keywords: "backup import export 备份 导入 导出 路径",
       searchLabels: [t("配置备份与迁移"), t("导出完整配置"), t("导入配置草稿"), t("存放位置"), t("配置文件路径")],
     },
+    {
+      key: "proxy", label: t("网络代理"), icon: Network, route: "settings", sections: ["app-settings-proxy"], category: "app",
+      keywords: "proxy socks http https no_proxy 网络 代理 系统 直连 排除",
+      searchLabels: [
+        t("代理模式"), t("跟随系统"), t("直连"), t("自定义代理"),
+        t("代理地址"), t("不使用代理的地址"), t("网络代理"), t("代理档案"), t("代理中间件"),
+      ],
+    },
     { key: "doctor", label: t("配置体检"), icon: Stethoscope, route: "settings", sections: ["app-settings-doctor"], category: "app", keywords: "doctor ai config check health 体检 检查 诊断 配置" },
     {
       key: "update", label: t("版本与更新"), icon: Download, route: "settings", sections: ["app-settings-update"], category: "app", keywords: "update version 更新 版本",

@@ -848,7 +848,7 @@ test("齿轮打开通用；深链到日志或诊断只选中对应分类，其�
   action(render("home"), "设置").onClick();
   assert.deepEqual(calls, [["settings", ["app-settings-general"]]]);
   const sectionsFor = evaluate(functionSource("settingsSectionsFor").replace(/^export /, ""), { settingsNavEntries: api.settingsNavEntries });
-  const ids = ["general", "config", "doctor", "update", "logs", "diagnostics", "about"].map((id) => `app-settings-${id}`);
+  const ids = ["general", "config", "proxy", "doctor", "update", "logs", "diagnostics", "about"].map((id) => `app-settings-${id}`);
   const sections = api.settingsNavEntries(true).flatMap((item: Props) => item.sections ?? []);
   assert.deepEqual(sections.sort(), ids.sort());
   const anchors = [component("GlobalSettingsScreen"), component("AboutScreen"), parse(readSource("./ConfigDoctorPanel.tsx"))].flatMap((file) => nodes(file, ts.isJsxAttribute))

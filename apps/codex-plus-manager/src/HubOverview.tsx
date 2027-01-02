@@ -2,7 +2,7 @@ import { flowProviderSlot } from "./flow-provider-colors";
 import "./flow-provider-colors.css";
 /** 本地服务总览：任意 Agent → Codex++ → 任意供应商的三列拓扑；最近请求列表。 */
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowUpRight, ChevronDown, Plus } from "lucide-react";
+import { ArrowUpRight, ChevronDown, Plus, Network, Eye, EyeOff } from "lucide-react";
 import { t, tf } from "./i18n";
 import {
   pendingImportCount,
@@ -11,7 +11,7 @@ import {
   type RouteRecordView,
   allGroups,
 } from "./gateway-model";
-import { hubAgents, hubLinks, hubPoolState, hubProviders, hubTotals, routeRecordsByEntry, type CodexSummary, type HubLink } from "./hub-overview-model";
+import { hubAgents, hubLinks, hubPoolState, hubProxyLinks, hubProxyNodes, hubProviders, hubTotals, proxyMiddlewareVisible, routeRecordsByEntry, type CodexSummary, type HubLink } from "./hub-overview-model";
 import { APP_LOGO_URL, Avatar, GatewayLoadError, KeyCount, MemberStatusLabel, makeRun, type Notify, type Run } from "./gateway-ui";
 import { gatewayJump, publishGatewayPayload, useGatewayPayload, useGatewayState } from "./gateway-store";
 // 今日用量与 Agent 图标在 hub-shared.tsx：常驻的页面也要用，不必为它们加载整个网关总览。
@@ -23,6 +23,11 @@ import { ProviderAdder } from "./GatewayProviders";
 import { ProviderRowReadings, providerRowSubtitle } from "./ProviderRowReadings";
 import "./HubOverview.css";
 import { CxCard, CxEmpty, CxLoading, CxSection } from "./cx-layout";
+import { AppSelect } from "./AppSelect";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Button } from "@/components/ui/button";
+import "./ProviderFormDialog.css";
 
 const LIVE_REFRESH_MS = 3000;
 /** 拓扑图光点和「最近请求」跟着真实请求走，读得勤一些（只读日志末尾，开销很小）。 */
@@ -80,6 +85,27 @@ export function HubOverview({
   const [busy, setBusy] = useState<string | null>(null);
   const run: Run = makeRun(setBusy, publishGatewayPayload, notify);
   const poolState = hubPoolState(payload);
+  const proxyVisible = proxyMiddlewareVisible(payload);
+  const proxyNodes = hubProxyNodes(payload);
+  const topologyLinks = proxyVisible
+    ? [
+      ...agents.map((agent) => ({
+        from: `agent:${agent.id}`,
+        to: "hub",
+        tone: agent.direct ? "direct" as const : !agent.enabled ? "off" as const : agent.live ? "live" as const : "idle" as const,
+        weight: Math.max(0.15, agent.requests / Math.max(1, ...agents.map((item) => item.requests))),
+      })),
+      ...hubProxyLinks(providers, proxyNodes),
+    ]
+    : links;
+  const currentProxyProfiles = payload?.proxyProfiles ?? payload?.gateway.proxyProfiles ?? [];
+  const [proxyEditing, setProxyEditing] = useState(false);
+  const saveProxySettings = async (show: boolean) => {
+    await run("proxy-settings", "save_gateway_proxy_settings", { show }, t("代理设置"));
+  };
+  const setProviderProxy = async (providerId: string, profileId: string) => {
+    await run(`proxy-wire:${providerId}`, "set_gateway_provider_proxy_profile", { id: providerId, profileId }, t("代理接线"));
+  };
   // 点拓扑里的某个 Agent：留在网关里，到「Agent 接入」并展开它那一行；不在网关列表里的才去它自己的页面。
   const openAgent = (id: string) => {
     if (!payload?.agents.some((agent) => agent.agent === id)) {
@@ -101,8 +127,16 @@ export function HubOverview({
       {/* 网关状态一次都没读到：说明原因、给重试，不再一直「读取中…」。 */}
       {!payload && error ? <GatewayLoadError error={error} /> : null}
 
-      <CxCard className="hub-topology-card">
-        <HubTopology className="hub-topology-compact" flow={flow} links={links}>
+      <CxCard className={`hub-topology-card${proxyVisible ? " hub-topology-with-proxy" : ""}`}>
+        <div className="hub-proxy-toolbar">
+          <span>{t("代理中间件")}</span>
+          <button aria-pressed={proxyVisible} className="hub-link" onClick={() => void saveProxySettings(!proxyVisible)} type="button">
+            {proxyVisible ? <EyeOff aria-hidden className="h-3.5 w-3.5" /> : <Eye aria-hidden className="h-3.5 w-3.5" />}
+            {proxyVisible ? t("隐藏代理中间件") : t("显示代理中间件")}
+          </button>
+          {proxyVisible ? <button className="hub-link" onClick={() => setProxyEditing(true)} type="button"><Network aria-hidden className="h-3.5 w-3.5" />{t("管理代理档案")}</button> : null}
+        </div>
+        <HubTopology className={`hub-topology-compact${proxyVisible ? " hub-topology-proxy" : ""}`} flow={flow} links={topologyLinks}>
           <div className="hub-col">
             <div className="hub-col-head"><span>{t("Agent")}</span><span>{t("请求")}</span></div>
             {agents.map((agent) => (
@@ -146,6 +180,34 @@ export function HubOverview({
               <div><dt>{t("熔断")}</dt><dd data-tone={totals.openBreakers ? "err" : undefined}>{totals.openBreakers}</dd></div>
             </dl>
           </div>
+
+          {proxyVisible ? (
+            <div className="hub-col hub-proxy-col" data-node="proxy-hub">
+              <div className="hub-col-head"><span>{t("代理中间件")}</span><span>{t("接线")}</span></div>
+              {proxyNodes.map((node) => (
+                <div className="hub-node hub-proxy-node" data-node={`proxy:${node.id}`} key={node.id}>
+                  <Network aria-hidden className="h-4 w-4" />
+                  <span className="hub-node-text"><strong>{node.name}</strong><small>{node.endpoint}</small></span>
+                </div>
+              ))}
+              {providers.map((provider) => (
+                <label className="hub-proxy-wire" key={provider.id}>
+                  <span>{provider.name}</span>
+                  <AppSelect
+                    ariaLabel={tf("{0} 的代理接线", [provider.name])}
+                    onChange={(value) => void setProviderProxy(provider.id, value)}
+                    options={[
+                      { value: "", label: t("未接管（沿用原设置）") },
+                      { value: "direct", label: t("直连") },
+                      ...proxyNodes.filter((node) => node.id !== "direct" && node.id !== "legacy").map((node) => ({ value: node.id, label: node.name })),
+                    ]}
+                    size="sm"
+                    value={provider.proxyProfileId || ""}
+                  />
+                </label>
+              ))}
+            </div>
+          ) : null}
 
           <div className="hub-col">
             <div className="hub-col-head"><span>{t("共享供应商")}</span><span>{t("今日调用")}</span></div>
@@ -219,8 +281,97 @@ export function HubOverview({
       {adding === "provider" || adding === "import" ? (
         <ProviderAdder busy={busy} notify={notify} onClose={() => setAdding(null)} payload={payload} run={run} startWith={adding === "import" ? "import" : "catalog"} />
       ) : null}
+      {proxyEditing ? <ProxyProfilesDialog
+        profiles={currentProxyProfiles}
+        show={proxyVisible}
+        onError={(message) => notify(message, "err")}
+        onClose={() => setProxyEditing(false)}
+        onSaved={async (profiles, show) => {
+          const ok = await run("proxy-settings", "save_gateway_proxy_settings", { show, profiles }, t("代理设置"));
+          if (ok) setProxyEditing(false);
+          return ok;
+        }}
+      /> : null}
     </div>
   );
+}
+
+function ProxyProfilesDialog({
+  profiles,
+  show,
+  onError,
+  onClose,
+  onSaved,
+}: {
+  profiles: NonNullable<GatewayPayload["proxyProfiles"]>;
+  show: boolean;
+  onError: (message: string) => void;
+  onClose: () => void;
+  onSaved: (profiles: Array<{ id: string; name: string; url: string; noProxy: string }>, show: boolean) => Promise<boolean>;
+}) {
+  const [rows, setRows] = useState(() => profiles.map((profile) => ({ ...profile })));
+  const [error, setError] = useState("");
+  const add = () => setRows((current) => [...current, { id: `proxy-${Date.now().toString(36)}`, name: t("新代理"), url: "", noProxy: "" }]);
+  const update = (index: number, patch: Partial<(typeof rows)[number]>) => setRows((current) => current.map((row, i) => i === index ? { ...row, ...patch } : row));
+  const save = async () => {
+    if (rows.some((row) => !row.name.trim() || !row.url.trim())) {
+      const message = t("请填写代理名称和地址");
+      setError(message);
+      onError(message);
+      return;
+    }
+    if (rows.some((row) => !validProxyUrl(row.url))) {
+      const message = t("代理地址要写成 http://主机:端口，也支持 https:// 与 socks4/4a/5/5h://");
+      setError(message);
+      onError(message);
+      return;
+    }
+    const ok = await onSaved(rows, show);
+    if (!ok) onError(t("代理设置保存失败"));
+  };
+  return (
+    <div className="pf-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <form className="pf-modal hub-proxy-dialog" onSubmit={(event) => { event.preventDefault(); void save(); }} role="dialog" aria-modal="true" aria-label={t("管理代理档案")}>
+        <header className="pf-head">
+          <Network aria-hidden className="h-4 w-4" />
+          <div><strong>{t("代理档案")}</strong><small>{t("给不同端点复用 HTTP(S) 或 SOCKS 代理")}</small></div>
+          <button aria-label={t("关闭")} className="pf-icon" onClick={onClose} type="button">{t("关闭")}</button>
+        </header>
+        <div className="pf-body">
+          {rows.map((row, index) => (
+            <section className="pf-section hub-proxy-profile-row" key={row.id}>
+              <div className="hub-proxy-profile-grid">
+                <Label className="field"><span>{t("名称")}</span><Input onChange={(event) => update(index, { name: event.currentTarget.value })} value={row.name} /></Label>
+                <Label className="field"><span>{t("代理地址")}</span><Input aria-label={t("代理地址")} onChange={(event) => update(index, { url: event.currentTarget.value })} placeholder="http://127.0.0.1:7890" value={row.url} /></Label>
+                <Label className="field"><span>{t("不使用代理的地址")}</span><Input onChange={(event) => update(index, { noProxy: event.currentTarget.value })} value={row.noProxy} /></Label>
+                <button className="hub-link hub-proxy-remove" onClick={() => setRows((current) => current.filter((_, i) => i !== index))} type="button">{t("删除")}</button>
+              </div>
+            </section>
+          ))}
+          {!rows.length ? <p className="pf-note">{t("还没有代理档案。添加后可在总览里把供应商接到直连或指定档案。")}</p> : null}
+          <button className="hub-link" onClick={add} type="button"><Plus aria-hidden className="h-3.5 w-3.5" />{t("添加代理档案")}</button>
+          {error ? <p className="pf-error" role="alert">{error}</p> : null}
+        </div>
+        <footer className="pf-foot">
+          <Button onClick={onClose} size="sm" type="button" variant="secondary">{t("取消")}</Button>
+          <Button size="sm" type="submit">{t("保存")}</Button>
+        </footer>
+      </form>
+    </div>
+  );
+}
+
+function validProxyUrl(value: string): boolean {
+  try {
+    const url = new URL(value.trim());
+    return ["http:", "https:", "socks4:", "socks4a:", "socks5:", "socks5h:"].includes(url.protocol)
+      && Boolean(url.hostname)
+      && (!url.pathname || url.pathname === "/")
+      && !url.search
+      && !url.hash;
+  } catch {
+    return false;
+  }
 }
 
 /** 左列一个 Agent：名字和当前模型同排，一行一个，省出纵向空间多放几个。 */

@@ -85,6 +85,12 @@ export type BackendSettings = WhaleBalanceSettings & {
   codexExtraArgs: string[];
   codexLaunchProxy: string;
   codexBrowserProxyEnabled: boolean;
+  /** 管理器自身联网请求使用的代理模式（不影响供应商独立代理与 Codex 启动代理）。 */
+  networkProxyMode: "system" | "direct" | "custom";
+  /** 自定义代理地址，支持 HTTP(S) 与 SOCKS。 */
+  networkProxyUrl: string;
+  /** 逗号分隔的不使用代理的主机、IP 或 CIDR。 */
+  networkProxyNoProxy: string;
   dictation: DictationSettings;
   webSearch: WebSearchSettings;
   providerSyncEnabled: boolean;

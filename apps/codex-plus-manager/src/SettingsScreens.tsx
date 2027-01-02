@@ -37,6 +37,7 @@ import type {
 } from "./app-types";
 import {
   APP_LOGO_URL,
+  normalizeNetworkProxyNoProxy,
   webSearchSettingsValidationMessage,
   autoTakeoverView,
   enhancementPlatform,
@@ -61,6 +62,7 @@ import {
   toggleSidebarAgentHidden,
   type ToggleableSidebarAgent,
 } from "./sidebar-agents";
+import { GatewayProxyProfiles } from "./network-proxy-profiles";
 
 /** 本地服务设置里的数字框：输入中允许空值和未完成数字，失焦后再按区间收口。 */
 function ClampedUnitNumberInput({
@@ -890,6 +892,155 @@ function validLaunchProxy(value: string) {
   return URL.canParse(value);
 }
 
+export function validNetworkProxy(value: string) {
+  if (!value.trim()) return false;
+  try {
+    const url = new URL(value);
+    if (!["http:", "https:", "socks4:", "socks4a:", "socks5:", "socks5h:"].includes(url.protocol)) return false;
+    if (!url.hostname || (url.pathname && url.pathname !== "/") || url.search || url.hash) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function validNetworkProxyExclusions(value: string) {
+  return normalizeNetworkProxyNoProxy(value)
+    .split(",")
+    .filter(Boolean)
+    .every((entry) => entry.length <= 512 && !/[\s\u0000-\u001f]/.test(entry));
+}
+
+/// Codex++ 自身网络请求的全局代理。供应商独立代理与「Codex 启动代理」不在这里改。
+export function NetworkProxySettings({ form, onFormChange }: {
+  form: BackendSettings;
+  onFormChange: Dispatch<SetStateAction<BackendSettings>>;
+}) {
+  const [urlDraft, setUrlDraft] = useState<string | null>(null);
+  const [noProxyDraft, setNoProxyDraft] = useState<string | null>(null);
+  const [modeDraft, setModeDraft] = useState<"system" | "direct" | "custom" | null>(null);
+  const [urlError, setUrlError] = useState(false);
+  const [noProxyError, setNoProxyError] = useState(false);
+  const savedMode = form.networkProxyMode ?? "system";
+  const mode = modeDraft ?? savedMode;
+  const url = form.networkProxyUrl ?? "";
+  const noProxy = form.networkProxyNoProxy ?? "";
+  return (
+    <>
+      <CxSection title={t("代理模式")}>
+        <CxCard>
+          <CxRow
+            detail={t("Codex++ 更新、市场、Skills 与远程控制等自身联网请求使用此设置。供应商独立代理和 Codex 启动代理仍优先。")}
+            title={t("网络代理")}
+            tooltip={t("跟随系统会沿用系统代理及代理环境变量；直连会忽略所有这些设置；自定义代理对 Codex++ 的公共 HTTP 请求生效，保存后下一次请求即使用新配置。")}
+          >
+            <AppSelect
+              ariaLabel={t("代理模式")}
+              className="cx-set-select"
+              onChange={(next) => {
+                if (next === "custom" && !url) {
+                  setModeDraft("custom");
+                  return;
+                }
+                setModeDraft(null);
+                setUrlError(false);
+                onFormChange((current) => ({ ...current, networkProxyMode: next }));
+              }}
+              options={[
+                { value: "system", label: t("跟随系统") },
+                { value: "direct", label: t("直连") },
+                { value: "custom", label: t("自定义代理") },
+              ]}
+              size="sm"
+              value={mode}
+            />
+          </CxRow>
+          {mode === "custom" ? (
+            <>
+              <div className="cx-set-block">
+                <Label className="field">
+                  <span>{t("代理地址")}</span>
+                  <Input
+                    aria-label={t("代理地址")}
+                    aria-invalid={urlError}
+                    autoComplete="off"
+                    placeholder="http://127.0.0.1:7890 / socks5h://127.0.0.1:1080"
+                    spellCheck={false}
+                    value={urlDraft ?? url}
+                    onChange={(event) => {
+                      setUrlDraft(event.currentTarget.value);
+                      setUrlError(false);
+                    }}
+                    onBlur={(event) => {
+                      const value = event.currentTarget.value.trim();
+                      if (!validNetworkProxy(value)) {
+                        setUrlError(true);
+                        return;
+                      }
+                      setUrlDraft(null);
+                      setModeDraft(null);
+                      onFormChange((current) => ({
+                        ...current,
+                        networkProxyMode: current.networkProxyMode === "custom" ? "custom" : mode === "custom" ? "custom" : current.networkProxyMode,
+                        networkProxyUrl: value,
+                      }));
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") event.currentTarget.blur();
+                    }}
+                  />
+                </Label>
+                <p className="field-hint">
+                  {t("支持 http://、https://、socks4://、socks4a://、socks5:// 与 socks5h://。socks5h 会让代理解析域名；可包含用户名和密码。")}
+                </p>
+                {urlError ? <p className="field-hint cx-set-error" role="alert">
+                  {t("代理地址未保存。请填写受支持协议、主机名（或 IP）和端口，不要带路径或查询参数。")}
+                </p> : null}
+              </div>
+              <div className="cx-set-block">
+                <Label className="field">
+                  <span>{t("不使用代理的地址")}</span>
+                  <Input
+                    aria-label={t("不使用代理的地址")}
+                    aria-invalid={noProxyError}
+                    autoComplete="off"
+                    placeholder="localhost,127.0.0.1,.internal.example,10.0.0.0/8"
+                    spellCheck={false}
+                    value={noProxyDraft ?? noProxy}
+                    onChange={(event) => {
+                      setNoProxyDraft(event.currentTarget.value);
+                      setNoProxyError(false);
+                    }}
+                    onBlur={(event) => {
+                      const raw = event.currentTarget.value;
+                      if (!validNetworkProxyExclusions(raw)) {
+                        setNoProxyError(true);
+                        return;
+                      }
+                      const value = normalizeNetworkProxyNoProxy(raw);
+                      setNoProxyDraft(null);
+                      if (value !== noProxy) onFormChange((current) => ({ ...current, networkProxyNoProxy: value }));
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") event.currentTarget.blur();
+                    }}
+                  />
+                </Label>
+                <p className="field-hint">
+                  {t("逗号分隔；支持主机名、域名、IP 与 CIDR。回环地址始终直连，无需重复填写。")}
+                </p>
+                {noProxyError ? <p className="field-hint cx-set-error" role="alert">
+                  {t("排除列表未保存。请用逗号分隔，每项不能含空格或控制字符。")}
+                </p> : null}
+              </div>
+            </>
+          ) : null}
+        </CxCard>
+      </CxSection>
+    </>
+  );
+}
+
 /// Codex 的启动选项：设置模式「Codex」分类（agentSettings）里，维护页最后「高级」卡片的内容。
 /// 应用级选项在整体设置里，见 [GlobalSettingsScreen]。
 export function AgentSettingsScreen({
@@ -1155,6 +1306,10 @@ export function GlobalSettingsScreen({
             </CxRow>
           </CxCard>
         </CxSection>
+      </div> : null}
+      {shown("app-settings-proxy") ? <div className="cx-set-group" id="app-settings-proxy">
+        <NetworkProxySettings form={form} onFormChange={onFormChange} />
+        <GatewayProxyProfiles notify={(title, message, status) => actions.showMessage(title, message, status)} />
       </div> : null}
       {shown("app-settings-doctor") ? <ConfigDoctorPanel /> : null}
       {shown("app-settings-config") ? <div className="cx-set-group" id="app-settings-config">

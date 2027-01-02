@@ -4799,13 +4799,118 @@ fn clean_proxy(proxy: &str) -> anyhow::Result<String> {
     if crate::relay_proxy::is_direct_proxy(proxy) {
         return Ok(crate::relay_proxy::DIRECT_PROXY.to_string());
     }
-    let ok = ["http://", "https://", "socks5://", "socks5h://"]
-        .iter()
-        .any(|scheme| proxy.to_ascii_lowercase().starts_with(scheme));
-    if !ok || !reqwest::Url::parse(proxy).is_ok_and(|url| url.has_host()) {
-        bail!("代理地址要写成 http://主机:端口（也支持 https:// 与 socks5://）");
+    crate::settings::normalize_network_proxy_url(proxy)
+}
+
+/// 保存总览代理中间件的显示开关与命名代理档案。代理档案 id 稳定；不再存在的
+/// 档案对应的供应商接线清空，回退到各自的旧代理/系统行为。
+pub fn save_gateway_proxy_settings(
+    store: &GatewayStore,
+    show: bool,
+    profiles: Vec<super::store::GatewayProxyProfile>,
+) -> anyhow::Result<GatewaySettings> {
+    update_gateway_proxy_settings(store, Some(show), Some(profiles), None)
+}
+
+/// 保存高级端点接线：Dream Skin 社区、插件 Git 以及 Git gh token 策略。
+pub fn save_gateway_outbound_proxy_settings(
+    store: &GatewayStore,
+    settings: super::store::GatewayOutboundProxySettings,
+) -> anyhow::Result<GatewaySettings> {
+    update_gateway_proxy_settings(store, None, None, Some(settings))
+}
+
+/// 总览可以只切换显示，设置页可以一次保存新档案和引用它的端点。
+/// 未提交的字段取写锁内的最新值，任何校验失败都不写盘。
+pub fn update_gateway_proxy_settings(
+    store: &GatewayStore,
+    show: Option<bool>,
+    mut profiles: Option<Vec<super::store::GatewayProxyProfile>>,
+    outbound: Option<super::store::GatewayOutboundProxySettings>,
+) -> anyhow::Result<GatewaySettings> {
+    if let Some(profiles) = &mut profiles {
+        let mut ids = std::collections::BTreeSet::new();
+        for profile in profiles {
+            profile.id = profile.id.trim().to_ascii_lowercase();
+            profile.name = profile.name.trim().to_string();
+            profile.no_proxy = crate::settings::normalize_network_proxy_no_proxy(&profile.no_proxy)?;
+            anyhow::ensure!(!profile.id.is_empty(), "代理档案 ID 不能为空");
+            anyhow::ensure!(!profile.name.is_empty(), "代理档案名称不能为空");
+            anyhow::ensure!(ids.insert(profile.id.clone()), "代理档案 ID 重复");
+            profile.url = crate::settings::normalize_network_proxy_url(&profile.url)?;
+        }
     }
-    Ok(proxy.to_string())
+    let (gateway, ()) = store.update(|gateway| {
+        if let Some(show) = show {
+            gateway.show_proxy_middleware = show;
+        }
+        if profiles.is_none() && outbound.is_none() {
+            return Ok(());
+        }
+        let strict = outbound.is_some();
+        if let Some(profiles) = profiles {
+            gateway.proxy_profiles = profiles;
+            super::store::resolve_provider_proxies(gateway);
+        }
+        let mut settings = outbound.unwrap_or_else(|| gateway.outbound_proxy.clone());
+        for (label, policy) in [
+            ("Dream Skin 社区", &mut settings.dream_skin_community),
+            ("插件 Git", &mut settings.plugin_git),
+        ] {
+            let id = policy.profile_id.trim();
+            policy.profile_id = if id.is_empty() {
+                String::new()
+            } else if crate::relay_proxy::is_direct_proxy(id) {
+                "direct".to_string()
+            } else if let Some(profile) = gateway.proxy_profile_by_id(id) {
+                profile.id.clone()
+            } else if strict {
+                bail!("{label} 使用的代理档案不存在：{id}");
+            } else {
+                // 总览只保存档案时同步清理已删除档案的旧接线。
+                String::new()
+            };
+        }
+        gateway.outbound_proxy = settings;
+        Ok(())
+    })?;
+    Ok(gateway)
+}
+
+/// 供应商在总览里接到直连或某个代理档案；空串表示不接管，沿用其旧独立代理/系统行为。
+pub fn set_gateway_provider_proxy_profile(
+    store: &GatewayStore,
+    id: &str,
+    profile_id: &str,
+) -> anyhow::Result<GatewaySettings> {
+    let profile_id = profile_id.trim();
+    store.update(|gateway| {
+        if !profile_id.is_empty()
+            && !crate::relay_proxy::is_direct_proxy(profile_id)
+            && gateway.proxy_profile_by_id(profile_id).is_none()
+        {
+            bail!("代理档案不存在：{profile_id}");
+        }
+        let selected_profile_id = if crate::relay_proxy::is_direct_proxy(profile_id) {
+            Some("direct".to_string())
+        } else if profile_id.is_empty() {
+            Some(String::new())
+        } else {
+            gateway
+                .proxy_profile_by_id(profile_id)
+                .map(|profile| profile.id.clone())
+        };
+        let Some(provider) = gateway
+            .providers
+            .iter_mut()
+            .find(|provider| provider.relay.id == id)
+        else {
+            bail!("供应商不存在：{id}");
+        };
+        provider.proxy_profile_id = selected_profile_id.unwrap_or_default();
+        Ok(())
+    })?;
+    store.load()
 }
 
 #[derive(Deserialize)]
@@ -5544,7 +5649,18 @@ pub fn set_provider_extras(
     model_prices: Option<BTreeMap<String, ProviderPrice>>,
     proxy: &str,
 ) -> anyhow::Result<GatewaySettings> {
-    let proxy = clean_proxy(proxy)?;
+    update_provider_extras(store, id, price, model_prices, Some(proxy))
+}
+
+/// 未提交独立代理时保留写锁内的最新值；只有显式空串才清空它。
+pub fn update_provider_extras(
+    store: &GatewayStore,
+    id: &str,
+    price: Option<ProviderPrice>,
+    model_prices: Option<BTreeMap<String, ProviderPrice>>,
+    proxy: Option<&str>,
+) -> anyhow::Result<GatewaySettings> {
+    let proxy = proxy.map(clean_proxy).transpose()?;
     store.update(|gateway| {
         let Some(provider) = gateway
             .providers
@@ -5557,7 +5673,9 @@ pub fn set_provider_extras(
         if let Some(prices) = model_prices {
             provider.model_prices = clean_model_prices(prices);
         }
-        provider.proxy = proxy;
+        if let Some(proxy) = proxy {
+            provider.proxy = proxy;
+        }
         Ok(())
     })?;
     store.load()
