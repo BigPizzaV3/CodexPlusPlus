@@ -3672,14 +3672,15 @@ ${count + 1}`;
     return `${currencySymbol(currency)}${formatted}`;
   }
   function cacheHitRate(counts) {
+    const ratio = (input) => input > 0 ? Math.min(1, Math.max(0, counts.cachedTokens / input)) : null;
     if (counts.cachedTokensKnownCalls !== void 0) {
       if (counts.cachedTokensKnownCalls === 0 && counts.calls > 0) return null;
       if (counts.cachedTokensKnownCalls > 0) {
         const input = counts.cachedTokensKnownInputTokens ?? 0;
-        return input > 0 ? counts.cachedTokens / input : null;
+        return ratio(input);
       }
     }
-    return counts.inputTokens > 0 ? counts.cachedTokens / counts.inputTokens : null;
+    return ratio(counts.inputTokens);
   }
   function uncachedInputTokens(counts) {
     const cacheWrite = cacheWriteKnown(counts) ? counts.cacheWriteTokens ?? 0 : 0;
