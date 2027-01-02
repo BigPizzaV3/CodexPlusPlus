@@ -189,9 +189,11 @@ pub fn checked_session_db_paths_from_home(home: &Path) -> anyhow::Result<Vec<Pat
         let sqlite = home.join("sqlite");
         if checked_metadata(&sqlite)?.is_some() {
             validate_local_directory(&sqlite)?;
-            directories.entry(fs::canonicalize(&sqlite)?).or_insert(sqlite);
+            let sqlite = fs::canonicalize(&sqlite)?;
+            directories.entry(sqlite.clone()).or_insert(sqlite);
         }
-        directories.entry(fs::canonicalize(&home)?).or_insert(home);
+        let home = fs::canonicalize(&home)?;
+        directories.entry(home.clone()).or_insert(home);
     }
 
     let mut paths = Vec::new();
