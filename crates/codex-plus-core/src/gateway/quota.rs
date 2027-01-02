@@ -667,7 +667,7 @@ fn shared_policy(gateway: &GatewaySettings, relay: &RelayProfile) -> Option<Subs
 /// 返回某个窗口对指定用途生效的本地上限。保留额度只约束普通请求，且与用户设置的上限取更严格值。
 fn effective_percent_limit(
     policy: &SubscriptionPolicy,
-    window_minutes: Option<u32>,
+    window_minutes: Option<u64>,
     purpose: super::key_pool::RequestPurpose,
 ) -> Option<u8> {
     let configured = window_minutes
